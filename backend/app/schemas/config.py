@@ -98,7 +98,7 @@ class LLMProviderConfig(ConfigModel):
     isDefault: Optional[bool] = None
     # Passthrough for provider-specific config (merged into the DB `config`
     # column, not overwritten). For Azure: api_version, azure_deployment,
-    # max_tokens_param, drop_params, extra_params. For every type: headers,
+    # max_tokens_param, drop_params. For every type: extra_params, headers,
     # budget_errors, propagate_context, run_credential (checked by
     # LLMProviderSpec).
     config: dict[str, Any] = Field(default_factory=dict)

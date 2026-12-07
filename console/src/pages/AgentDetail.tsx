@@ -784,7 +784,7 @@ for chunk in client.chats.stream(chat["id"], "Hello"):
 
             <div>
               <label htmlFor="effort" className="block text-sm font-medium text-gray-300 mb-2">
-                Effort (Anthropic)
+                Effort
               </label>
               <select
                 id="effort"
@@ -798,6 +798,8 @@ for chunk in client.chats.stream(chat["id"], "Hello"):
                 }}
               >
                 <option value="inherit">Model default</option>
+                <option value="none">None</option>
+                <option value="minimal">Minimal</option>
                 <option value="low">Low</option>
                 <option value="medium">Medium</option>
                 <option value="high">High</option>
@@ -805,11 +807,12 @@ for chunk in client.chats.stream(chat["id"], "Hello"):
                 <option value="max">Max</option>
               </select>
               <p className="text-xs text-gray-500 mt-1">
-                How much the model thinks and spends. Current Claude models think
-                by default, and this is the only way to turn that down; Low suits
-                routing, extraction and simple tool calls. Claude Haiku 4.5 and
-                Sonnet 4.5 reject this setting, and Extra high needs Opus 4.7 or
-                Sonnet 5 and later. Ignored by non-Anthropic providers.
+                How much the model thinks and spends, on every provider: thinking
+                models think by default, often for most of their token budget. Low
+                suits routing, extraction and simple tool calls. Which levels a model
+                takes is up to its API, which refuses the others: None and Minimal
+                are OpenAI and Gemini levels, Extra high and Max Anthropic ones, and
+                Claude Haiku 4.5 and Sonnet 4.5 take none.
               </p>
             </div>
           </div>

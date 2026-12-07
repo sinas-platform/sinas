@@ -6,11 +6,12 @@ import type { ToolApprovals } from '../lib/toolApprovals';
  * setting. The backend validates keys and values (providers/factory.py
  * AGENT_OVERRIDABLE); anything else is rejected.
  */
-export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type EffortLevel = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface ProviderOverrides {
   prompt_caching?: boolean;
-  /** Anthropic `output_config.effort` — how much the model thinks and spends. */
+  /** How much the model thinks, on every provider type: `reasoning_effort`
+   *  (OpenAI-style APIs), `output_config.effort` (Anthropic), `think` (Ollama). */
   effort?: EffortLevel;
 }
 

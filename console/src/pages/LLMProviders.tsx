@@ -765,7 +765,9 @@ export function LLMProviders() {
                   API Endpoint to your azure_endpoint and add{' '}
                   <code>{'{"api_version": "2024-10-21"}'}</code>. For reasoning
                   deployments (gpt-5/o-series) also add{' '}
-                  <code>{'"drop_params": ["temperature"]'}</code>.
+                  <code>{'"drop_params": ["temperature"]'}</code>. On any type,{' '}
+                  <code>{'"extra_params": {"reasoning_effort": "low"}'}</code> adds
+                  request fields to every call.
                 </p>
               </div>
 

@@ -2,9 +2,12 @@
 from collections.abc import AsyncIterator
 from typing import Any, Optional
 
-from .base import BaseLLMProvider, reasoning_text
+from .base import BaseLLMProvider, for_sdk_call, reasoning_text
 from .clients import secret_id, shared_client
-from .openai_provider import openai_client
+from .openai_provider import CHAT_CREATE_PARAMS, openai_client
+
+# The caller kwargs a Mistral request passes on.
+_PASSTHROUGH = ("top_p", "random_seed", "safe_prompt", "response_format")
 
 
 def _split_content(content: Any) -> tuple[Optional[str], Optional[str]]:
@@ -75,13 +78,12 @@ class MistralProvider(BaseLLMProvider):
             params["tools"] = tools
             params["tool_choice"] = kwargs.get("tool_choice", "auto")
 
-        # Add any additional kwargs (Mistral-specific params)
-        for key in ["top_p", "random_seed", "safe_prompt", "response_format"]:
-            if key in kwargs:
-                params[key] = kwargs[key]
+        # The provider's extra_params, the agent's effort (reasoning_effort),
+        # then the caller's kwargs, each over the one before.
+        self._with_defaults(params, {k: kwargs[k] for k in _PASSTHROUGH if k in kwargs})
 
         self._add_context_headers(params)
-        response = await self.client.chat.completions.create(**params)
+        response = await self.client.chat.completions.create(**for_sdk_call(params, CHAT_CREATE_PARAMS))
 
         message = response.choices[0].message
 
@@ -121,13 +123,12 @@ class MistralProvider(BaseLLMProvider):
             params["tools"] = tools
             params["tool_choice"] = kwargs.get("tool_choice", "auto")
 
-        # Add any additional kwargs
-        for key in ["top_p", "random_seed", "safe_prompt", "response_format"]:
-            if key in kwargs:
-                params[key] = kwargs[key]
+        # The provider's extra_params, the agent's effort (reasoning_effort),
+        # then the caller's kwargs, each over the one before.
+        self._with_defaults(params, {k: kwargs[k] for k in _PASSTHROUGH if k in kwargs})
 
         self._add_context_headers(params)
-        stream = await self.client.chat.completions.create(**params)
+        stream = await self.client.chat.completions.create(**for_sdk_call(params, CHAT_CREATE_PARAMS))
 
         # Collect tool calls across chunks
         tool_calls_buffer = {}

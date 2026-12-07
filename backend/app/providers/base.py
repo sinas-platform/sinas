@@ -1,7 +1,34 @@
 """Base LLM provider interface."""
+import copy
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from typing import Any, Optional
+
+# Keyword arguments of an SDK call that are not fields of the request body.
+SDK_CALL_OPTIONS = frozenset({"extra_headers", "extra_query", "extra_body", "timeout"})
+
+
+def for_sdk_call(params: dict[str, Any], accepted: frozenset[str]) -> dict[str, Any]:
+    """`params` as keyword arguments for an SDK `create` that takes
+    `accepted`: every other field (one from `extra_params` the SDK doesn't
+    model yet, `top_k` say) moves into `extra_body`, which the SDK sends in
+    the body as is. Passed as a keyword, such a field would be a TypeError."""
+    unknown = [k for k in params if k not in accepted and k not in SDK_CALL_OPTIONS]
+    if not unknown:
+        return params
+    out = {k: v for k, v in params.items() if k not in unknown}
+    out["extra_body"] = {**{k: params[k] for k in unknown}, **(params.get("extra_body") or {})}
+    return out
+
+
+def request_body(params: dict[str, Any]) -> dict[str, Any]:
+    """`params` as a request body sent as data (a batch item, a plain HTTP
+    call): `extra_body` merged in, the SDK call options left out."""
+    body = {k: v for k, v in params.items() if k not in SDK_CALL_OPTIONS}
+    extra = params.get("extra_body")
+    if isinstance(extra, dict):
+        body.update(extra)
+    return body
 
 
 def reasoning_text(delta: Any) -> Optional[str]:
@@ -52,6 +79,35 @@ class BaseLLMProvider(ABC):
         # request) has one (app/providers/run_credentials.py). Sent by
         # reference: see `_run_credential_headers`.
         self.run_credential: Optional[Any] = None
+        # How much the model thinks, set per agent through provider_overrides
+        # (factory.AGENT_OVERRIDABLE). None: the model's own default. Each
+        # provider sends it as its API's own control (`_apply_effort`).
+        self.effort: Optional[str] = None
+        # The provider's `config.extra_params`: request fields merged into
+        # every call, under what Sinas and the caller send (`_with_defaults`).
+        self.extra_params: dict[str, Any] = {}
+
+    def _apply_effort(self, params: dict[str, Any]) -> None:
+        """Put `self.effort` into a request, as this API's own control.
+
+        OpenAI-style APIs (OpenAI, Azure, Gemini's OpenAI endpoint, Mistral)
+        take `reasoning_effort`; Anthropic and Ollama override this. The
+        level goes as set: one the API or model doesn't accept is refused by
+        the API, as loudly as any other invalid request, never dropped here.
+        """
+        if self.effort:
+            params["reasoning_effort"] = self.effort
+
+    def _with_defaults(self, params: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+        """`params` (what Sinas builds) with the provider's `extra_params`
+        under it, the agent's effort over both, and the caller's kwargs over
+        everything. A copy of `extra_params`, so a request never changes the
+        provider's settings."""
+        for key, value in copy.deepcopy(self.extra_params).items():
+            params.setdefault(key, value)
+        self._apply_effort(params)
+        params.update(kwargs)
+        return params
 
     def _run_credential_headers(self) -> dict[str, str]:
         """The run credential's reference (a private header the client's hook
