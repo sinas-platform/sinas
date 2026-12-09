@@ -31,6 +31,18 @@ def request_body(params: dict[str, Any]) -> dict[str, Any]:
     return body
 
 
+def fill_missing(target: dict[str, Any], defaults: dict[str, Any]) -> None:
+    """Put each field of `defaults` into `target` where `target` has none,
+    in place. A field that is an object in both is filled the same way,
+    field by field: a default `output_config.effort` still goes in when the
+    request already has its own `output_config.format`."""
+    for key, value in defaults.items():
+        if key not in target:
+            target[key] = value
+        elif isinstance(target[key], dict) and isinstance(value, dict):
+            fill_missing(target[key], value)
+
+
 def reasoning_text(delta: Any) -> Optional[str]:
     """The thinking in an OpenAI-style stream delta, if the server sends it.
 
@@ -98,13 +110,22 @@ class BaseLLMProvider(ABC):
         if self.effort:
             params["reasoning_effort"] = self.effort
 
+    def _default_fields(self) -> dict[str, Any]:
+        """The provider's `extra_params` as request fields: a copy (a request
+        never changes the provider's settings), with an `extra_body` in it
+        (the SDKs' spelling) unwrapped into fields like the rest, so that its
+        fields go under what Sinas and the agent set too, never over."""
+        fields = copy.deepcopy(self.extra_params)
+        body = fields.pop("extra_body", None)
+        if isinstance(body, dict):
+            fill_missing(fields, body)
+        return fields
+
     def _with_defaults(self, params: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
         """`params` (what Sinas builds) with the provider's `extra_params`
-        under it, the agent's effort over both, and the caller's kwargs over
-        everything. A copy of `extra_params`, so a request never changes the
-        provider's settings."""
-        for key, value in copy.deepcopy(self.extra_params).items():
-            params.setdefault(key, value)
+        under it (`fill_missing`), the agent's effort over both, and the
+        caller's kwargs over everything."""
+        fill_missing(params, self._default_fields())
         self._apply_effort(params)
         params.update(kwargs)
         return params

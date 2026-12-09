@@ -27,7 +27,7 @@ from app.providers import (
     OllamaProvider,
     OpenAIProvider,
 )
-from app.providers.base import for_sdk_call, request_body
+from app.providers.base import fill_missing, for_sdk_call, request_body
 from app.providers.factory import _apply_overrides, _build_provider
 from app.providers.openai_provider import openai_client
 
@@ -189,6 +189,18 @@ class TestOpenAIStyleExtraParams:
         await provider.complete(messages=MESSAGES, model="m")
         assert recorder.bodies[0]["reasoning_effort"] == "low"
 
+    @pytest.mark.parametrize("name,factory", OPENAI_STYLE, ids=IDS)
+    async def test_extra_body_in_extra_params_also_goes_under(self, name, factory):
+        """`extra_body` is only another spelling of request fields: its
+        fields never override the agent's effort or what Sinas sends."""
+        provider, recorder = _make(factory)
+        provider.extra_params = {"extra_body": {"reasoning_effort": "high", "model": "x", "top_k": 4}}
+        provider.effort = "low"
+        await provider.complete(messages=MESSAGES, model="m")
+        await _stream(provider)
+        for body in recorder.bodies:
+            assert (body["reasoning_effort"], body["model"], body["top_k"]) == ("low", "m", 4)
+
     async def test_caller_kwargs_win_over_both(self):
         provider, recorder = _make(OPENAI_STYLE[0][1])
         provider.extra_params = {"reasoning_effort": "high", "seed": 1}
@@ -281,6 +293,16 @@ class TestOllama:
         await provider.complete(messages=MESSAGES, model="m")
         assert recorder.bodies[0]["think"] is False
 
+    async def test_extra_body_in_extra_params_also_goes_under(self):
+        recorder = _Recorder(_ollama_answer)
+        provider = _ollama(recorder)
+        provider.extra_params = {"extra_body": {"think": "high", "stream": True, "keep_alive": "5m"}}
+        provider.effort = "none"
+        await provider.complete(messages=MESSAGES, model="m")
+        body = recorder.bodies[0]
+        assert (body["think"], body["stream"], body["keep_alive"]) == (False, False, "5m")
+        assert "extra_body" not in body
+
 
 # -------------------------------------------------------------- Anthropic
 
@@ -329,6 +351,21 @@ class TestAnthropic:
         provider.effort = "low"
         await provider.complete(messages=MESSAGES, model="m")
         assert recorder.bodies[0]["output_config"] == {"effort": "low"}
+
+    async def test_a_default_effort_survives_structured_output(self):
+        """Structured output sets output_config.format; the provider's
+        output_config default still fills in the rest of it."""
+        recorder = _Recorder(_anthropic_answer)
+        provider = _anthropic(recorder)
+        provider.extra_params = {"output_config": {"effort": "low"}}
+        schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+        await provider.complete(
+            messages=MESSAGES, model="m",
+            response_format={"type": "json_schema", "json_schema": {"name": "x", "schema": schema}},
+        )
+        output_config = recorder.bodies[0]["output_config"]
+        assert output_config["effort"] == "low"
+        assert output_config["format"]["type"] == "json_schema"
 
     def test_batch_items_carry_extra_params_as_body_fields(self):
         provider = AnthropicProvider(api_key="k", enable_prompt_caching=False)
@@ -381,6 +418,11 @@ class TestHelpers:
         )
         assert out == {"model": "m", "extra_headers": {"h": "v"}, "extra_body": {"top_k": 1, "a": 2}}
 
+    def test_fill_missing_fills_nested_objects_field_by_field(self):
+        target = {"a": 1, "c": {"x": 1}, "d": [1]}
+        fill_missing(target, {"a": 2, "b": 3, "c": {"x": 2, "y": 3}, "d": [2]})
+        assert target == {"a": 1, "b": 3, "c": {"x": 1, "y": 3}, "d": [1]}
+
     def test_for_sdk_call_leaves_known_params_untouched(self):
         params = {"model": "m"}
         assert for_sdk_call(params, frozenset({"model"})) is params
@@ -412,3 +454,9 @@ class TestSpec:
     def test_fields_sinas_sends_are_refused(self, key):
         with pytest.raises(ValueError, match=key):
             self._spec({"extra_params": {key: "x"}})
+        with pytest.raises(ValueError, match=key):
+            self._spec({"extra_params": {"extra_body": {key: "x"}}})
+
+    def test_a_non_object_extra_body_is_refused(self):
+        with pytest.raises(ValueError, match="extra_body must be an object"):
+            self._spec({"extra_params": {"extra_body": "x"}})

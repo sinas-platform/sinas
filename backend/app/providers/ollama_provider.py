@@ -1,5 +1,4 @@
 """Ollama LLM provider implementation."""
-import copy
 import json
 from collections.abc import AsyncIterator
 from contextlib import nullcontext
@@ -7,7 +6,7 @@ from typing import Any, Optional
 
 import httpx
 
-from .base import BaseLLMProvider, request_body
+from .base import BaseLLMProvider, fill_missing, request_body
 from .clients import guard_trace_context, shared_client
 
 
@@ -54,12 +53,7 @@ class OllamaProvider(BaseLLMProvider):
         if tools:
             payload["tools"] = self._convert_tools_to_ollama_format(tools)
 
-        extra = copy.deepcopy(self.extra_params)
-        options = extra.pop("options", None)
-        for key, value in (options if isinstance(options, dict) else {}).items():
-            payload["options"].setdefault(key, value)
-        for key, value in extra.items():
-            payload.setdefault(key, value)
+        fill_missing(payload, self._default_fields())
         self._apply_effort(payload)
 
         extra_headers = payload.get("extra_headers")

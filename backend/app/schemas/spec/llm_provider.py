@@ -119,7 +119,10 @@ class LLMProviderSpec(SpecModel):
             elif not isinstance(extra, dict):
                 raise ValueError("config.extra_params must be an object of request fields")
             else:
-                reserved = sorted(set(extra) & _RESERVED_EXTRA_PARAMS)
+                body = extra.get("extra_body")
+                if body is not None and not isinstance(body, dict):
+                    raise ValueError("config.extra_params.extra_body must be an object of request fields")
+                reserved = sorted((set(extra) | set(body or {})) & _RESERVED_EXTRA_PARAMS)
                 if reserved:
                     raise ValueError(
                         f"config.extra_params can't set {', '.join(reserved)}: Sinas sends "

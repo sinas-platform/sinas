@@ -74,7 +74,7 @@ llmProviders:
         reasoning_effort: low
 ```
 
-What Sinas sends itself comes first: an agent's `effort` override wins over `extra_params`, and so do the model, the messages and the temperature, so `extra_params` only fills in what a request leaves out. It can't set `model`, `messages` or `stream`. Fields the API's SDK doesn't know yet still reach the request body (for Gemini's own settings, `extra_body: {google: {...}}` works too). On Ollama, `options` merge into the request's options. A field the API doesn't accept is refused by the API on every call, so check a new setting with a test chat.
+What Sinas sends itself comes first: an agent's `effort` override wins over `extra_params`, and so do the model, the messages and the temperature, so `extra_params` only fills in what a request leaves out. An object fills in field by field: `output_config: {effort: low}` still applies to a request that has its own `output_config.format`, and on Ollama `options` merge into the request's options. It can't set `model`, `messages` or `stream`. Fields the API's SDK doesn't know yet still reach the request body. `extra_body: {...}` is accepted as another way to write fields (for Gemini's own settings, `extra_body: {google: {...}}`), and its fields go under what Sinas sends in the same way. A field the API doesn't accept is refused by the API on every call, so check a new setting with a test chat.
 
 **Thinking effort per agent:**
 
