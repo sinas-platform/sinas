@@ -89,7 +89,13 @@ async def test_builtin_database_uses_the_direct_port():
         builtin_database_enabled=True,
     )
     conn = MagicMock(fetchval=AsyncMock(return_value=1), execute=AsyncMock(), close=AsyncMock())
-    existing = SimpleNamespace(host="db.old.internal", port=5432)
+    from app.core.encryption import encryption_service
+
+    # An install moving off a password login: the saved record still has it.
+    existing = SimpleNamespace(
+        host="db.old.internal", port=5432,
+        username="sinas", password=encryption_service.encrypt("old-password"),
+    )
     result = MagicMock(scalar_one_or_none=MagicMock(return_value=existing))
     session = MagicMock(execute=AsyncMock(return_value=result), commit=AsyncMock())
     session_cm = MagicMock(
@@ -107,4 +113,33 @@ async def test_builtin_database_uses_the_direct_port():
     assert (kwargs["host"], kwargs["port"], kwargs["user"]) == ("127.0.0.1", 6432, BASE["database_user"])
     conn.execute.assert_not_awaited()  # sinas_data exists: no CREATE DATABASE
     assert (existing.host, existing.port) == ("127.0.0.1", 6432)
+    assert existing.username == BASE["database_user"]
+    assert encryption_service.decrypt(existing.password) == BASE["database_password"]
     session.commit.assert_awaited()
+
+
+async def test_builtin_database_left_alone_when_unchanged():
+    from app.core.encryption import encryption_service
+    from app.scheduler import service as scheduler_service
+
+    s = Settings(**BASE, database_direct_host="db.internal", builtin_database_enabled=True)
+    conn = MagicMock(fetchval=AsyncMock(return_value=1), execute=AsyncMock(), close=AsyncMock())
+    saved = encryption_service.encrypt(BASE["database_password"])
+    existing = SimpleNamespace(
+        host="db.internal", port=5432, username=BASE["database_user"], password=saved
+    )
+    result = MagicMock(scalar_one_or_none=MagicMock(return_value=existing))
+    session = MagicMock(execute=AsyncMock(return_value=result), commit=AsyncMock())
+    session_cm = MagicMock(
+        __aenter__=AsyncMock(return_value=session), __aexit__=AsyncMock(return_value=False)
+    )
+    with (
+        patch.object(scheduler_service, "settings", s),
+        patch.object(scheduler_service, "asyncpg") as pg,
+        patch.object(scheduler_service, "AsyncSessionLocal", return_value=session_cm),
+    ):
+        pg.connect = AsyncMock(return_value=conn)
+        await scheduler_service._initialize_builtin_database()
+
+    assert existing.password == saved
+    session.commit.assert_not_awaited()

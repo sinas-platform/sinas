@@ -50,6 +50,17 @@ async def _maintain_tool_result_partitions() -> None:
             logger.info(f"Dropped {dropped} expired tool_call_results partition(s)")
 
 
+def _saved_password(ciphertext: str | None) -> str | None:
+    """A saved connection password, or None when it can't be read back
+    (a rotated ENCRYPTION_KEY): then it is saved again."""
+    if not ciphertext:
+        return None
+    try:
+        return encryption_service.decrypt(ciphertext)
+    except Exception:
+        return None
+
+
 async def _initialize_builtin_database() -> None:
     """Ensure the sinas_data database and its Database Connection record exist."""
     if not settings.builtin_database_enabled:
@@ -95,13 +106,22 @@ async def _initialize_builtin_database() -> None:
         existing = result.scalar_one_or_none()
 
         if existing:
-            # Ensure it points at postgres directly (not pgbouncer)
+            # Keep it on the deployment's own login and direct address (not
+            # pgbouncer): moving to a database proxy changes the port, and
+            # often the user and password too (an IAM login).
+            changed = []
             if (existing.host, existing.port) != (direct_host, settings.direct_port):
                 existing.host, existing.port = direct_host, settings.direct_port
+                changed.append(f"address {direct_host}:{settings.direct_port}")
+            if existing.username != settings.database_user:
+                existing.username = settings.database_user
+                changed.append("user")
+            if _saved_password(existing.password) != settings.database_password:
+                existing.password = encryption_service.encrypt(settings.database_password)
+                changed.append("password")
+            if changed:
                 await db.commit()
-                print(
-                    f"✅ Updated built-in database connection to {direct_host}:{settings.direct_port}"
-                )
+                print(f"✅ Updated built-in database connection ({', '.join(changed)})")
             return
 
         connection = DatabaseConnection(
