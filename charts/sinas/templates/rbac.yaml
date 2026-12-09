@@ -21,6 +21,30 @@ metadata:
   name: {{ include "sinas.executorManagerSA" . }}
   labels:
     {{- include "sinas.labels" . | nindent 4 }}
+  {{- /* The pods on this ServiceAccount run the database proxy too, which
+         logs in as the cloud identity these annotations map it to. */}}
+  {{- if include "sinas.databaseProxyOn" . }}
+  {{- with ((.Values.databaseProxy).serviceAccount).annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
+{{- end }}
+{{- if and (include "sinas.databaseProxyOn" .) (ne (((.Values.databaseProxy).serviceAccount).create) false) }}
+---
+## The database proxy's identity, for the pods that connect to PostgreSQL
+## and don't use the Kubernetes API (databaseProxy.serviceAccount).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "sinas.databaseProxySA" . }}
+  labels:
+    {{- include "sinas.labels" . | nindent 4 }}
+  {{- with ((.Values.databaseProxy).serviceAccount).annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: false
 {{- end }}
 {{- if include "sinas.codeExecutionOn" . }}
 ---

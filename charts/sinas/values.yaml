@@ -416,6 +416,81 @@ pgbouncer:
       cpu: 50m
       memory: 64Mi
 
+## Database proxy — an optional sidecar that connects Sinas to an external
+## PostgreSQL on its behalf, for cloud databases that log a workload in
+## with its own identity instead of a password (Google Cloud SQL and AlloyDB
+## Auth Proxies with --auto-iam-authn, and any proxy that works the same
+## way). Off by default; nothing about any one provider is built in: the
+## image, its flags and its probe all come from here. Example values files
+## for Cloud SQL and AlloyDB: charts/sinas/examples/.
+##
+## When enabled:
+##   - every pod that connects to PostgreSQL runs the proxy as a native
+##     sidecar (an init container with restartPolicy: Always, which starts
+##     before the pod's own container and stops after it; Kubernetes 1.29+):
+##     pgbouncer, backend, queue-worker, queue-agent, queue-agent-sub,
+##     queue-pipeline, scheduler and cdc-worker;
+##   - pgbouncer connects to the proxy on 127.0.0.1:<port>, and so do the
+##     Sinas processes' direct connections (migrations, the built-in
+##     sinas_data database);
+##   - the bundled postgres is not deployed, and postgres.external.host and
+##     postgres.external.tls must be left empty (the proxy is the way to the
+##     database, and encrypts the connection itself);
+##   - postgres.user is the database login the proxy logs in as (for Cloud
+##     SQL: the IAM user, e.g. sinas@my-project.iam). postgres.password is
+##     still required: pgbouncer uses it to authenticate the Sinas pods.
+##     Give it a random value that is not a database password: with a proxy
+##     that logs the workload in, the database never checks it.
+## The sinas_data database must exist (created by an operator, owned by the
+## same owner role as sinas) unless features.builtinDatabase=false: Sinas
+## then never needs CREATEDB. Database roles and ownership: the Kubernetes
+## docs, "Database proxy (log in without a password)".
+databaseProxy:
+  enabled: false
+  ## Full image reference (required when enabled), e.g. a digest-pinned
+  ## gcr.io/cloud-sql-connectors/cloud-sql-proxy:<version>@sha256:<digest>.
+  image: ""
+  imagePullPolicy: IfNotPresent
+  ## Where the proxy listens, on 127.0.0.1 in every pod. Not 5432, which is
+  ## pgbouncer's. The args must make the proxy listen here: they are
+  ## rendered as templates, so "--port={{ .Values.databaseProxy.port }}"
+  ## keeps the two in step.
+  port: 6432
+  ## The proxy's arguments (templates, see port). Typically its listen
+  ## address and port, how it logs in, its health server, and the instance.
+  args: []
+  env: []
+  ## Over the global containerSecurityContext, merged the same way as the
+  ## per-component securityContext maps above. The pod-level settings
+  ## (runAsUser, seccomp, ...) are the pod's: pgbouncer's or the Sinas
+  ## pods'.
+  securityContext: {}
+  resources: {}
+  ## Probes of the sidecar container, as Kubernetes takes them, e.g. an
+  ## httpGet on the proxy's health server. A startupProbe holds the pod's
+  ## own container back until the proxy is ready to connect.
+  startupProbe: {}
+  livenessProbe: {}
+  ## Labels added to every pod that runs the proxy, e.g. one a workload
+  ## identity webhook selects pods by.
+  podLabels: {}
+  ## The identity the proxy logs in with: a Kubernetes ServiceAccount that
+  ## the cloud's workload identity maps to a cloud identity.
+  ##   - The pods that don't use the Kubernetes API (pgbouncer, and the
+  ##     Sinas pods when code execution and the System page's pod list are
+  ##     off) run as this ServiceAccount, without an API token.
+  ##   - The pods that do use it run as the executor-manager ServiceAccount
+  ##     the chart creates, which gets the same annotations: map BOTH
+  ##     ServiceAccounts to the cloud identity.
+  serviceAccount:
+    ## Create it; false uses an existing ServiceAccount named `name`.
+    create: true
+    ## Empty: <release>-database.
+    name: ""
+    ## On this ServiceAccount and the executor-manager one, e.g. GKE's
+    ## iam.gke.io/gcp-service-account: <name>@<project>.iam.gserviceaccount.com
+    annotations: {}
+
 ## File storage — shared volume for uploaded files (/var/sinas/files).
 ## Mounted into backend, queue-worker, queue-agent, queue-agent-sub,
 ## queue-pipeline, scheduler. Every one of those pods reads and writes the

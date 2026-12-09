@@ -1,4 +1,4 @@
-{{- if not ((.Values.postgres).external).host }}
+{{- if not (include "sinas.postgresExternal" .) }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:

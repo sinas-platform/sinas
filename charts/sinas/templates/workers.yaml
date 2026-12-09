@@ -18,11 +18,13 @@ spec:
       labels:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: queue-worker
+        {{- with (include "sinas.databaseProxy.podLabels" . | trim) }}{{ . | nindent 8 }}{{- end }}
     spec:
       {{- include "sinas.podServiceAccount" (dict "root" . "needsApi" (include "sinas.codeExecutionOn" .)) | trim | nindent 6 }}
       {{- include "sinas.imagePullSecrets" . | nindent 6 }}
       {{- with (include "sinas.scheduling" (dict "values" (.Values.queueWorker) "root" . "inherit" true) | trim) }}{{ . | nindent 6 }}{{- end }}
       {{- with (include "sinas.podSecurityContextBlock" (dict "root" . "values" (.Values.queueWorker)) | trim) }}{{ . | nindent 6 }}{{- end }}
+      {{- with (include "sinas.databaseProxy.initContainers" . | trim) }}{{ . | nindent 6 }}{{- end }}
       containers:
         - name: queue-worker
           image: {{ include "sinas.image.backend" . }}
@@ -69,11 +71,13 @@ spec:
       labels:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: queue-agent
+        {{- with (include "sinas.databaseProxy.podLabels" . | trim) }}{{ . | nindent 8 }}{{- end }}
     spec:
       {{- include "sinas.podServiceAccount" (dict "root" . "needsApi" (include "sinas.codeExecutionOn" .)) | trim | nindent 6 }}
       {{- include "sinas.imagePullSecrets" . | nindent 6 }}
       {{- with (include "sinas.scheduling" (dict "values" (.Values.queueAgent) "root" . "inherit" true) | trim) }}{{ . | nindent 6 }}{{- end }}
       {{- with (include "sinas.podSecurityContextBlock" (dict "root" . "values" (.Values.queueAgent)) | trim) }}{{ . | nindent 6 }}{{- end }}
+      {{- with (include "sinas.databaseProxy.initContainers" . | trim) }}{{ . | nindent 6 }}{{- end }}
       containers:
         - name: queue-agent
           image: {{ include "sinas.image.backend" . }}
@@ -128,12 +132,14 @@ spec:
       labels:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: queue-agent-sub
+        {{- with (include "sinas.databaseProxy.podLabels" . | trim) }}{{ . | nindent 8 }}{{- end }}
     spec:
       ## Same as queue-agent: the agent codeExecution tool creates sandbox pods.
       {{- include "sinas.podServiceAccount" (dict "root" . "needsApi" (include "sinas.codeExecutionOn" .)) | trim | nindent 6 }}
       {{- include "sinas.imagePullSecrets" . | nindent 6 }}
       {{- with (include "sinas.scheduling" (dict "values" $qs "root" . "inherit" true) | trim) }}{{ . | nindent 6 }}{{- end }}
       {{- with (include "sinas.podSecurityContextBlock" (dict "root" . "values" $qs) | trim) }}{{ . | nindent 6 }}{{- end }}
+      {{- with (include "sinas.databaseProxy.initContainers" . | trim) }}{{ . | nindent 6 }}{{- end }}
       containers:
         - name: queue-agent-sub
           image: {{ include "sinas.image.backend" . }}
@@ -186,13 +192,15 @@ spec:
       labels:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: queue-pipeline
+        {{- with (include "sinas.databaseProxy.podLabels" . | trim) }}{{ . | nindent 8 }}{{- end }}
     spec:
       ## Orchestration only (steps run on the function/agent workers): no
       ## Kubernetes API access, so no token.
-      automountServiceAccountToken: false
+      {{- include "sinas.podServiceAccount" (dict "root" . "needsApi" false) | trim | nindent 6 }}
       {{- include "sinas.imagePullSecrets" . | nindent 6 }}
       {{- with (include "sinas.scheduling" (dict "values" $qp "root" . "inherit" true) | trim) }}{{ . | nindent 6 }}{{- end }}
       {{- with (include "sinas.podSecurityContextBlock" (dict "root" . "values" $qp) | trim) }}{{ . | nindent 6 }}{{- end }}
+      {{- with (include "sinas.databaseProxy.initContainers" . | trim) }}{{ . | nindent 6 }}{{- end }}
       containers:
         - name: queue-pipeline
           image: {{ include "sinas.image.backend" . }}
@@ -239,11 +247,13 @@ spec:
       labels:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: scheduler
+        {{- with (include "sinas.databaseProxy.podLabels" . | trim) }}{{ . | nindent 8 }}{{- end }}
     spec:
       {{- include "sinas.podServiceAccount" (dict "root" . "needsApi" (include "sinas.codeExecutionOn" .)) | trim | nindent 6 }}
       {{- include "sinas.imagePullSecrets" . | nindent 6 }}
       {{- with (include "sinas.scheduling" (dict "values" (.Values.scheduler) "root" . "inherit" true) | trim) }}{{ . | nindent 6 }}{{- end }}
       {{- with (include "sinas.podSecurityContextBlock" (dict "root" . "values" (.Values.scheduler)) | trim) }}{{ . | nindent 6 }}{{- end }}
+      {{- with (include "sinas.databaseProxy.initContainers" . | trim) }}{{ . | nindent 6 }}{{- end }}
       containers:
         - name: scheduler
           image: {{ include "sinas.image.backend" . }}
@@ -290,11 +300,13 @@ spec:
       labels:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: cdc-worker
+        {{- with (include "sinas.databaseProxy.podLabels" . | trim) }}{{ . | nindent 8 }}{{- end }}
     spec:
-      automountServiceAccountToken: false
+      {{- include "sinas.podServiceAccount" (dict "root" . "needsApi" false) | trim | nindent 6 }}
       {{- include "sinas.imagePullSecrets" . | nindent 6 }}
       {{- with (include "sinas.scheduling" (dict "values" (.Values.cdcWorker) "root" . "inherit" true) | trim) }}{{ . | nindent 6 }}{{- end }}
       {{- with (include "sinas.podSecurityContextBlock" (dict "root" . "values" (.Values.cdcWorker)) | trim) }}{{ . | nindent 6 }}{{- end }}
+      {{- with (include "sinas.databaseProxy.initContainers" . | trim) }}{{ . | nindent 6 }}{{- end }}
       containers:
         - name: cdc-worker
           image: {{ include "sinas.image.backend" . }}

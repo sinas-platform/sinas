@@ -364,6 +364,40 @@ jobs:
           grep -q 'heartbeatMaxAgeSeconds (20) must be at least 3x' /tmp/probes-err.txt
           python .github/scripts/check_pod_security.py /tmp/probes.yaml /tmp/probes-lite.yaml
 
+      - name: helm template (database proxy sidecar)
+        run: |
+          B=(--set domain=ci.example.com
+            --set secrets.secretKey=ci --set secrets.encryptionKey=ci
+            --set postgres.password=ci --set clickhouse.password=ci --set fileStorage.allowEphemeral=true)
+          C=.github/scripts/check_chart_renders.py
+          EX=charts/sinas/examples
+          helm lint charts/sinas "${B[@]}" -f $EX/database-proxy-cloud-sql.yaml
+          helm template ci charts/sinas "${B[@]}" -f $EX/database-proxy-cloud-sql.yaml > /tmp/dbp.yaml
+          helm template ci charts/sinas "${B[@]}" > /tmp/dbp-control.yaml
+          python $C database-proxy /tmp/dbp.yaml /tmp/dbp-control.yaml
+          helm template ci charts/sinas "${B[@]}" -f $EX/database-proxy-alloydb.yaml > /tmp/dbp-alloydb.yaml
+          python .github/scripts/check_pod_security.py /tmp/dbp.yaml /tmp/dbp-alloydb.yaml
+          # all-in-one: the one backend pod and pgbouncer run the proxy
+          helm template ci charts/sinas -f charts/sinas/values-lite.yaml "${B[@]}" \
+            -f $EX/database-proxy-cloud-sql.yaml > /tmp/dbp-lite.yaml
+          test "$(grep -c 'name: database-proxy$' /tmp/dbp-lite.yaml)" -eq 2
+          python .github/scripts/check_pod_security.py /tmp/dbp-lite.yaml
+          # an existing ServiceAccount: none created, the pods use it
+          helm template ci charts/sinas "${B[@]}" -f $EX/database-proxy-cloud-sql.yaml \
+            --set databaseProxy.serviceAccount.create=false \
+            --set databaseProxy.serviceAccount.name=db-identity > /tmp/dbp-sa.yaml
+          ! grep -q 'name: ci-database$' /tmp/dbp-sa.yaml || exit 1
+          grep -q 'serviceAccountName: db-identity' /tmp/dbp-sa.yaml
+          # off (default): nothing of it rendered
+          ! grep -q -e 'database-proxy' -e 'DATABASE_DIRECT_PORT' -e 'ci-database' /tmp/dbp-control.yaml || exit 1
+          # contradictions are render errors
+          bad() { ! helm template ci charts/sinas "${B[@]}" -f $EX/database-proxy-cloud-sql.yaml "$@" > /dev/null 2>&1; }
+          bad --set databaseProxy.image=
+          bad --set databaseProxy.port=5432
+          bad --set postgres.external.host=10.9.8.7
+          bad --set postgres.external.tls.mode=require
+          bad --kube-version 1.28.0
+
       - name: helm template (external Postgres, verified TLS)
         run: |
           B=(--set domain=ci.example.com

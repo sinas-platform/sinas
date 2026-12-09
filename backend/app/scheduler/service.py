@@ -67,7 +67,7 @@ async def _initialize_builtin_database() -> None:
     try:
         conn = await asyncpg.connect(
             host=direct_host,
-            port=int(settings.database_port),
+            port=settings.direct_port,
             user=settings.database_user,
             password=settings.database_password,
             database=settings.database_name,
@@ -95,18 +95,20 @@ async def _initialize_builtin_database() -> None:
         existing = result.scalar_one_or_none()
 
         if existing:
-            # Ensure host points at postgres directly (not pgbouncer)
-            if existing.host != direct_host:
-                existing.host = direct_host
+            # Ensure it points at postgres directly (not pgbouncer)
+            if (existing.host, existing.port) != (direct_host, settings.direct_port):
+                existing.host, existing.port = direct_host, settings.direct_port
                 await db.commit()
-                print(f"✅ Updated built-in database connection host to {direct_host}")
+                print(
+                    f"✅ Updated built-in database connection to {direct_host}:{settings.direct_port}"
+                )
             return
 
         connection = DatabaseConnection(
             name="built-in",
             connection_type="postgresql",
             host=direct_host,
-            port=int(settings.database_port),
+            port=settings.direct_port,
             database="sinas_data",
             username=settings.database_user,
             password=encryption_service.encrypt(settings.database_password),

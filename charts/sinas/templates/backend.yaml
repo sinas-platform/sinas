@@ -17,6 +17,7 @@ spec:
       labels:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: backend
+        {{- with (include "sinas.databaseProxy.podLabels" . | trim) }}{{ . | nindent 8 }}{{- end }}
     spec:
       ## API identity only where something in the pod uses it: code execution
       ## (sandbox / trusted-worker pods) or the System page's pod list.
@@ -30,6 +31,7 @@ spec:
           hostnames:
             - {{ .Values.smtp.host | quote }}
       {{- end }}
+      {{- with (include "sinas.databaseProxy.initContainers" . | trim) }}{{ . | nindent 6 }}{{- end }}
       containers:
         - name: backend
           ## allInOne uses the lite image: backend + the console's built SPA
