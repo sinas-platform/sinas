@@ -2,7 +2,7 @@ import json
 import os
 import ssl
 from typing import Optional
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from pydantic import ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings
@@ -23,6 +23,10 @@ class Settings(BaseSettings):
 
     # Direct postgres connection (bypasses pgbouncer, used for migrations)
     database_direct_host: Optional[str] = None
+    # Its port, when it differs from DATABASE_PORT (pgbouncer's): a database
+    # proxy next to each process (the chart's databaseProxy) listens on
+    # another port on 127.0.0.1. Unset = DATABASE_PORT.
+    database_direct_port: Optional[str] = None
     # TLS of the direct connections (migrations, CREATE DATABASE for the
     # built-in database): a libpq sslmode, and the server CA (PEM path) for
     # verify-ca / verify-full. Unset = each driver's default ("prefer": TLS
@@ -43,12 +47,23 @@ class Settings(BaseSettings):
             )
         return v
 
+    def _credentials(self) -> str:
+        """`user:password` for a database URL, each percent-encoded: a login
+        such as a cloud IAM user (`name@project.iam`) or a password with
+        `@`, `:` or `/` in it would otherwise break the URL apart."""
+        return f"{quote(self.database_user, safe='')}:{quote(self.database_password, safe='')}"
+
+    @property
+    def direct_port(self) -> int:
+        """The port of the direct (non-pgbouncer) connections."""
+        return int(self.database_direct_port or self.database_port)
+
     @property
     def get_database_url(self) -> str:
         """Build database URL from components if not explicitly set."""
         if self.database_url:
             return self.database_url
-        return f"postgresql://{self.database_user}:{self.database_password}@{self.database_host}:{self.database_port}/{self.database_name}"
+        return f"postgresql://{self._credentials()}@{self.database_host}:{self.database_port}/{self.database_name}"
 
     @property
     def get_database_direct_url(self) -> str:
@@ -58,7 +73,7 @@ class Settings(BaseSettings):
         DATABASE_DIRECT_SSLMODE is set (psycopg2 hands them to libpq).
         """
         host = self.database_direct_host or self.database_host
-        url = f"postgresql://{self.database_user}:{self.database_password}@{host}:{self.database_port}/{self.database_name}"
+        url = f"postgresql://{self._credentials()}@{host}:{self.direct_port}/{self.database_name}"
         params = {}
         if self.database_direct_sslmode:
             params["sslmode"] = self.database_direct_sslmode

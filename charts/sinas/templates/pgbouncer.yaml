@@ -1,3 +1,4 @@
+{{- include "sinas.databaseProxy.validate" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -16,11 +17,13 @@ spec:
       labels:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: pgbouncer
+        {{- with (include "sinas.databaseProxy.podLabels" . | trim) }}{{ . | nindent 8 }}{{- end }}
     spec:
-      automountServiceAccountToken: false
+      {{- include "sinas.podServiceAccount" (dict "root" . "needsApi" false) | trim | nindent 6 }}
       {{- with (include "sinas.scheduling" (dict "values" (.Values.pgbouncer) "root" . "inherit" true) | trim) }}{{ . | nindent 6 }}{{- end }}
       {{- with (include "sinas.imagePullSecrets" . | trim) }}{{ . | nindent 6 }}{{- end }}
       {{- with (include "sinas.podSecurityContextBlock" (dict "root" . "values" (.Values.pgbouncer) "imageUser" (dict "runAsUser" 70 "runAsGroup" 70 "fsGroup" 70)) | trim) }}{{ . | nindent 6 }}{{- end }}
+      {{- with (include "sinas.databaseProxy.initContainers" . | trim) }}{{ . | nindent 6 }}{{- end }}
       containers:
         - name: pgbouncer
           image: {{ include "sinas.image.pgbouncer" . }}
@@ -29,13 +32,23 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          ## The image's DB_* settings, not a DATABASE_URL: its entrypoint
+          ## splits a URL on `:` and `@` without decoding it, which breaks a
+          ## login with an `@` in it (a cloud IAM user) or a password with a
+          ## `:`. They are the same settings the URL would have produced.
           env:
-            - name: DATABASE_PASSWORD
+            - name: DB_USER
+              value: {{ .Values.postgres.user | quote }}
+            - name: DB_PASSWORD
               valueFrom:
                 secretKeyRef:
                   {{- include "sinas.dbPasswordRef" . | nindent 18 }}
-            - name: DATABASE_URL
-              value: "postgres://{{ .Values.postgres.user }}:$(DATABASE_PASSWORD)@{{ ((.Values.postgres).external).host | default "postgres" }}:5432/{{ .Values.postgres.database }}"
+            - name: DB_HOST
+              value: {{ include "sinas.postgresServerHost" . | quote }}
+            - name: DB_PORT
+              value: {{ include "sinas.postgresServerPort" . | quote }}
+            - name: DB_NAME
+              value: {{ .Values.postgres.database | quote }}
             - name: POOL_MODE
               value: {{ .Values.pgbouncer.poolMode | quote }}
             - name: MAX_CLIENT_CONN

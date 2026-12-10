@@ -430,7 +430,9 @@ false`. See [ClickHouse](/getting-started/environment-variables#clickhouse-optio
 stays in the cluster and pools against the external instance; the backend
 also connects to it directly, bypassing PgBouncer, for migrations and to
 create the built-in `sinas_data` database. The database and user must exist;
-the user needs `CREATEDB` unless `features.builtinDatabase: false`.
+the user needs `CREATEDB` unless `sinas_data` already exists or
+`features.builtinDatabase: false`. To log in with a cloud identity instead of
+a password, see [Database proxy](#database-proxy-log-in-without-a-password).
 
 ```yaml
 postgres:
@@ -484,6 +486,135 @@ kubectl create configmap sinas-db-ca -n sinas --from-file=ca.crt
 A private IP is blocked by the default NetworkPolicy unless allowed: an IPv4
 `host` is allowed on 5432 automatically; for a DNS name, add its range to
 `networkPolicy.egressCidrs`.
+
+## Database proxy (log in without a password)
+
+Some managed PostgreSQL services log a workload in with its own cloud
+identity through a proxy that runs next to it, so no database password
+exists at all: Google Cloud SQL and AlloyDB, through their Auth Proxies with
+`--auto-iam-authn`. `databaseProxy` runs such a proxy as a sidecar in every
+pod that connects to PostgreSQL. The chart knows nothing about any one
+provider: the image, its arguments and its probes come from values.
+Example values files: `charts/sinas/examples/database-proxy-cloud-sql.yaml`
+and `database-proxy-alloydb.yaml`.
+
+```bash
+helm upgrade --install sinas charts/sinas -n sinas -f my-values.yaml \
+  -f charts/sinas/examples/database-proxy-cloud-sql.yaml
+```
+
+What changes when it's on:
+
+- PgBouncer, the backend and every worker pod (`queue-worker`,
+  `queue-agent`, `queue-agent-sub`, `queue-pipeline`, `scheduler`,
+  `cdc-worker`) run the proxy as a native sidecar: an init container with
+  `restartPolicy: Always`, started before the pod's own container and
+  stopped after it. This needs Kubernetes 1.29 or later. The console doesn't
+  connect to PostgreSQL and doesn't run it.
+- PgBouncer connects to the proxy on `127.0.0.1:<databaseProxy.port>`, and so
+  do the Sinas processes' direct connections: migrations, the `sinas_data`
+  check and the built-in database connection (`DATABASE_DIRECT_HOST` and
+  `DATABASE_DIRECT_PORT`).
+- The bundled PostgreSQL isn't deployed. `postgres.external.host` and
+  `postgres.external.tls` must stay empty: the proxy is the way to the
+  database and encrypts that connection itself.
+- `postgres.user` is the login the proxy logs in as, e.g. the IAM user
+  `sinas@my-project.iam`. `postgres.password` is still required, because
+  PgBouncer uses it to authenticate the Sinas pods. Give it a random value
+  that is not a database password; the database never checks it.
+
+| Value | Default | Description |
+|---|---|---|
+| `databaseProxy.enabled` | `false` | Run the proxy. |
+| `databaseProxy.image` | — | Full image reference, required. Pin it by digest. |
+| `databaseProxy.port` | `6432` | Where the proxy listens on `127.0.0.1`. Not `5432` (PgBouncer's). |
+| `databaseProxy.args` | `[]` | The proxy's arguments, rendered as templates: `--port={{ .Values.databaseProxy.port }}` keeps the two in step. |
+| `databaseProxy.env` | `[]` | Extra environment variables. |
+| `databaseProxy.startupProbe` / `livenessProbe` | — | Probes as Kubernetes takes them. A startup probe holds the pod's own container back until the proxy is ready. |
+| `databaseProxy.securityContext` | — | Merged over `containerSecurityContext`, like the per-component maps. |
+| `databaseProxy.resources` | — | Requests and limits of the sidecar. |
+| `databaseProxy.podLabels` | — | Labels on every pod that runs the proxy, e.g. for a workload identity webhook. |
+| `databaseProxy.serviceAccount.create` / `name` | `true` / `<release>-database` | The ServiceAccount the proxy's pods run as. `create: false` uses an existing one by `name`. |
+| `databaseProxy.serviceAccount.annotations` | — | On that ServiceAccount and on `<release>-executor-manager`, e.g. `iam.gke.io/gcp-service-account`. |
+
+### Identity
+
+The proxy logs in as the pod's ServiceAccount, mapped to a cloud identity by
+the cloud's workload identity. Pods that don't use the Kubernetes API
+(PgBouncer, and the Sinas pods when code execution and the System page's pod
+list are off) run as `<release>-database`, without an API token. Pods that
+do use it keep `<release>-executor-manager`, which gets the same
+annotations. Map both ServiceAccounts to the cloud identity; on GKE, give
+each `roles/iam.workloadIdentityUser` on the Google service account.
+
+### Network
+
+With the default NetworkPolicy, allow the instance's private IP on the port
+the proxy connects to (Cloud SQL `3307`, AlloyDB `5433`) in
+`networkPolicy.egressCidrs`. The proxy's calls to the provider's API (443)
+and to the node's metadata server are already allowed.
+
+### Database roles and ownership
+
+Every object belongs to one owner role that nobody logs in as, and the
+proxy's login acts as that role in every session. Objects that later
+migrations create, and tables that users create in the built-in database,
+are then owned by it automatically, and replacing the login is one `GRANT`.
+Run this once, as an administrator (on Cloud SQL, a member of
+`cloudsqlsuperuser`, which must also be a member of the roles it hands
+objects to):
+
+```sql
+CREATE ROLE sinas_owner NOLOGIN;
+GRANT sinas_owner TO "sinas@my-project.iam";
+GRANT sinas_owner TO CURRENT_USER;     -- managed services without a superuser
+CREATE DATABASE sinas OWNER sinas_owner;
+CREATE DATABASE sinas_data OWNER sinas_owner;   -- Sinas then never needs CREATEDB
+ALTER ROLE "sinas@my-project.iam" IN DATABASE sinas SET role = 'sinas_owner';
+ALTER ROLE "sinas@my-project.iam" IN DATABASE sinas_data SET role = 'sinas_owner';
+```
+
+And in each of the two databases:
+
+```sql
+ALTER SCHEMA public OWNER TO sinas_owner;
+-- Only if other roles read the database: what they may read in future tables.
+ALTER DEFAULT PRIVILEGES FOR ROLE sinas_owner IN SCHEMA public
+  GRANT SELECT ON TABLES TO sinas_read;
+```
+
+Moving an existing install from a password login (`sinas` here): stop Sinas,
+then in **each** database (`REASSIGN OWNED` works per database):
+
+```sql
+GRANT sinas TO CURRENT_USER;           -- managed services without a superuser
+REASSIGN OWNED BY sinas TO sinas_owner;
+```
+
+Then set the `ALTER ROLE ... SET role` lines above, switch the values to
+the proxy, start Sinas, and check that nothing is left with another owner;
+this returns no rows:
+
+```sql
+SELECT n.nspname, c.relname, pg_get_userbyid(c.relowner) AS owner
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname NOT LIKE 'pg_toast%'
+  AND pg_get_userbyid(c.relowner) <> 'sinas_owner';
+```
+
+Finally drop the old login: `DROP OWNED BY sinas;` in each database (its
+remaining grants), then `DROP ROLE sinas;`.
+
+### Providers that use a token as the password
+
+Azure Database for PostgreSQL with Microsoft Entra ID and Amazon RDS or
+Aurora with IAM authentication log a workload in with a short-lived token
+used as the password (about an hour for Entra ID, 15 minutes for RDS),
+fetched for each new connection. Neither offers a sidecar that logs in for
+the workload, and Sinas and PgBouncer read a fixed password, so these stay
+on a password login for now. Amazon RDS Proxy works today as an ordinary
+`postgres.external.host` with a password.
 
 ## External Redis (Memorystore, ElastiCache, Azure Cache)
 
@@ -746,7 +877,9 @@ every key; one shared tag is not enough. An empty key keeps the default.
 | PgBouncer | `edoburu/pgbouncer:v1.26.1-p0` | Connection pooler, always rendered. A replacement must use the same env-var configuration and include `pg_isready` | `pgbouncer.image` |
 | ClickHouse | `clickhouse/clickhouse-server:24-alpine` | Request and execution logs (not rendered with `clickhouse.enabled: false`) | `clickhouse.image` |
 
-There are no init containers or sidecars. A custom executor image (see
+There are no other init containers or sidecars, except the optional
+[database proxy](#database-proxy-log-in-without-a-password), whose image is
+`databaseProxy.image` (no default). A custom executor image (see
 [Executor image and cold-start latency](#executor-image-and-cold-start-latency))
 goes in `executor.image` the same way.
 

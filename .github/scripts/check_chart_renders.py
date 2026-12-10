@@ -146,7 +146,7 @@ def postgres_tls(docs: list[dict]) -> None:
     env = env_of(c)
     assert env["SERVER_TLS_SSLMODE"]["value"] == "verify-full", env.keys()
     assert env["SERVER_TLS_CA_FILE"]["value"] == ca_path
-    assert "@10.9.8.7:5432/" in env["DATABASE_URL"]["value"]
+    assert (env["DB_HOST"]["value"], env["DB_PORT"]["value"]) == ("10.9.8.7", "5432"), env.keys()
     has_ca(pgb, c)
 
     found = sinas_containers(docs)
@@ -157,6 +157,47 @@ def postgres_tls(docs: list[dict]) -> None:
         assert env["DATABASE_DIRECT_SSLMODE"]["value"] == "verify-full", workload
         assert env["DATABASE_DIRECT_SSLROOTCERT"]["value"] == ca_path, workload
         has_ca(spec, c)
+    assert "postgres" not in by_kind(docs, "StatefulSet")
+
+
+def database_proxy(docs: list[dict]) -> None:
+    """databaseProxy (the Cloud SQL example values): every pod that connects
+    to PostgreSQL runs the proxy as a native sidecar, pgbouncer and the
+    direct connections go to it on loopback, no bundled postgres, and each
+    pod runs as an identity the proxy can log in with."""
+    specs = pod_specs(docs)
+    sas = by_kind(docs, "ServiceAccount")
+    annotated = {
+        n for n, sa in sas.items()
+        if "iam.gke.io/gcp-service-account" in (sa["metadata"].get("annotations") or {})
+    }
+
+    def has_proxy(name: str, spec: dict) -> None:
+        init = {c["name"]: c for c in spec.get("initContainers", [])}
+        proxy = init["database-proxy"]
+        assert proxy["restartPolicy"] == "Always", name
+        assert "--port=6432" in proxy["args"], (name, proxy["args"])
+        assert proxy["startupProbe"]["httpGet"]["path"] == "/startup", name
+        sa = spec.get("serviceAccountName")
+        assert sa in annotated, (name, sa, sorted(annotated))
+
+    pgb = specs["pgbouncer"]
+    env = env_of(pgb["containers"][0])
+    assert (env["DB_HOST"]["value"], env["DB_PORT"]["value"]) == ("127.0.0.1", "6432"), env.keys()
+    assert env["DB_USER"]["value"] == "sinas@my-project.iam"
+    assert pgb.get("automountServiceAccountToken") is False
+    has_proxy("pgbouncer", pgb)
+
+    found = sinas_containers(docs)
+    assert {w for w, _, _ in found} == SINAS_WORKLOADS, sorted(w for w, _, _ in found)
+    for workload, spec, c in found:
+        env = env_of(c)
+        assert env["DATABASE_DIRECT_HOST"]["value"] == "127.0.0.1", workload
+        assert env["DATABASE_DIRECT_PORT"]["value"] == "6432", workload
+        assert env["DATABASE_USER"]["value"] == "sinas@my-project.iam", workload
+        assert "DATABASE_URL" not in env, workload
+        has_proxy(workload, spec)
+    assert "database-proxy" not in str(specs["console"]), "console never connects to PostgreSQL"
     assert "postgres" not in by_kind(docs, "StatefulSet")
 
 
@@ -243,6 +284,7 @@ CHECKS: dict[str, Callable[[list[dict]], None]] = {
     "code-execution-off": code_execution_off,
     "no-api-identity": no_api_identity,
     "postgres-tls": postgres_tls,
+    "database-proxy": database_proxy,
     "clickhouse-off": clickhouse_off,
     "probes": probes,
     "probe-overrides": probe_overrides,

@@ -76,14 +76,20 @@ Role or RoleBinding is rendered and no pod mounts an API token.
 {{- end }}
 
 {{/*
-Pod-spec identity for one Sinas workload. needsApi=true: the
-executor-manager ServiceAccount, token mounted. Otherwise the namespace's
-default ServiceAccount WITHOUT a token (nothing in the pod talks to the
-Kubernetes API). Call with: (dict "root" . "needsApi" <bool>)
+Pod-spec identity for one workload that connects to PostgreSQL.
+needsApi=true: the executor-manager ServiceAccount, token mounted (with the
+database proxy on, it carries databaseProxy.serviceAccount.annotations too).
+Otherwise, WITHOUT a token (nothing in the pod talks to the Kubernetes API):
+the database proxy's ServiceAccount when the proxy is on, else the
+namespace's default one. Call with: (dict "root" . "needsApi" <bool>)
 */}}
 {{- define "sinas.podServiceAccount" -}}
 {{- if .needsApi }}
 serviceAccountName: {{ include "sinas.executorManagerSA" .root }}
+{{- else if include "sinas.databaseProxyOn" .root }}
+## The database proxy's identity (databaseProxy.serviceAccount), no token.
+serviceAccountName: {{ include "sinas.databaseProxySA" .root }}
+automountServiceAccountToken: false
 {{- else }}
 automountServiceAccountToken: false
 {{- end }}
@@ -388,6 +394,127 @@ key: database-password
 {{- end }}
 
 {{/*
+Database proxy (databaseProxy): a sidecar on every pod that connects to
+PostgreSQL, which logs in on Sinas's behalf (values.yaml has the details).
+Paren-safe for `--reuse-values` from a release without the key.
+*/}}
+{{- define "sinas.databaseProxyOn" -}}
+{{- if ((.Values.databaseProxy).enabled) }}true{{- end }}
+{{- end }}
+
+{{- define "sinas.databaseProxySA" -}}
+{{- (((.Values.databaseProxy).serviceAccount).name) | default (printf "%s-database" .Release.Name) -}}
+{{- end }}
+
+{{- define "sinas.databaseProxyPort" -}}
+{{- ((.Values.databaseProxy).port) | default 6432 | int -}}
+{{- end }}
+
+{{/* Whether PostgreSQL is outside the chart: postgres.external.host, or the
+     database proxy (then the bundled postgres is not deployed). */}}
+{{- define "sinas.postgresExternal" -}}
+{{- if or (((.Values.postgres).external).host) (include "sinas.databaseProxyOn" .) }}true{{- end }}
+{{- end }}
+
+{{/* Where pgbouncer's server connections and the Sinas processes' direct
+     ones go: the proxy on loopback, the external host, or the bundled
+     postgres Service. */}}
+{{- define "sinas.postgresServerHost" -}}
+{{- if include "sinas.databaseProxyOn" . -}}
+127.0.0.1
+{{- else -}}
+{{- ((.Values.postgres).external).host | default "postgres" -}}
+{{- end -}}
+{{- end }}
+
+{{- define "sinas.postgresServerPort" -}}
+{{- if include "sinas.databaseProxyOn" . -}}
+{{- include "sinas.databaseProxyPort" . -}}
+{{- else -}}
+5432
+{{- end -}}
+{{- end }}
+
+{{/* Fails the render on a databaseProxy that can't work. */}}
+{{- define "sinas.databaseProxy.validate" -}}
+{{- if include "sinas.databaseProxyOn" . }}
+{{- $dp := .Values.databaseProxy }}
+{{- if not (include "sinas.imageRef" (dict "ref" $dp.image "default" "" "key" "databaseProxy.image")) }}
+{{- fail "databaseProxy.image is required when databaseProxy.enabled: the proxy's full image reference" }}
+{{- end }}
+{{- $port := include "sinas.databaseProxyPort" . | int }}
+{{- if or (lt $port 1) (gt $port 65535) (eq $port 5432) (eq $port 8000) }}
+{{- fail (printf "databaseProxy.port must be a free TCP port other than 5432 (pgbouncer's) and 8000 (the backend's), got %v" $dp.port) }}
+{{- end }}
+{{- if ((.Values.postgres).external).host }}
+{{- fail "databaseProxy replaces postgres.external.host: leave it empty (Sinas reaches the database through the proxy on 127.0.0.1)" }}
+{{- end }}
+{{- if (((.Values.postgres).external).tls).mode }}
+{{- fail "databaseProxy: leave postgres.external.tls empty (the proxy encrypts the connection to the database itself; Sinas talks to it over loopback)" }}
+{{- end }}
+{{- if not (kindIs "slice" ($dp.args | default list)) }}
+{{- fail "databaseProxy.args must be a list" }}
+{{- end }}
+{{- if not (semverCompare ">=1.29.0-0" .Capabilities.KubeVersion.Version) }}
+{{- fail (printf "databaseProxy runs as a native sidecar (an init container with restartPolicy: Always), which needs Kubernetes 1.29 or later; this cluster is %s" .Capabilities.KubeVersion.Version) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* The proxy's container, as an init container with restartPolicy: Always
+     (a native sidecar: started before the pod's own containers, which its
+     startupProbe holds back until it is ready, and stopped after them).
+     Call with: (dict "root" .) ; nindent the result under initContainers. */}}
+{{- define "sinas.databaseProxy.container" -}}
+{{- $root := .root }}
+{{- $dp := $root.Values.databaseProxy }}
+- name: database-proxy
+  image: {{ $dp.image | quote }}
+  imagePullPolicy: {{ $dp.imagePullPolicy | default "IfNotPresent" }}
+  restartPolicy: Always
+  {{- with $dp.args }}
+  args:
+    {{- range . }}
+    - {{ tpl (toString .) $root | quote }}
+    {{- end }}
+  {{- end }}
+  {{- with $dp.env }}
+  env:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with (include "sinas.containerSecurityContextBlock" (dict "root" $root "values" $dp) | trim) }}{{ . | nindent 2 }}{{- end }}
+  {{- with $dp.startupProbe }}
+  startupProbe:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $dp.livenessProbe }}
+  livenessProbe:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $dp.resources }}
+  resources:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+
+{{/* `initContainers:` with the proxy, for a pod spec; empty when it is off. */}}
+{{- define "sinas.databaseProxy.initContainers" -}}
+{{- if include "sinas.databaseProxyOn" . }}
+initContainers:
+  {{- include "sinas.databaseProxy.container" (dict "root" .) | nindent 2 }}
+{{- end }}
+{{- end }}
+
+{{/* databaseProxy.podLabels, for the pod template labels; empty when off. */}}
+{{- define "sinas.databaseProxy.podLabels" -}}
+{{- if include "sinas.databaseProxyOn" . }}
+{{- with .Values.databaseProxy.podLabels }}
+{{- toYaml . }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
 External PostgreSQL TLS (postgres.external.tls). The validated sslmode, or
 empty when unset — then nothing is rendered and pgbouncer and the drivers
 keep their defaults ("prefer": TLS when the server offers it, unverified),
@@ -398,6 +525,7 @@ Paren-safe for `--reuse-values` from a release without the keys.
 {{- $ext := (.Values.postgres).external | default dict }}
 {{- $tls := $ext.tls | default dict }}
 {{- $mode := toString ($tls.mode | default "") }}
+{{- include "sinas.databaseProxy.validate" . }}
 {{- if $mode }}
 {{- if not (has $mode (list "disable" "allow" "prefer" "require" "verify-ca" "verify-full")) }}
 {{- fail (printf "postgres.external.tls.mode must be one of disable, allow, prefer, require, verify-ca, verify-full (got %q)" $mode) }}
@@ -624,10 +752,15 @@ Backend environment — shared by backend, all workers, scheduler, cdc-worker
   value: "5432"
 - name: DATABASE_NAME
   value: {{ .Values.postgres.database | quote }}
-- name: DATABASE_URL
-  value: "postgresql://{{ .Values.postgres.user }}:$(DATABASE_PASSWORD)@pgbouncer:5432/{{ .Values.postgres.database }}"
+{{- /* No DATABASE_URL: the backend builds it from the parts above and
+       percent-encodes the user and password, which a URL assembled here
+       from $(DATABASE_PASSWORD) can't (an IAM login has an `@` in it). */}}
 - name: DATABASE_DIRECT_HOST
-  value: {{ ((.Values.postgres).external).host | default "postgres" | quote }}
+  value: {{ include "sinas.postgresServerHost" . | quote }}
+{{- if include "sinas.databaseProxyOn" . }}
+- name: DATABASE_DIRECT_PORT
+  value: {{ include "sinas.postgresServerPort" . | quote }}
+{{- end }}
 {{- if .Values.clickhouse.enabled }}
 - name: CLICKHOUSE_HOST
   value: clickhouse
