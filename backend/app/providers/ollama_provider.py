@@ -6,7 +6,7 @@ from typing import Any, Optional
 
 import httpx
 
-from .base import BaseLLMProvider
+from .base import BaseLLMProvider, fill_missing, request_body
 from .clients import guard_trace_context, shared_client
 
 
@@ -18,6 +18,49 @@ class OllamaProvider(BaseLLMProvider):
     ):
         super().__init__(api_key, base_url)
         self.base_url = base_url or "http://localhost:11434"
+
+    def _apply_effort(self, params: dict[str, Any]) -> None:
+        """Ollama's own control is `think`: `none` turns thinking off (false);
+        a level goes as is, for models with levels (gpt-oss). A model that
+        can't take it refuses the request."""
+        if self.effort:
+            params["think"] = False if self.effort == "none" else self.effort
+
+    def _payload(
+        self,
+        model: str,
+        messages: list[dict[str, Any]],
+        temperature: float,
+        max_tokens: Optional[int],
+        tools: Optional[list[dict[str, Any]]],
+        stream: bool,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """The /api/chat body and headers. The provider's extra_params go
+        under what Sinas sends: their `options` into the request's options,
+        `extra_headers` under Sinas's own headers, the rest into the body;
+        the agent's effort (`think`) over them."""
+        from .attribution import merge_headers
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": stream,
+            "options": {"temperature": temperature},
+        }
+        if max_tokens:
+            payload["options"]["num_predict"] = max_tokens
+        # Ollama supports tools in recent versions
+        if tools:
+            payload["tools"] = self._convert_tools_to_ollama_format(tools)
+
+        fill_missing(payload, self._default_fields())
+        self._apply_effort(payload)
+
+        extra_headers = payload.get("extra_headers")
+        headers = merge_headers(
+            extra_headers if isinstance(extra_headers, dict) else None, self._request_headers()
+        )
+        return request_body(payload), headers
 
     def _http(self):
         """The shared HTTP client, in a context that leaves it open."""
@@ -36,25 +79,9 @@ class OllamaProvider(BaseLLMProvider):
     ) -> dict[str, Any]:
         """Generate a completion using Ollama API."""
         async with self._http() as client:
-            payload = {
-                "model": model,
-                "messages": messages,
-                "stream": False,
-                "options": {
-                    "temperature": temperature,
-                },
-            }
+            payload, headers = self._payload(model, messages, temperature, max_tokens, tools, stream=False)
 
-            if max_tokens:
-                payload["options"]["num_predict"] = max_tokens
-
-            # Ollama supports tools in recent versions
-            if tools:
-                payload["tools"] = self._convert_tools_to_ollama_format(tools)
-
-            response = await client.post(
-                f"{self.base_url}/api/chat", json=payload, headers=self._request_headers()
-            )
+            response = await client.post(f"{self.base_url}/api/chat", json=payload, headers=headers)
 
             # Debug logging
             if response.status_code != 200:
@@ -64,7 +91,7 @@ class OllamaProvider(BaseLLMProvider):
                 logger.error(f"Ollama API error: {response.status_code}")
                 logger.error(f"URL: {self.base_url}/api/chat")
                 logger.error(f"Payload: {payload}")
-                logger.error(f"Response: {response.text}")
+                logger.error(f"Response: {self.scrub(response.text)}")
 
             response.raise_for_status()
             data = response.json()
@@ -97,23 +124,10 @@ class OllamaProvider(BaseLLMProvider):
     ) -> AsyncIterator[dict[str, Any]]:
         """Generate a streaming completion using Ollama API."""
         async with self._http() as client:
-            payload = {
-                "model": model,
-                "messages": messages,
-                "stream": True,
-                "options": {
-                    "temperature": temperature,
-                },
-            }
-
-            if max_tokens:
-                payload["options"]["num_predict"] = max_tokens
-
-            if tools:
-                payload["tools"] = self._convert_tools_to_ollama_format(tools)
+            payload, headers = self._payload(model, messages, temperature, max_tokens, tools, stream=True)
 
             async with client.stream(
-                "POST", f"{self.base_url}/api/chat", json=payload, headers=self._request_headers()
+                "POST", f"{self.base_url}/api/chat", json=payload, headers=headers
             ) as response:
                 if response.is_error:
                     # Read the body first: the error raised next carries the

@@ -1,13 +1,20 @@
 """Anthropic LLM provider implementation."""
 import copy
+import inspect
 import json
 from collections.abc import AsyncIterator
 from typing import Any, Optional
 
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
+from anthropic.resources.messages import AsyncMessages
 
-from .base import BaseLLMProvider
+from .base import BaseLLMProvider, for_sdk_call, request_body
 from .clients import guard_client, secret_id, shared_client
+
+# The fields `messages.create` / `messages.stream` take as keywords; any other
+# (from `extra_params`) goes in `extra_body` (base.for_sdk_call).
+_CREATE_PARAMS = frozenset(inspect.signature(AsyncMessages.create).parameters) - {"self"}
+_STREAM_PARAMS = frozenset(inspect.signature(AsyncMessages.stream).parameters) - {"self"}
 
 
 def anthropic_client(
@@ -132,10 +139,6 @@ class AnthropicProvider(BaseLLMProvider):
             lambda: anthropic_client(api_key=api_key, base_url=base_url),
         )
         self.enable_prompt_caching = enable_prompt_caching
-        # output_config.effort, set per agent through provider_overrides
-        # (see AGENT_OVERRIDABLE in factory.py). None sends nothing and the
-        # model runs at its own default effort.
-        self.effort: Optional[str] = None
 
     async def complete(
         self,
@@ -183,7 +186,9 @@ class AnthropicProvider(BaseLLMProvider):
                     "schema": close_object_schemas(schema),
                 }
 
-        self._apply_output_config(params)
+        # The provider's extra_params under what Sinas sends, and the
+        # agent's effort (output_config.effort).
+        self._with_defaults(params, {})
 
         if self.enable_prompt_caching:
             self._apply_cache_control(params)
@@ -191,7 +196,7 @@ class AnthropicProvider(BaseLLMProvider):
         self._add_context_headers(params)
 
         try:
-            response = await self.client.messages.create(**params)
+            response = await self.client.messages.create(**for_sdk_call(params, _CREATE_PARAMS))
         except ValueError as e:
             # The SDK refuses non-streaming requests whose ESTIMATED duration
             # exceeds its limit (derived from max_tokens and model speed).
@@ -199,7 +204,7 @@ class AnthropicProvider(BaseLLMProvider):
             # accumulate a stream into the identical Message object.
             if "streaming" not in str(e).lower():
                 raise
-            async with self.client.messages.stream(**params) as s:
+            async with self.client.messages.stream(**for_sdk_call(params, _STREAM_PARAMS)) as s:
                 response = await s.get_final_message()
 
         # Extract content (Anthropic returns list of content blocks)
@@ -257,7 +262,9 @@ class AnthropicProvider(BaseLLMProvider):
         if tools:
             params["tools"] = self._convert_tools_to_anthropic(tools)
 
-        self._apply_output_config(params)
+        # The provider's extra_params under what Sinas sends, and the
+        # agent's effort (output_config.effort).
+        self._with_defaults(params, {})
 
         if self.enable_prompt_caching:
             self._apply_cache_control(params)
@@ -278,7 +285,7 @@ class AnthropicProvider(BaseLLMProvider):
         # chunk so the last finish_reason a consumer sees is the real one.
         stop_reason = None
 
-        async with self.client.messages.stream(**params) as stream:
+        async with self.client.messages.stream(**for_sdk_call(params, _STREAM_PARAMS)) as stream:
             async for event in stream:
                 chunk_data = {
                     "content": None,
@@ -378,11 +385,13 @@ class AnthropicProvider(BaseLLMProvider):
 
                 yield chunk_data
 
-    def _apply_output_config(self, params: dict[str, Any]) -> None:
-        """Merge this provider's output_config settings into a request.
+    def _apply_effort(self, params: dict[str, Any]) -> None:
+        """The agent's effort as Anthropic's `output_config.effort`.
 
-        Merged, not assigned: output_config also carries the structured-output
-        `format`, and one must never erase the other.
+        On current Claude models thinking is on by default and effort is the
+        only control over how much the model thinks. Merged, not assigned:
+        output_config also carries the structured-output `format`, and one
+        must never erase the other.
         """
         if self.effort:
             params.setdefault("output_config", {})["effort"] = self.effort
@@ -675,12 +684,14 @@ class AnthropicProvider(BaseLLMProvider):
         }
         if system_message:
             params["system"] = system_message
-        self._apply_output_config(params)
+        # The provider's extra_params under what Sinas sends, and the
+        # agent's effort (output_config.effort).
+        self._with_defaults(params, {})
         if self.enable_prompt_caching:
             # Batch requests sharing an agent's system prompt can still land
             # opportunistic cache hits — the discounts stack.
             self._apply_cache_control(params)
-        return params
+        return request_body(params)
 
     async def submit_batch(self, requests: list[dict[str, Any]]) -> str:
         batch = await self.client.messages.batches.create(

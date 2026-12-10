@@ -1,6 +1,7 @@
 """System health endpoint — single source of truth for the admin dashboard."""
 import asyncio
 import logging
+import math
 import shutil
 import time
 from typing import Any
@@ -177,15 +178,96 @@ def _get_host_resources() -> dict:
     return result
 
 
+async def _redis_memory() -> dict[str, Any] | None:
+    """Redis memory against its maxmemory, its eviction policy, and what it
+    evicted or refused since it started. None when Redis can't be read.
+
+    INFO is allowed on managed Redis (Memorystore, ElastiCache), where
+    CONFIG GET is not; errorstats needs Redis 6.2 (absent: no OOM count)."""
+    from app.core.redis import get_redis
+
+    try:
+        redis = await get_redis()
+        memory = await redis.info("memory")
+        stats = await redis.info("stats")
+    except Exception as e:
+        logger.warning(f"Could not read Redis memory info: {e}")
+        return None
+    try:
+        errorstats = await redis.info("errorstats")
+    except Exception:
+        errorstats = {}
+
+    used = int(memory.get("used_memory") or 0)
+    maxmemory = int(memory.get("maxmemory") or 0)  # 0 = no limit
+    oom = errorstats.get("errorstat_OOM")
+    return {
+        "used_bytes": used,
+        "maxmemory_bytes": maxmemory or None,
+        "percent": round(used / maxmemory * 100, 1) if maxmemory else None,
+        "policy": memory.get("maxmemory_policy"),
+        "evicted_keys": int(stats.get("evicted_keys") or 0),
+        "oom_errors": int(oom.get("count", 0)) if isinstance(oom, dict) else None,
+    }
+
+
+def _redis_warnings(redis_memory: dict[str, Any] | None) -> list[dict]:
+    """At maxmemory a noeviction Redis refuses writes (requests and jobs
+    fail with OOM errors); any other policy silently drops state."""
+    if not redis_memory:
+        return []
+    warnings = []
+    percent = redis_memory.get("percent")
+    policy = redis_memory.get("policy")
+    if percent is not None and percent >= 75:
+        consequence = (
+            "writes fail when it is full" if policy == "noeviction"
+            else "it evicts keys when full"
+        )
+        warnings.append({
+            "level": "critical" if percent >= 90 else "warning",
+            "message": f"Redis memory at {percent}% of maxmemory ({consequence})",
+        })
+    if redis_memory.get("oom_errors"):
+        warnings.append({
+            "level": "critical",
+            "message": (
+                f"Redis refused {redis_memory['oom_errors']} write(s) for lack of memory "
+                "since it started; raise its maxmemory"
+            ),
+        })
+    if policy and policy != "noeviction":
+        warnings.append({
+            "level": "warning",
+            "message": (
+                f"Redis maxmemory-policy is {policy}: under memory pressure it can drop "
+                "queued jobs, locks and the dead-letter queue. Use noeviction."
+            ),
+        })
+    if redis_memory.get("evicted_keys"):
+        warnings.append({
+            "level": "warning",
+            "message": f"Redis has evicted {redis_memory['evicted_keys']} key(s) since it started",
+        })
+    return warnings
+
+
 def _generate_warnings(
     services: list[dict],
     queue_workers: list[dict],
     dlq_size: int,
     queue_stats: dict,
     host: dict,
+    redis_memory: dict[str, Any] | None = None,
+    runtime_problems: list[str] | None = None,
 ) -> list[dict]:
     """Generate health warnings from system state."""
-    warnings = []
+    warnings = _redis_warnings(redis_memory)
+
+    # Non-root permission problems of this process (file storage, Docker
+    # socket), as logged at startup.
+    for problem in runtime_problems or []:
+        warnings.append({"level": "critical", "message": problem})
 
     # Critical: no queue workers
     fn_workers = [w for w in queue_workers if w.get("queue") == "functions"]
@@ -229,6 +311,15 @@ def _generate_warnings(
         warnings.append({
             "level": "warning",
             "message": f"Dead letter queue has {dlq_size} item{'s' if dlq_size != 1 else ''}",
+        })
+    dlq_dropped = queue_stats.get("dlq", {}).get("dropped", 0)
+    if dlq_dropped:
+        warnings.append({
+            "level": "warning",
+            "message": (
+                f"{dlq_dropped} dead-lettered job(s) were dropped: the dead letter queue "
+                f"is capped at {queue_stats['dlq'].get('max_entries')} (QUEUE_DLQ_MAX_ENTRIES)"
+            ),
         })
 
     # Warning: queue backlog
@@ -310,6 +401,41 @@ async def _docker_services(include_stats: bool) -> tuple[list[dict], str | None]
     return services, None
 
 
+_CLUSTER_STATUS_OFF = (
+    "Reading the Kubernetes API is turned off for this deployment "
+    "(SYSTEM_STATS_KUBERNETES=false; Helm: systemStats.rbac=false), so the "
+    "release's pods aren't listed here."
+)
+
+
+async def _services_part(
+    deployment: str, services_enabled: bool, include_stats: bool
+) -> tuple[list[dict], str | None, str | None, str | None, int | None]:
+    """(services, services reason, metrics reason, cluster reason, cluster
+    retry-after seconds). Never raises."""
+    if deployment == "kubernetes" and not services_enabled:
+        return [], None, None, _CLUSTER_STATUS_OFF, None
+    try:
+        if deployment == "kubernetes":
+            services, unavailable, metrics_reason = await k8s_stats.list_services(include_stats)
+            if unavailable is None:
+                return services, None, metrics_reason, None, None
+            retry = unavailable.retry_after
+            return (
+                services,
+                str(unavailable),
+                metrics_reason,
+                str(unavailable),
+                math.ceil(retry) if retry is not None else None,
+            )
+        services, reason = await _docker_services(include_stats)
+        return services, reason, None, None, None
+    except Exception as e:
+        logger.warning(f"Failed to list services for health check: {e}")
+        reason = f"Service status unavailable ({type(e).__name__})."
+        return [], reason, None, (reason if deployment == "kubernetes" else None), None
+
+
 @router.get("/health")
 async def get_system_health(
     include_stats: bool = Query(False, description="Include per-container CPU/memory stats (slow)"),
@@ -322,19 +448,15 @@ async def get_system_health(
     that can't be read degrades to an `*_unavailable_reason` instead of a 500.
     """
     deployment = deployment_mode()
-    services: list[dict] = []
-    services_reason: str | None = None
-    metrics_reason: str | None = None
-    try:
-        if deployment == "kubernetes":
-            services, services_reason, metrics_reason = await k8s_stats.list_services(
-                include_stats
-            )
-        else:
-            services, services_reason = await _docker_services(include_stats)
-    except Exception as e:
-        logger.warning(f"Failed to list services for health check: {e}")
-        services_reason = f"Service status unavailable ({type(e).__name__})."
+    # Kubernetes pod list turned off (systemStats.rbac=false in the chart):
+    # don't call the API at all — there may be no token or RBAC for it.
+    services_enabled = deployment != "kubernetes" or settings.system_stats_kubernetes
+    # Concurrently with everything below, which never depends on it: a slow
+    # or unusable Kubernetes API (bounded by k8s_stats' breaker) can't slow
+    # or fail the rest of the response.
+    services_task = asyncio.create_task(
+        _services_part(deployment, services_enabled, include_stats)
+    )
 
     # Get host resources (blocking /proc reads, run in thread)
     try:
@@ -362,12 +484,35 @@ async def get_system_health(
     except Exception as e:
         logger.warning(f"Failed to get queue stats for health check: {e}")
 
-    warnings = _generate_warnings(services, queue_workers, dlq_size, queue_stats, host)
+    redis_memory = await _redis_memory()
+
+    # Filesystem checks: off the event loop, and cached between the System
+    # page's polls (a large network-mounted store must not slow requests).
+    from app.core.runtime_checks import cached_runtime_problems
+
+    try:
+        runtime_problems = await asyncio.to_thread(cached_runtime_problems)
+    except Exception as e:
+        logger.warning(f"Runtime permission checks failed: {e}")
+        runtime_problems = []
+
+    (
+        services,
+        services_reason,
+        metrics_reason,
+        cluster_reason,
+        cluster_retry_after,
+    ) = await services_task
+
+    warnings = _generate_warnings(
+        services, queue_workers, dlq_size, queue_stats, host, redis_memory, runtime_problems
+    )
 
     return HealthResponse(
         warnings=warnings,
         services=services,
         host=host,
+        redis=redis_memory,
         deployment=deployment,
         executors={
             "sandbox": settings.sandbox_executor,
@@ -375,6 +520,9 @@ async def get_system_health(
         },
         services_unavailable_reason=services_reason,
         metrics_unavailable_reason=metrics_reason,
+        services_enabled=services_enabled,
+        cluster_unavailable_reason=cluster_reason,
+        cluster_retry_after_seconds=cluster_retry_after,
     )
 
 

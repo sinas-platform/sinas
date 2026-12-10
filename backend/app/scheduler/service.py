@@ -25,6 +25,9 @@ from app.models.database_connection import DatabaseConnection
 from app.models.schedule import ScheduledJob
 from app.models.user import Role, User, UserRole
 from app.scheduler.jobs.cleanup_expired_chats import cleanup_expired_chats
+from app.scheduler.jobs.cleanup_expired_provider_credentials import (
+    cleanup_expired_provider_credentials,
+)
 from app.scheduler.jobs.poll_provider_batches import poll_provider_batches
 from app.services.config_apply import ConfigApplyService
 from app.services.config_parser import ConfigParser
@@ -47,6 +50,17 @@ async def _maintain_tool_result_partitions() -> None:
             logger.info(f"Dropped {dropped} expired tool_call_results partition(s)")
 
 
+def _saved_password(ciphertext: str | None) -> str | None:
+    """A saved connection password, or None when it can't be read back
+    (a rotated ENCRYPTION_KEY): then it is saved again."""
+    if not ciphertext:
+        return None
+    try:
+        return encryption_service.decrypt(ciphertext)
+    except Exception:
+        return None
+
+
 async def _initialize_builtin_database() -> None:
     """Ensure the sinas_data database and its Database Connection record exist."""
     if not settings.builtin_database_enabled:
@@ -64,10 +78,12 @@ async def _initialize_builtin_database() -> None:
     try:
         conn = await asyncpg.connect(
             host=direct_host,
-            port=int(settings.database_port),
+            port=settings.direct_port,
             user=settings.database_user,
             password=settings.database_password,
             database=settings.database_name,
+            # DATABASE_DIRECT_SSLMODE / _SSLROOTCERT; None = asyncpg default.
+            ssl=settings.database_direct_asyncpg_ssl(),
         )
         try:
             exists = await conn.fetchval(
@@ -90,18 +106,29 @@ async def _initialize_builtin_database() -> None:
         existing = result.scalar_one_or_none()
 
         if existing:
-            # Ensure host points at postgres directly (not pgbouncer)
-            if existing.host != direct_host:
-                existing.host = direct_host
+            # Keep it on the deployment's own login and direct address (not
+            # pgbouncer): moving to a database proxy changes the port, and
+            # often the user and password too (an IAM login).
+            changed = []
+            if (existing.host, existing.port) != (direct_host, settings.direct_port):
+                existing.host, existing.port = direct_host, settings.direct_port
+                changed.append(f"address {direct_host}:{settings.direct_port}")
+            if existing.username != settings.database_user:
+                existing.username = settings.database_user
+                changed.append("user")
+            if _saved_password(existing.password) != settings.database_password:
+                existing.password = encryption_service.encrypt(settings.database_password)
+                changed.append("password")
+            if changed:
                 await db.commit()
-                print(f"✅ Updated built-in database connection host to {direct_host}")
+                print(f"✅ Updated built-in database connection ({', '.join(changed)})")
             return
 
         connection = DatabaseConnection(
             name="built-in",
             connection_type="postgresql",
             host=direct_host,
-            port=int(settings.database_port),
+            port=settings.direct_port,
             database="sinas_data",
             username=settings.database_user,
             password=encryption_service.encrypt(settings.database_password),
@@ -176,6 +203,13 @@ async def run(stop_event: asyncio.Event) -> None:
     redis = await get_redis()
     await redis.ping()
     print("✅ Redis connection established")
+    from app.services.queue_service import startup_redis_checks
+
+    await startup_redis_checks(redis, "scheduler")
+
+    from app.core.runtime_checks import log_runtime_problems
+
+    log_runtime_problems("scheduler")
 
     # --- Declarative config apply ---
     if settings.config_file and settings.auto_apply_config:
@@ -318,6 +352,16 @@ async def run(stop_event: asyncio.Event) -> None:
     logger.info("Registered system job: cleanup_expired_chats (every 1h)")
 
     scheduler.scheduler.add_job(
+        func=cleanup_expired_provider_credentials,
+        trigger="interval",
+        minutes=15,
+        id="system:cleanup_expired_provider_credentials",
+        name="Delete expired run provider credentials",
+        replace_existing=True,
+    )
+    logger.info("Registered system job: cleanup_expired_provider_credentials (every 15m)")
+
+    scheduler.scheduler.add_job(
         func=poll_provider_batches,
         trigger="interval",
         minutes=1,
@@ -403,6 +447,11 @@ async def run(stop_event: asyncio.Event) -> None:
     listener_task = asyncio.create_task(_listen_for_job_changes(stop_event))
 
     print("🚀 Scheduler service running")
+    # Kubernetes readiness/liveness (no-op unless the standalone process
+    # started a heartbeat: app/core/heartbeat.py).
+    from app.core import heartbeat
+
+    heartbeat.mark_ready()
     await stop_event.wait()
 
     # --- Graceful shutdown ---
@@ -431,9 +480,13 @@ async def main() -> None:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop_event.set)
+    from app.core import heartbeat
+
+    heartbeat.start()
     try:
         await run(stop_event)
     finally:
+        await heartbeat.stop()
         await close_redis()
         flush_telemetry()
 

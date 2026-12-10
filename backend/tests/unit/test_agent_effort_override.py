@@ -10,9 +10,9 @@ way to turn it down — which was blocking a client whose research agents spent
 far more on thinking than their tasks needed.
 
 These pin: the override is validated, it reaches every request path an agent
-can take (first turn, streamed tool follow-ups, provider batches), it merges
-into output_config rather than replacing it, and it never reaches a provider
-that has no such setting.
+can take (first turn, streamed tool follow-ups, provider batches), and it
+merges into output_config rather than replacing it. Every other provider type
+sends it as its own API's control (test_provider_request_settings.py).
 """
 
 from types import SimpleNamespace
@@ -37,10 +37,10 @@ class TestValidation:
 
     def test_the_levels_are_exactly_the_api_ones(self):
         """A typo'd level would reach the API and 400 every request."""
-        assert EFFORT_LEVELS == {"low", "medium", "high", "xhigh", "max"}
+        assert EFFORT_LEVELS == {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
     @pytest.mark.parametrize(
-        "value", ["minimal", "none", "off", "LOW", "", "extra_high"]
+        "value", ["off", "LOW", "", "extra_high", "disabled"]
     )
     def test_unknown_levels_are_rejected_with_the_allowed_list(self, value):
         [error] = validate_provider_overrides({"effort": value})
@@ -65,10 +65,12 @@ class TestApplication:
         _apply_overrides(provider, {"effort": "low"})
         assert provider.effort == "low"
 
-    def test_ignored_by_providers_without_the_setting(self):
+    def test_sets_effort_on_every_provider_type(self):
+        """It used to be Anthropic only: on any other provider the override
+        was validated, then silently dropped."""
         provider = OpenAIProvider(api_key="k")
         _apply_overrides(provider, {"effort": "low"})
-        assert not hasattr(provider, "effort")
+        assert provider.effort == "low"
 
     def test_an_invalid_stored_value_never_reaches_the_provider(self):
         """Rows written before validation existed, or edited in the DB, are
@@ -171,7 +173,7 @@ class TestRequestParams:
         provider = AnthropicProvider(api_key="k")
         provider.effort = "low"
         params = {"output_config": {"format": {"type": "json_schema"}}}
-        provider._apply_output_config(params)
+        provider._apply_effort(params)
         assert params["output_config"] == {
             "format": {"type": "json_schema"},
             "effort": "low",

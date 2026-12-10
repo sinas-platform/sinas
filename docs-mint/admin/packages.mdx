@@ -50,6 +50,7 @@ spec:
 - **Upgrade**: Re-installing an existing package updates its resources in place (idempotent apply)
 - **Excluded types**: Packages cannot include users, LLM providers, database connections or package repositories (these are environment-specific). A package can define roles but never assign them.
 - **Dependencies**: Packages can declare Python dependencies — these are recorded in the database and installed in containers on worker restart
+- **Unknown fields are rejected**: Preview and install fail on a key Sinas doesn't know (in `package` or any resource), naming the resource and the key, as for [config files](/admin/config-manager)
 
 ## Taking over resources edited by hand
 
@@ -277,6 +278,22 @@ connectors:
 
 agents:
   - llmProviderName: "${{ vars.PRIMARY_LLM }}"
+```
+
+**Secret variables and secret references:**
+
+A `type: secret` variable saves its value as a shared Secret with the variable's name. `${{ vars.NAME }}` for a secret variable substitutes to the secret *reference* `{{NAME}}`, never the value. Wherever a resource names a Secret (connector and MCP server `auth.secret`, package repository `auth.secret`, identity provider `clientSecret`), the reference may be written as `NAME` or `{{ NAME }}`. Both name the Secret `NAME`, and the bare name is what Sinas stores and exports. These are equivalent:
+
+```yaml
+spec:
+  variables:
+    - name: GITHUB_TOKEN
+      type: secret
+  connectors:
+    - name: rest-api
+      auth:
+        type: bearer
+        secret: "{{GITHUB_TOKEN}}"           # or: GITHUB_TOKEN, or: "${{ vars.GITHUB_TOKEN }}"
 ```
 
 **API:**

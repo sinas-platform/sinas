@@ -24,23 +24,28 @@ logger = logging.getLogger(__name__)
 # Strictly behavior settings: connection/credential settings (api_key,
 # base_url, org ids) must never be agent-overridable — an agent author could
 # redirect the provider's key. Keys whose attribute a provider doesn't have
-# are ignored for that provider (e.g. prompt_caching on OpenAI, where caching
-# is automatic; effort on every non-Anthropic provider).
+# are ignored for that provider (prompt_caching on OpenAI, where caching is
+# automatic).
 #
-# effort — Anthropic `output_config.effort`. On current Claude models thinking
-# is ON by default even when no `thinking` parameter is sent, and effort is
-# the only control over how much the model thinks and spends: `thinking:
-# {type: "enabled", budget_tokens}` is rejected with a 400 on Claude Sonnet 5 /
-# Opus 5 and later, and `{type: "disabled"}` is rejected on Opus 5.5 and
-# Sonnet 5.5. Without this, every Anthropic agent thought at the model's
-# default effort (`high` on most models) with no way to turn it down.
+# effort — how much the model thinks, on every provider type, sent as the
+# API's own control (BaseLLMProvider._apply_effort):
+#   - OpenAI, Azure, Gemini (its OpenAI endpoint), Mistral: `reasoning_effort`.
+#   - Anthropic: `output_config.effort`. On current Claude models thinking is
+#     ON by default and effort is the only control over it: `thinking:
+#     {type: "enabled", budget_tokens}` is rejected on Claude Sonnet 5 / Opus 5
+#     and later, `{type: "disabled"}` on Opus 5.5 and Sonnet 5.5.
+#   - Ollama: `think` (`none` is false, a level goes as is).
+# Thinking models on the other APIs also think at a default level unless
+# told otherwise; without this an agent had no way to turn it down.
 #
-# Model support varies and is left to the API to enforce, like the rest of
-# the request: Claude Haiku 4.5 and Sonnet 4.5 reject effort outright, and
-# `xhigh` needs Opus 4.7 / Sonnet 5 or later. That is also why there is no
-# provider-level default — a provider serving Haiku agents alongside Sonnet
-# ones would break every Haiku request.
-EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
+# The levels are the union of what these APIs take (`none`/`minimal` on
+# OpenAI and Gemini, `xhigh`/`max` on Anthropic). Which model takes which is
+# left to the API to enforce, like the rest of the request: a level a model
+# doesn't take is refused by the API, loudly, never dropped here. That is
+# also why there is no provider-level default — a provider serving Claude
+# Haiku 4.5 agents (which reject effort) alongside Sonnet ones would break
+# every Haiku request. (A provider-wide default can go in `extra_params`.)
+EFFORT_LEVELS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 
 AGENT_OVERRIDABLE: dict[str, tuple[type, str, Optional[frozenset]]] = {
     "prompt_caching": (bool, "enable_prompt_caching", None),
@@ -115,7 +120,17 @@ def _apply_overrides(provider: BaseLLMProvider, overrides: Optional[dict[str, An
 
 
 def _build_provider(provider_config: Any, provider_type: str, api_key: Optional[str]) -> BaseLLMProvider:
-    """The provider instance for a provider row of `provider_type`."""
+    """The provider instance for a provider row of `provider_type`, with
+    the row's `extra_params` (request fields merged into every call, on
+    every provider type)."""
+    provider = _provider_of_type(provider_config, provider_type, api_key)
+    extra_params = (provider_config.config or {}).get("extra_params")
+    if isinstance(extra_params, dict):
+        provider.extra_params = dict(extra_params)
+    return provider
+
+
+def _provider_of_type(provider_config: Any, provider_type: str, api_key: Optional[str]) -> BaseLLMProvider:
     base_url = provider_config.api_endpoint or None
 
     if provider_type == "openai":
@@ -153,6 +168,68 @@ def _build_provider(provider_config: Any, provider_type: str, api_key: Optional[
         )
 
 
+async def _attach_run_credential(
+    db: AsyncSession,
+    provider: BaseLLMProvider,
+    provider_config: Any,
+    provider_type: str,
+    provider_settings: dict[str, Any],
+    usage_context: Optional[dict[str, Any]],
+) -> bool:
+    """Give `provider` the run credential this call presents, if any. True
+    when it has one; raises `provider_credential_required` when the provider
+    requires one and the call has none (or only an expired one)."""
+    from . import run_credentials
+    from .errors import PROVIDER_CREDENTIAL_REQUIRED
+
+    settings = run_credentials.settings_of(provider_settings, provider_type)
+    if not settings.enabled:
+        if settings.required:  # an invalid stored setting that asks for one
+            raise LLMError(
+                PROVIDER_CREDENTIAL_REQUIRED,
+                f"LLM provider '{provider_config.name}' requires a run credential, but its "
+                "run_credential setting is invalid. An admin can fix it under LLM Providers.",
+                provider=provider_config.name,
+            )
+        return False
+
+    credential: Optional[str] = None
+    status = "missing"
+    override = run_credentials.REQUEST_CREDENTIAL.get()
+    if override is not None and override[0] == provider_config.name:
+        credential, status = override[1], "active"
+    else:
+        chat_id = (usage_context or {}).get("chat_id")
+        if chat_id:
+            from app.services.provider_credentials import resolve
+
+            credential, status = await resolve(db, chat_id, provider_config.name)
+
+    if credential is None:
+        if not settings.required:
+            return False
+        if status == "expired":
+            detail = (
+                "the run credential this chat was given for it has expired. Send a new one "
+                "(provider_credentials) with the next message."
+            )
+        else:
+            detail = (
+                "this chat has no run credential for it. Send one (provider_credentials) when "
+                "creating the chat or with a message."
+            )
+        raise LLMError(
+            PROVIDER_CREDENTIAL_REQUIRED,
+            f"LLM provider '{provider_config.name}' requires a run credential, and {detail}",
+            provider=provider_config.name,
+        )
+
+    provider.run_credential = run_credentials.RunCredentialHeaders(
+        run_credentials.credential_headers(settings, provider_type, credential), credential
+    )
+    return True
+
+
 async def create_provider(
     provider_name: Optional[str] = None,
     model: Optional[str] = None,
@@ -160,6 +237,7 @@ async def create_provider(
     usage_context: Optional[dict[str, Any]] = None,
     overrides: Optional[dict[str, Any]] = None,
     config: Optional[Any] = None,
+    run_credentials: bool = True,
 ) -> BaseLLMProvider:
     """
     Create an LLM provider instance from database configuration.
@@ -173,6 +251,10 @@ async def create_provider(
             just unattributed.
         config: The provider's row, when the caller already loaded it (the
             one `provider_name`, or the default, would find). Saves a query.
+        run_credentials: False for a provider that only manages work already
+            sent (a provider batch's status, results, cancellation): it
+            presents the configured key, whatever the provider's
+            run_credential setting (app/providers/run_credentials.py).
 
     Returns:
         BaseLLMProvider instance, wrapped in UsageTrackingProvider so every
@@ -258,6 +340,15 @@ async def create_provider(
         provider.budget_rules = []
     if customer is not None:
         usage_context = {**(usage_context or {}), "customer": customer}
+
+    # The run's own credential for this provider, when it has opted in
+    # (config.run_credential): the request's (the OpenAI-compatible
+    # adapter's header), else the chat's, else — unless required — none, and
+    # the configured key serves the call (app/providers/run_credentials.py).
+    if run_credentials:
+        await _attach_run_credential(
+            db, provider, provider_config, provider_type, provider_settings, usage_context
+        )
 
     # Per-agent behavior overrides (Agent.provider_overrides), applied after
     # construction so they win over the provider-level config.

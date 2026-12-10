@@ -9,12 +9,44 @@
 ## automountServiceAccountToken: false on each pod). It exists so sandbox
 ## pods never run as the namespace default SA and so private-registry pull
 ## secrets can be attached to them.
+##
+## With features.codeExecution=false none of the executor objects (sandbox
+## SA, executor Role/RoleBinding) are rendered. The executor-manager SA then
+## exists only for the System page's pod list (systemStats); with that off
+## too, nothing here is rendered and no Sinas pod mounts an API token.
+{{- if include "sinas.apiServiceAccountOn" . }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ include "sinas.executorManagerSA" . }}
   labels:
     {{- include "sinas.labels" . | nindent 4 }}
+  {{- /* The pods on this ServiceAccount run the database proxy too, which
+         logs in as the cloud identity these annotations map it to. */}}
+  {{- if include "sinas.databaseProxyOn" . }}
+  {{- with ((.Values.databaseProxy).serviceAccount).annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
+{{- end }}
+{{- if and (include "sinas.databaseProxyOn" .) (ne (((.Values.databaseProxy).serviceAccount).create) false) }}
+---
+## The database proxy's identity, for the pods that connect to PostgreSQL
+## and don't use the Kubernetes API (databaseProxy.serviceAccount).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "sinas.databaseProxySA" . }}
+  labels:
+    {{- include "sinas.labels" . | nindent 4 }}
+  {{- with ((.Values.databaseProxy).serviceAccount).annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: false
+{{- end }}
+{{- if include "sinas.codeExecutionOn" . }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -23,10 +55,10 @@ metadata:
   labels:
     {{- include "sinas.labels" . | nindent 4 }}
 automountServiceAccountToken: false
-{{- if and .Values.registry .Values.registry.username }}
-imagePullSecrets:
-  - name: {{ .Release.Name }}-pull-secret
-{{- end }}
+{{- /* The backend's runtime pods (sandbox + warm trusted workers) run as
+       this SA and inherit its pull secrets: the same list every chart pod
+       gets (registry.* plus imagePullSecrets). */}}
+{{- include "sinas.imagePullSecrets" . }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -56,10 +88,10 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "sinas.executorManagerSA" . }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- /* On unless explicitly false; a --reuse-values upgrade from a release
        without the key keeps it on. */}}
-{{- $systemStats := .Values.systemStats | default dict }}
-{{- if or (not (hasKey $systemStats "rbac")) $systemStats.rbac }}
+{{- if include "sinas.k8sStatsRbacOn" . }}
 ---
 ## System page stats — read-only. The console's System page lists the
 ## release's pods (phase, ready, restarts, age) and, where metrics-server is

@@ -48,6 +48,12 @@ async def lifespan(app: FastAPI):
             )
         logger.warning("ENCRYPTION_KEY is not set — encrypted data will not survive restarts")
 
+    # Non-root permission problems (file storage, Docker socket): loud, not
+    # fatal; the System page repeats them as critical warnings.
+    from app.core.runtime_checks import log_runtime_problems
+
+    log_runtime_problems("backend")
+
     # Startup - Redis connection
     from app.core.redis import close_redis, get_redis
 
@@ -244,6 +250,21 @@ from app.providers.errors import install_error_handler
 for _api in (app, management_app):
     install_error_handler(_api)
 install_error_handler(adapters_openai_app, openai_format=True)
+
+# A request that fails validation answers 422 without echoing any credential
+# it carried (app/core/validation_errors.py).
+from app.core.validation_errors import install_validation_error_handler
+
+for _api in (app, management_app, adapters_openai_app):
+    install_validation_error_handler(_api)
+
+# A write refused by a full Redis (noeviction) answers 503 with what to do
+# rather than an anonymous 500 (app/core/redis.py).
+from app.core.redis import install_redis_oom_handler
+
+for _api in (app, management_app):
+    install_redis_oom_handler(_api)
+install_redis_oom_handler(adapters_openai_app, openai_format=True)
 
 # Console SPA served from this process (lite profile — replaces the console
 # container). app.frontend() is only consulted when no API route matched, so

@@ -40,7 +40,8 @@ class AzureOpenAIProvider(OpenAIProvider):
       ``stream_options`` (for token usage); add it here for gateways or API
       versions that reject it.
     - ``extra_params``: dict of defaults merged into every request, e.g.
-      ``{"reasoning_effort": "medium"}``. Caller-supplied kwargs take precedence.
+      ``{"reasoning_effort": "medium"}``. The agent's effort and caller kwargs
+      take precedence. (Read for every provider type, not only Azure.)
 
     Response handling (tool-call formatting, usage extraction) is inherited
     unchanged from :class:`OpenAIProvider`.
@@ -112,10 +113,9 @@ class AzureOpenAIProvider(OpenAIProvider):
             params["tools"] = tools
             params["tool_choice"] = "auto"
 
-        # Config defaults first so explicit caller kwargs win over them.
-        for key, value in self.extra_params.items():
-            params.setdefault(key, value)
-        params.update(kwargs)
+        # Config defaults, the agent's effort, then explicit caller kwargs,
+        # each over the one before.
+        self._with_defaults(params, kwargs)
 
         # Strip params unsupported by this deployment (applied last so it also
         # removes anything injected via kwargs/extra_params).

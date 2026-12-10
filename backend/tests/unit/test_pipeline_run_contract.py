@@ -11,6 +11,7 @@ Three field findings:
 """
 
 import contextlib
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -93,7 +94,9 @@ class TestOutputPersisted:
             pipeline, str(run.user_id), run.run_id, status,
             None if status == "succeeded" else "boom",
             output, [],
-            new_cursor=None, t0=0.0, use_lock=False,
+            # t0 is a time.monotonic() reading: 0.0 would make the duration
+            # the host's uptime, past int32 on a host up for 25 days.
+            new_cursor=None, t0=time.monotonic(), use_lock=False,
             lock_key="", redis=_NoRedis(),
         )
 

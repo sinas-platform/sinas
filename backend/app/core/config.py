@@ -1,11 +1,15 @@
 import json
 import os
+import ssl
 from typing import Optional
+from urllib.parse import quote, urlencode
 
 from pydantic import ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 VALID_AUTH_MODES = {"otp", "password", "password+otp"}
+# libpq sslmode values (also understood by asyncpg).
+VALID_SSL_MODES = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
 
 
 class Settings(BaseSettings):
@@ -19,19 +23,80 @@ class Settings(BaseSettings):
 
     # Direct postgres connection (bypasses pgbouncer, used for migrations)
     database_direct_host: Optional[str] = None
+    # Its port, when it differs from DATABASE_PORT (pgbouncer's): a database
+    # proxy next to each process (the chart's databaseProxy) listens on
+    # another port on 127.0.0.1. Unset = DATABASE_PORT.
+    database_direct_port: Optional[str] = None
+    # TLS of the direct connections (migrations, CREATE DATABASE for the
+    # built-in database): a libpq sslmode, and the server CA (PEM path) for
+    # verify-ca / verify-full. Unset = each driver's default ("prefer": TLS
+    # when the server offers it, unverified), as before. The pgbouncer leg is
+    # configured on pgbouncer itself (server_tls_sslmode / server_tls_ca_file).
+    database_direct_sslmode: Optional[str] = None
+    database_direct_sslrootcert: Optional[str] = None
+
+    @field_validator("database_direct_sslmode")
+    @classmethod
+    def _validate_database_direct_sslmode(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not v.strip():
+            return None
+        v = v.strip()
+        if v not in VALID_SSL_MODES:
+            raise ValueError(
+                f"DATABASE_DIRECT_SSLMODE must be one of {sorted(VALID_SSL_MODES)}, got {v!r}"
+            )
+        return v
+
+    def _credentials(self) -> str:
+        """`user:password` for a database URL, each percent-encoded: a login
+        such as a cloud IAM user (`name@project.iam`) or a password with
+        `@`, `:` or `/` in it would otherwise break the URL apart."""
+        return f"{quote(self.database_user, safe='')}:{quote(self.database_password, safe='')}"
+
+    @property
+    def direct_port(self) -> int:
+        """The port of the direct (non-pgbouncer) connections."""
+        return int(self.database_direct_port or self.database_port)
 
     @property
     def get_database_url(self) -> str:
         """Build database URL from components if not explicitly set."""
         if self.database_url:
             return self.database_url
-        return f"postgresql://{self.database_user}:{self.database_password}@{self.database_host}:{self.database_port}/{self.database_name}"
+        return f"postgresql://{self._credentials()}@{self.database_host}:{self.database_port}/{self.database_name}"
 
     @property
     def get_database_direct_url(self) -> str:
-        """Database URL that bypasses pgbouncer (for migrations/DDL)."""
+        """Database URL that bypasses pgbouncer (for migrations/DDL).
+
+        Carries sslmode / sslrootcert as libpq query parameters when
+        DATABASE_DIRECT_SSLMODE is set (psycopg2 hands them to libpq).
+        """
         host = self.database_direct_host or self.database_host
-        return f"postgresql://{self.database_user}:{self.database_password}@{host}:{self.database_port}/{self.database_name}"
+        url = f"postgresql://{self._credentials()}@{host}:{self.direct_port}/{self.database_name}"
+        params = {}
+        if self.database_direct_sslmode:
+            params["sslmode"] = self.database_direct_sslmode
+            if self.database_direct_sslrootcert:
+                params["sslrootcert"] = self.database_direct_sslrootcert
+        return f"{url}?{urlencode(params, safe='/')}" if params else url
+
+    def database_direct_asyncpg_ssl(self) -> str | ssl.SSLContext | None:
+        """`ssl=` for an asyncpg connection that bypasses pgbouncer.
+
+        None (unset) keeps asyncpg's default, as before. With a CA,
+        verify-ca / verify-full become an SSLContext trusting exactly that CA
+        (asyncpg takes no sslrootcert argument); verify-full also checks the
+        host name. Any other mode is passed through as the sslmode string.
+        """
+        mode = self.database_direct_sslmode
+        if not mode:
+            return None
+        if mode in ("verify-ca", "verify-full") and self.database_direct_sslrootcert:
+            ctx = ssl.create_default_context(cafile=self.database_direct_sslrootcert)
+            ctx.check_hostname = mode == "verify-full"
+            return ctx
+        return mode
 
     # ClickHouse
     clickhouse_host: str = os.getenv("CLICKHOUSE_HOST", "localhost")
@@ -158,8 +223,33 @@ class Settings(BaseSettings):
     k8s_sandbox_node_selector: str = "{}"  # JSON object, e.g. {"role": "shared"}
     k8s_sandbox_tolerations: str = "[]"  # JSON list of Toleration dicts
     k8s_sandbox_affinity: str = "{}"  # JSON k8s Affinity object (podAffinity/podAntiAffinity/nodeAffinity)
+    # securityContext of the pods the backend creates (sandbox + warm trusted
+    # workers), JSON-encoded. The defaults satisfy the Kubernetes Pod Security
+    # Standard "restricted", so the pods are admitted in a namespace that
+    # enforces it; the chart renders both from its podSecurityContext /
+    # containerSecurityContext values. A null (or absent) runAsUser /
+    # runAsGroup / fsGroup leaves the choice to the platform (e.g. an
+    # OpenShift SCC). A hardening floor is applied on top and cannot be
+    # relaxed here: runAsNonRoot, a seccomp profile (RuntimeDefault unless a
+    # valid one is given), no privilege escalation, every capability dropped
+    # but NET_BIND_SERVICE, and no unsafe sysctls, procMount, SELinux or
+    # AppArmor settings (app.core.pod_security has the rules).
+    # Installing dependencies into the pods (k8s_sandbox_install_dependencies)
+    # needs group 0: the executor image's install paths are group-0 writable.
+    k8s_sandbox_pod_security_context: str = (
+        '{"runAsNonRoot": true, "runAsUser": 10001, "runAsGroup": 0, '
+        '"fsGroup": 0, "seccompProfile": {"type": "RuntimeDefault"}}'
+    )
+    k8s_sandbox_container_security_context: str = (
+        '{"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}}'
+    )
 
-    @field_validator("k8s_sandbox_node_selector", "k8s_sandbox_affinity")
+    @field_validator(
+        "k8s_sandbox_node_selector",
+        "k8s_sandbox_affinity",
+        "k8s_sandbox_pod_security_context",
+        "k8s_sandbox_container_security_context",
+    )
     @classmethod
     def _validate_k8s_json_object(cls, v: str, info: ValidationInfo) -> str:
         # Fail at startup, not on the first sandbox execution: a bad value
@@ -172,6 +262,36 @@ class Settings(BaseSettings):
         if not isinstance(parsed, dict):
             raise ValueError(
                 f"{info.field_name} must be a JSON object, got {type(parsed).__name__}"
+            )
+        return v
+
+    @field_validator("k8s_sandbox_pod_security_context")
+    @classmethod
+    def _validate_k8s_pod_security_context(cls, v: str) -> str:
+        # Runs after the JSON-object check above. runAsNonRoot is always set
+        # on the pods, so a root identity would make every runtime pod fail
+        # to start: refuse it at startup instead.
+        from app.core.pod_security import pod_violations
+
+        violations = pod_violations(json.loads(v))
+        if violations:
+            raise ValueError(
+                "k8s_sandbox_pod_security_context would break Pod Security "
+                f"'restricted' ({'; '.join(violations)}); use a non-zero uid, or "
+                "null to let the platform pick"
+            )
+        return v
+
+    @field_validator("k8s_sandbox_container_security_context")
+    @classmethod
+    def _validate_k8s_container_security_context(cls, v: str) -> str:
+        from app.core.pod_security import container_violations
+
+        violations = container_violations(json.loads(v))
+        if violations:
+            raise ValueError(
+                "k8s_sandbox_container_security_context cannot relax the sandbox "
+                f"hardening ({'; '.join(violations)})"
             )
         return v
 
@@ -225,6 +345,12 @@ class Settings(BaseSettings):
     # SANDBOX_EXECUTOR=disabled for the lightest deployment — no sandbox pool,
     # no per-execution pods, no executor image needed.
     code_execution_enabled: bool = True
+    # System page on Kubernetes: list the release's pods (and their
+    # metrics.k8s.io usage) through the Kubernetes API. False (the chart's
+    # systemStats.rbac=false) skips the API entirely; the System page then
+    # reports the cluster status as turned off (cluster_unavailable_reason)
+    # and the console says so in place of the pod list.
+    system_stats_kubernetes: bool = True
     # builtin_database_enabled=False skips creating the `sinas_data` database
     # and its default DatabaseConnection record on startup. This is about not
     # provisioning a data store the operator never asked for (they bring their
@@ -289,6 +415,20 @@ class Settings(BaseSettings):
 
     # Redis & Queue
     redis_url: str = "redis://redis:6379/0"
+    # External/managed Redis (app/core/redis.py). rediss:// in redis_url
+    # turns TLS on. redis_password overrides the URL's password and is used
+    # verbatim (no URL encoding needed); redis_username likewise. Every
+    # Redis client (API, arq workers, scheduler, CDC) honours all of these.
+    redis_password: Optional[str] = None
+    redis_username: Optional[str] = None
+    # PEM bundle of CAs to verify the server certificate against (e.g. the
+    # Memorystore server CA). Empty = the system trust store.
+    redis_ssl_ca_certs: Optional[str] = None
+    # Also match the certificate to the host name. None = auto: on with the
+    # system trust store (else any publicly issued certificate passes), off
+    # with a private CA (Memorystore: reached by IP, own per-instance CA).
+    # A ?ssl_check_hostname= flag on redis_url applies when this is None.
+    redis_ssl_check_hostname: Optional[bool] = None
     queue_function_concurrency: int = 10
     queue_agent_concurrency: int = 5
     queue_agent_sub_concurrency: int = 5  # concurrency of the sub-agent queue worker
@@ -309,11 +449,33 @@ class Settings(BaseSettings):
     # First retry delay (seconds) of a failed function job; doubles per
     # failed attempt, capped at 5 minutes, plus jitter.
     queue_retry_delay: int = 10
+    # Dead-letter queue (sinas:queue:dlq) cap: the newest N entries are
+    # kept, older ones dropped as new ones arrive (logged, and counted as
+    # `dlq.dropped` in the queue stats). An entry holds the job's full input,
+    # so an unbounded DLQ grows until Redis runs out of memory. 0 = no cap.
+    queue_dlq_max_entries: int = 10000
+    # A queued job that keeps finding Redis full (maxmemory, noeviction) as
+    # it starts is deferred, for up to this long after its first refused
+    # write (counted per worker process); then it fails with a recorded
+    # error (an agent turn: an error in the chat; a function execution:
+    # FAILED). 0 = wait for as long as it takes.
+    queue_redis_full_max_wait_seconds: int = 3600
     # How often an idle worker checks its queue for new jobs (seconds). arq's
     # default, 0.5, added up to half a second before a queued job started: an
     # agent message on a keep-alive chat, and every function a tool call
     # runs. A check is one cheap Redis command.
     queue_poll_delay: float = 0.05
+    # Stream relays (one Redis stream per turn, sinas:stream:<channel>):
+    # roughly how many events one stream keeps (XADD MAXLEN ~). A client
+    # replaying a turn from its start (reconnect with last_id=0) misses the
+    # oldest events of a turn longer than this; a client resuming from its
+    # last id misses nothing unless it fell that far behind. 0 = no cap.
+    # 20000: an event takes ~120 bytes, so a capped stream holds ~2.4 MB,
+    # small next to the bundled Redis' 256mb (128mb lite) even with a few
+    # long turns at once; a live relay reads 100 events per XREAD and stays
+    # within a few hundred of the head, and 20000 events is a very long turn
+    # (tens of thousands of streamed tokens plus its tool events).
+    stream_relay_max_entries: int = 20000
 
     # Pipeline runs (see ADR 2026-07-28-pipelines-triggers-and-linear-steps).
     # Runs are await-heavy orchestration → high concurrency is cheap.
@@ -325,6 +487,15 @@ class Settings(BaseSettings):
     # past it the response is truncated (X-Truncated: true) and carries the
     # cursor for the rest. Bounds the memory one request can take.
     chats_unpaginated_max: int = 10000
+
+    @field_validator("redis_ssl_check_hostname", mode="before")
+    @classmethod
+    def _blank_check_hostname_is_auto(cls, v: object) -> object:
+        # REDIS_SSL_CHECK_HOSTNAME= (set but empty, e.g. from a compose
+        # ${VAR:-} passthrough) means "auto", not a bool parse error.
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
     @field_validator("chats_unpaginated_max")
     @classmethod

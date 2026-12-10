@@ -1,0 +1,60 @@
+## Database proxy: Google AlloyDB for PostgreSQL with IAM database
+## authentication, through the AlloyDB Auth Proxy as a sidecar.
+## Use with your own values:
+##   helm upgrade --install sinas charts/sinas -f my-values.yaml \
+##     -f charts/sinas/examples/database-proxy-alloydb.yaml
+##
+## Before installing:
+##   1. The instance has the alloydb.iam_authentication flag on.
+##   2. A Google service account (here sinas@my-project.iam.gserviceaccount.com)
+##      with roles/alloydb.client, roles/alloydb.databaseUser and
+##      roles/serviceusage.serviceUsageConsumer, added to the cluster as an
+##      IAM database user (sinas@my-project.iam).
+##   3. Workload Identity, and both Kubernetes service accounts allowed to
+##      act as it (see database-proxy-cloud-sql.yaml, step 3).
+##   4. The sinas and sinas_data databases and their owner role (Kubernetes
+##      docs: "Database proxy" > "Database roles and ownership").
+##   5. With the default NetworkPolicy: the instance's private IP on port
+##      5433 (where the proxy connects), in networkPolicy.egressCidrs.
+
+postgres:
+  user: sinas@my-project.iam
+  database: sinas
+
+databaseProxy:
+  enabled: true
+  ## Pin a release of gcr.io/alloydb-connectors/alloydb-auth-proxy by digest.
+  image: gcr.io/alloydb-connectors/alloydb-auth-proxy:<version>@sha256:<digest>
+  port: 6432
+  args:
+    - "--auto-iam-authn"
+    - "--address=127.0.0.1"
+    - "--port={{ .Values.databaseProxy.port }}"
+    - "--health-check"
+    - "--http-address=0.0.0.0"
+    - "--http-port=9090"
+    - "--structured-logs"
+    - "projects/my-project/locations/europe-west4/clusters/my-cluster/instances/my-instance"
+  startupProbe:
+    httpGet:
+      path: /startup
+      port: 9090
+    periodSeconds: 1
+    failureThreshold: 60
+  livenessProbe:
+    httpGet:
+      path: /liveness
+      port: 9090
+    periodSeconds: 10
+    failureThreshold: 3
+  securityContext:
+    readOnlyRootFilesystem: true
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  serviceAccount:
+    annotations:
+      iam.gke.io/gcp-service-account: sinas@my-project.iam.gserviceaccount.com

@@ -330,12 +330,12 @@ class SharedWorkerManager:
         # Read execution counts from Redis (shared across processes)
         exec_counts: dict[str, int] = {}
         try:
-            from redis.asyncio import Redis
+            from app.core.redis import get_redis
 
-            redis = Redis.from_url(settings.redis_url, decode_responses=True)
+            # The process-wide pooled client: no per-call TLS handshake/AUTH.
+            redis = await get_redis()
             raw = await redis.hgetall(WORKER_EXEC_COUNT_KEY)
             exec_counts = {k: int(v) for k, v in raw.items()}
-            await redis.aclose()
         except Exception:
             pass
 
@@ -488,7 +488,6 @@ class SharedWorkerManager:
                 mem_limit=settings.worker_memory_limit,
                 nano_cpus=1_000_000_000,  # 1 CPU core
                 cap_drop=["ALL"],  # Drop all capabilities for security
-                cap_add=["CHOWN", "SETUID", "SETGID"],  # Only essential capabilities
                 security_opt=["no-new-privileges:true"],  # Prevent privilege escalation
                 pids_limit=256,  # Prevent fork bombs
                 extra_hosts={"host.docker.internal": "host-gateway"},
@@ -651,33 +650,11 @@ class SharedWorkerManager:
 
     async def _load_secrets(self, db, user_id: str = None) -> dict[str, str]:
         """Load secrets, decrypt, return as {name: value} dict.
-        Private secrets override shared for the given user.
-        """
-        from sqlalchemy import and_
-        from app.core.encryption import encryption_service
-        from app.models.secret import Secret
+        Private secrets override shared for the given user. The one loader
+        every trusted executor uses (executor/trusted_secrets.py)."""
+        from app.services.executor.trusted_secrets import load_trusted_secrets
 
-        # Load shared secrets first
-        result = await db.execute(select(Secret).where(Secret.visibility == "shared"))
-        secrets = {}
-        for secret in result.scalars().all():
-            try:
-                secrets[secret.name] = encryption_service.decrypt(secret.encrypted_value)
-            except Exception:
-                logger.warning(f"Failed to decrypt secret '{secret.name}', skipping")
-
-        # Override with private secrets for this user
-        if user_id:
-            result = await db.execute(
-                select(Secret).where(and_(Secret.user_id == user_id, Secret.visibility == "private"))
-            )
-            for secret in result.scalars().all():
-                try:
-                    secrets[secret.name] = encryption_service.decrypt(secret.encrypted_value)
-                except Exception:
-                    logger.warning(f"Failed to decrypt private secret '{secret.name}', skipping")
-
-        return secrets
+        return await load_trusted_secrets(db, user_id)
 
     async def execute_function(
         self,
@@ -854,11 +831,11 @@ sys.exit(1)
 
                 # Track execution count in Redis (shared across processes)
                 try:
-                    from redis.asyncio import Redis
+                    from app.core.redis import get_redis
 
-                    redis = Redis.from_url(settings.redis_url, decode_responses=True)
+                    # Pooled client: no TLS handshake/AUTH per execution.
+                    redis = await get_redis()
                     await redis.hincrby(WORKER_EXEC_COUNT_KEY, worker_id, 1)
-                    await redis.aclose()
                 except Exception:
                     pass  # Non-critical — don't fail execution over counter
 

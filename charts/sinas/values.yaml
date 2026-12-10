@@ -1,4 +1,16 @@
-## Image — the sinas backend image (also used by workers, scheduler, cdc).
+## Image — the sinas images: <registry>/{backend,console,lite,executor}:<tag>.
+## backend runs the API and every worker (queue-*, scheduler, cdc-worker).
+##
+## Per-image overrides: every image the chart (or the backend, at runtime)
+## runs also takes an optional FULL reference that wins when set:
+##   backend.image  console.image  lite.image  executor.image
+##   postgres.image  redis.image  pgbouncer.image  clickhouse.image
+## Each accepts "registry/path@sha256:<digest>" or
+## "registry/path:tag@sha256:<digest>" (a plain "registry/path:tag" works
+## too). Empty = the default built from registry/tag (sinas images) or the
+## pinned upstream image (third-party). Different images have different
+## digests, so a digest-pinned install sets each one; see the Kubernetes
+## docs, "Digest-pinned installs", for the full list to mirror.
 image:
   registry: ghcr.io/sinas-platform/sinas
   ## Empty = the chart's appVersion (stamped from the release tag), so a
@@ -22,17 +34,35 @@ ingress:
 ## All-in-one ("lite") profile. When true, the queue workers, scheduler and
 ## CDC poller run inside the backend process (as asyncio tasks), the console
 ## SPA is served by the backend at /ui, and the queue-worker, queue-agent,
-## scheduler, cdc-worker and console Deployments are not rendered. The
+## queue-agent-sub, queue-pipeline, scheduler, cdc-worker and console
+## Deployments are not rendered. The
 ## backend is pinned to 1 replica / 1 uvicorn worker (the embedded
 ## scheduler/CDC loops are singletons) and uses the `lite` image (backend +
 ## console build). Pair with values-lite.yaml for the full small-footprint
 ## preset (no ClickHouse, small resource requests).
 allInOne: false
 
-## Secrets (required — provide via --set or a secrets values file)
+## The all-in-one image (backend + console build), run by the backend pod
+## when allInOne is true. Full reference override; empty =
+## <image.registry>/lite:<tag>. backend.image does not apply under allInOne.
+lite:
+  image: ""
+
+## Secrets (required — provide via --set or a secrets values file, or keep
+## them out of values entirely with existingSecret).
 secrets:
   secretKey: ""
   encryptionKey: ""
+  ## A pre-created Secret holding SECRET_KEY and ENCRYPTION_KEY (e.g. synced
+  ## by External Secrets / Secret Manager CSI, or created with kubectl).
+  ## When set, every Sinas pod reads both from it, the chart renders neither
+  ## value and the two values above are ignored, so the keys never sit in
+  ## Helm's release record. Key names inside that Secret:
+  ##   kubectl create secret generic sinas-app-secrets \
+  ##     --from-literal=secret-key=... --from-literal=encryption-key=...
+  existingSecret: ""
+  secretKeyKey: "secret-key"
+  encryptionKeyKey: "encryption-key"
 
 ## Superadmin. How the first login works depends on what else is set:
 ##   smtp.* configured          -> "otp": login codes arrive by email.
@@ -76,32 +106,145 @@ executor:
   ## them into a custom image and set installDependencies: false to skip that
   ## cold-start cost.
   ## Empty = <image.registry>/executor:<image tag or appVersion> — keeps the
-  ## sandbox image in lockstep with the release. Set to pin a custom image.
+  ## sandbox image in lockstep with the release. Set to pin a custom image;
+  ## a full reference, digest-pinned or not, is passed to the pods verbatim.
+  ## Runtime-only: no chart template runs it, the backend creates sandbox
+  ## AND warm trusted-worker pods from it (K8S_SANDBOX_IMAGE), so mirror it
+  ## even though `helm template` shows it only as an env value.
   image: ""
   installDependencies: true
   podReadyTimeout: 120
+  ## securityContext of the runtime pods (sandbox + warm trusted workers),
+  ## merged over the global podSecurityContext / containerSecurityContext.
+  ## Installing dependencies into the pods (installDependencies) needs
+  ## group 0 (runAsGroup), which owns the executor image's install paths.
+  ## Running warm trusted workers keep the context they were created with.
+  ## A custom `image` built FROM an executor older than 0.5.0 has root-owned
+  ## install paths: rebuild it FROM 0.5.0, or set installDependencies: false.
+  podSecurityContext: {}
+  securityContext: {}
+  ## Placement of the pods the backend creates at runtime (sandbox + warm
+  ## trusted workers). Each falls back to the global `scheduling` default
+  ## when unset, like the stateless Deployments; set it here to place them
+  ## differently. Rendered as K8S_SANDBOX_NODE_SELECTOR / _TOLERATIONS /
+  ## _AFFINITY (an extraEnv entry of the same name takes precedence).
+  ## Running warm trusted workers keep the image/placement/pull secrets they
+  ## were created with: after changing any of these, delete them
+  ## (kubectl delete pod -n <namespace> -l sinas.type=trusted-executor) to
+  ## recreate them.
+  ## Their image pull secrets come from the sandbox ServiceAccount, which
+  ## carries the same list as every chart pod (see imagePullSecrets).
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 ## System page (console → System) on Kubernetes: the backend lists this
 ## release's pods and, when metrics-server is installed, reads their
 ## CPU/memory from metrics.k8s.io. rbac renders a read-only Role for that
 ## (get/list on pods and pods.metrics.k8s.io, this namespace only), bound to
-## the backend's service account. Set false if you manage RBAC yourself; the
-## page then says what it can't read instead of showing numbers.
+## the backend's service account.
+## rbac: false also turns the pod list off: the backend doesn't call the
+## Kubernetes API for it (SYSTEM_STATS_KUBERNETES=false) and the console
+## shows "Cluster status not available" there (the rest of the System page
+## is unaffected). Together with features.codeExecution=false the
+## chart then renders no ServiceAccount, Role or RoleBinding at all and no
+## Sinas pod mounts an API token.
 systemStats:
   rbac: true
+  ## Whether the backend reads the Kubernetes API for the System page.
+  ## Unset (null) = follows rbac. Set true with rbac: false when you grant
+  ## the backend's ServiceAccount (<release>-executor-manager) get/list on
+  ## pods (and pods.metrics.k8s.io) yourself.
+  kubernetes: null
 
-## Pull secret for private registries (applies to sinas images AND sandbox
-## pods, via their ServiceAccounts). Leave username empty for public images.
+## Pull secret for private registries, created by the chart from these
+## credentials. Leave username empty for public images.
 registry:
   server: "ghcr.io"
   username: ""
   password: ""
+
+## Pre-created image pull Secrets (names, or {name: ...} entries), e.g. for a
+## private registry mirror. Together with the registry.* secret above, they
+## are attached to EVERY pod the chart renders (sinas services, postgres,
+## redis, pgbouncer, clickhouse) and to the sandbox ServiceAccount, so the
+## sandbox and trusted-worker pods the backend creates at runtime get them
+## too.
+##   imagePullSecrets:
+##     - mirror-pull
+imagePullSecrets: []
+
+## Pod Security — every pod the chart renders, and every pod the backend
+## creates at runtime (sandbox + warm trusted workers), satisfies the
+## Kubernetes Pod Security Standard "restricted" by default, so the release
+## namespace can be labelled pod-security.kubernetes.io/enforce=restricted
+## without patching rendered manifests. (readOnlyRootFilesystem is not part
+## of "restricted" and is not set.)
+##
+## Both maps below are deep-merged OVER built-in defaults (nested maps such
+## as capabilities or seccompProfile key by key, lists replaced, so adding
+## capabilities.add: [NET_BIND_SERVICE] keeps drop: [ALL]); a key set to
+## null removes it. Leave them empty for the defaults.
+##
+## podSecurityContext: pod-level securityContext of the Sinas pods (backend,
+## console, queue-worker, queue-agent, queue-agent-sub, queue-pipeline,
+## scheduler, cdc-worker) and the runtime pods. Built-in default:
+##   runAsNonRoot: true
+##   runAsUser: 10001
+##   runAsGroup: 0
+##   fsGroup: 0
+##   fsGroupChangePolicy: OnRootMismatch
+##   seccompProfile: {type: RuntimeDefault}
+## The Sinas images run as uid 10001, group 0, and are arbitrary-UID
+## friendly: every path they write to is owned by group 0 and
+## group-writable. fsGroup 0 with OnRootMismatch makes an existing
+## file-storage volume written as root by an earlier version group-writable
+## on first mount (a one-time recursive pass).
+##   - Platform-assigned uids (OpenShift restricted-v2 SCC and similar): set
+##     runAsUser, runAsGroup and fsGroup to null; the platform picks them,
+##     with group 0. Do the same in postgres/redis/clickhouse/pgbouncer
+##     .podSecurityContext below, or use external databases.
+## The bundled third-party images (postgres, redis, clickhouse, pgbouncer)
+## take everything here EXCEPT runAsUser/runAsGroup/fsGroup: they run as
+## their image's own user (see their podSecurityContext).
+podSecurityContext: {}
+
+## containerSecurityContext: every container of every pod (init containers
+## included), third-party images too, and the runtime pods' container.
+## Built-in default:
+##   allowPrivilegeEscalation: false
+##   capabilities: {drop: [ALL]}
+containerSecurityContext: {}
+
+## Per-component overrides: <component>.podSecurityContext and
+## <component>.securityContext (container level) are merged over the two
+## global maps above in the same way. Components:
+## backend, console, queueWorker, queueAgent, queueAgentSub, queuePipeline,
+## scheduler, cdcWorker, executor (runtime pods), postgres, redis,
+## clickhouse, pgbouncer. Example — a supplemental group on the backend only:
+##   backend:
+##     podSecurityContext:
+##       supplementalGroups: [5000]
+## The runtime pods' values are rendered into the backend as
+## K8S_SANDBOX_POD_SECURITY_CONTEXT / K8S_SANDBOX_CONTAINER_SECURITY_CONTEXT;
+## the backend always keeps the restricted floor (non-root, seccomp, no
+## privilege escalation, all capabilities dropped) and refuses to start with
+## values that relax it.
 
 ## PostgreSQL
 postgres:
   user: postgres
   database: sinas
   password: ""  # required — install fails if empty (unless external.existingSecret)
+  ## Full image reference override; empty = postgres:16-alpine.
+  image: ""
+  ## Runs as the image's postgres user: the pod layers minus
+  ## runAsUser/runAsGroup/fsGroup, then this map. On an
+  ## existing volume, the entrypoint keeps PGDATA at 0700 after fsGroup's
+  ## first-mount pass.
+  ## Built-in: runAsUser: 70, runAsGroup: 70, fsGroup: 70.
+  podSecurityContext: {}
+  securityContext: {}
   ## External PostgreSQL (Cloud SQL, RDS, ...). Setting external.host skips
   ## the in-cluster postgres pod and its PVC entirely; pgbouncer STAYS
   ## in-cluster and pools against the external instance (managed databases
@@ -115,14 +258,34 @@ postgres:
   ## auto-allows egress to it on 5432; a DNS hostname resolving to a
   ## private IP needs its range allowlisted in networkPolicy.egressCidrs,
   ## or connections will TIME OUT, not be refused.
-  ## TLS: connections are negotiated opportunistically ("prefer" semantics
-  ## in pgbouncer and the drivers), which satisfies encrypt-only instances
-  ## (e.g. Cloud SQL ENCRYPTED_ONLY). Instances requiring CLIENT
-  ## CERTIFICATES are not supported.
+  ## TLS: see external.tls below. Instances requiring CLIENT CERTIFICATES
+  ## are not supported.
   external:
     host: ""
     existingSecret: ""
     existingSecretKey: "password"
+    tls:
+      ## sslmode of every connection to the external database: pgbouncer's
+      ## server connections (server_tls_sslmode) and the backend's direct
+      ## ones (migrations, CREATE DATABASE for the built-in database):
+      ## disable | allow | prefer | require | verify-ca | verify-full.
+      ## Empty = unchanged from earlier charts: "prefer" (TLS when the server
+      ## offers it, certificate NOT verified), which satisfies encrypt-only
+      ## instances (e.g. Cloud SQL ENCRYPTED_ONLY) but not a policy that
+      ## requires verified TLS.
+      ## verify-ca checks the certificate against the CA below; verify-full
+      ## also checks it names `host` (needs a certificate whose SAN covers
+      ## the host or IP you connect to; otherwise use verify-ca).
+      mode: ""
+      ## Server CA (PEM) for verify-ca / verify-full — required there, and
+      ## refused with the other modes (it would verify nothing). From a
+      ## Secret OR a ConfigMap (a CA certificate isn't secret). Mounted
+      ## read-only at /etc/sinas/postgres-ca/ca.crt into pgbouncer and every
+      ## Sinas pod.
+      caSecret: ""
+      caSecretKey: "ca.crt"
+      caConfigMap: ""
+      caConfigMapKey: "ca.crt"
   storage: 5Gi
   ## Compute requests matter: without them, GKE Autopilot bills its platform
   ## default (0.5 vCPU / 2Gi PER POD) and standard clusters give the database
@@ -137,18 +300,93 @@ postgres:
 
 ## Redis
 redis:
+  ## Full image reference override; empty = redis:7-alpine. Unused with
+  ## redis.external.host.
+  image: ""
+  ## Runs as the image's redis user (uid 999, group 1000); fsGroup makes a
+  ## volume written as root by an earlier chart writable. Merged over the
+  ## global podSecurityContext minus its runAsUser/runAsGroup/fsGroup.
+  ## Built-in: runAsUser: 999, runAsGroup: 1000, fsGroup: 1000.
+  podSecurityContext: {}
+  securityContext: {}
   maxmemory: "256mb"
+  ## Eviction policy of the in-cluster Redis. Redis holds the job queues,
+  ## locks, stream relays and auth/metering state; almost nothing in it is
+  ## a cache. With "noeviction" a full Redis refuses writes (OOM errors that
+  ## surface as failed requests and jobs, and on the System page) instead of
+  ## silently dropping queued jobs, locks or the dead-letter queue, as
+  ## "allkeys-lru" (the default before 0.5.0) did. Size maxmemory so it is
+  ## never reached; the System page shows Redis memory against it.
+  maxmemoryPolicy: "noeviction"
   storage: 1Gi
   resources:
     requests:
       cpu: 50m
       memory: 320Mi  # headroom over maxmemory
+  ## External Redis (Google Memorystore for Redis / for Valkey in Cluster
+  ## Mode Disabled, ElastiCache, Azure Cache, ...). Setting external.host
+  ## skips the in-cluster redis StatefulSet, its PVC and Service; every
+  ## sinas process connects to the external instance instead.
+  ## Requirements: Redis >= 6.2 (or Valkey), a single non-cluster endpoint
+  ## (Redis Cluster / cluster-mode-enabled instances are NOT supported),
+  ## and maxmemory-policy "noeviction" (managed defaults like volatile-lru
+  ## evict queued jobs and locks under memory pressure). See the Kubernetes
+  ## docs, "External Redis".
+  ## NOTE: like postgres.external, a private IP is blocked by the default
+  ## NetworkPolicy. An IPv4-literal host is auto-allowed on `port`; a DNS
+  ## hostname resolving to a private IP needs its range in
+  ## networkPolicy.egressCidrs, or connections TIME OUT.
+  external:
+    host: ""
+    ## Memorystore for Redis: 6379 without in-transit encryption, 6378
+    ## with it. Memorystore for Valkey: 6379 either way.
+    port: 6379
+    database: 0
+    ## AUTH string from a pre-created Secret (never put it in values).
+    ## Empty = no AUTH.
+    existingSecret: ""
+    existingSecretKey: "password"
+    ## ACL username, for providers that use one (ElastiCache RBAC,
+    ## Valkey/Redis 6 ACLs). Memorystore AUTH needs none.
+    username: ""
+    tls:
+      ## rediss:// — required when the instance enforces in-transit
+      ## encryption (Memorystore SERVER_AUTHENTICATION).
+      enabled: false
+      ## Server CA to verify the certificate against, from a Secret OR a
+      ## ConfigMap (the PEM is public; either works). Mounted read-only into
+      ## every sinas pod. Empty = the image's system trust store, which
+      ## suits services with publicly-issued certificates (ElastiCache,
+      ## Azure Cache) but NOT Memorystore (per-instance private CA).
+      caSecret: ""
+      caSecretKey: "ca.crt"
+      caConfigMap: ""
+      caConfigMapKey: "ca.crt"
+      ## Also match the certificate to `host`. Unset (null) = auto: ON
+      ## without a CA (system trust store — otherwise any publicly issued
+      ## certificate would be accepted), OFF with caSecret/caConfigMap
+      ## (Memorystore: reached by IP, verified against its own private CA).
+      ## Set true/false to override.
+      checkHostname: null
+      ## There is deliberately no "skip verification" switch.
 
 ## ClickHouse
 clickhouse:
-  ## Set false for the compact profile: no ClickHouse pod, request/execution
-  ## logging off, log UI empty. Everything else works normally.
+  ## Set false to run without ClickHouse: no ClickHouse pod, PVC or
+  ## password. What degrades: request logs and function execution logs are
+  ## not recorded (the console's Request Logs page shows conversation
+  ## messages only and says why; the request-log API answers 503), and the
+  ## request-log statistics are unavailable. Everything else (agents,
+  ## functions, pipelines, files, the System page) works normally; the
+  ## backend sees an empty CLICKHOUSE_HOST and never tries to connect.
   enabled: true
+  ## Full image reference override; empty = clickhouse/clickhouse-server:24-alpine.
+  image: ""
+  ## Runs as the image's clickhouse user. Merged over the global
+  ## podSecurityContext minus its runAsUser/runAsGroup/fsGroup.
+  ## Built-in: runAsUser: 101, runAsGroup: 101, fsGroup: 101.
+  podSecurityContext: {}
+  securityContext: {}
   user: default
   password: ""
   database: sinas
@@ -157,6 +395,17 @@ clickhouse:
 
 ## PGBouncer
 pgbouncer:
+  ## Full image reference override; empty = edoburu/pgbouncer:v1.26.1-p0
+  ## (pinned; earlier charts floated on `latest`). A replacement must use
+  ## the same env-var configuration and ship pg_isready (used by the probes).
+  image: ""
+  ## Runs as the image's postgres user: the pod layers minus
+  ## runAsUser/runAsGroup/fsGroup, then this map.
+  ## Built-in: runAsUser: 70, runAsGroup: 70, fsGroup: 70.
+  podSecurityContext: {}
+  securityContext: {}
+  ## Probe timings over the built-in defaults (see "Probes" above).
+  probes: {}
   poolMode: transaction
   maxClientConn: 1000
   defaultPoolSize: 50
@@ -167,12 +416,109 @@ pgbouncer:
       cpu: 50m
       memory: 64Mi
 
+## Database proxy — an optional sidecar that connects Sinas to an external
+## PostgreSQL on its behalf, for cloud databases that log a workload in
+## with its own identity instead of a password (Google Cloud SQL and AlloyDB
+## Auth Proxies with --auto-iam-authn, and any proxy that works the same
+## way). Off by default; nothing about any one provider is built in: the
+## image, its flags and its probe all come from here. Example values files
+## for Cloud SQL and AlloyDB: charts/sinas/examples/.
+##
+## When enabled:
+##   - every pod that connects to PostgreSQL runs the proxy as a native
+##     sidecar (an init container with restartPolicy: Always, which starts
+##     before the pod's own container and stops after it; Kubernetes 1.29+):
+##     pgbouncer, backend, queue-worker, queue-agent, queue-agent-sub,
+##     queue-pipeline, scheduler and cdc-worker;
+##   - pgbouncer connects to the proxy on 127.0.0.1:<port>, and so do the
+##     Sinas processes' direct connections (migrations, the built-in
+##     sinas_data database);
+##   - the bundled postgres is not deployed, and postgres.external.host and
+##     postgres.external.tls must be left empty (the proxy is the way to the
+##     database, and encrypts the connection itself);
+##   - postgres.user is the database login the proxy logs in as (for Cloud
+##     SQL: the IAM user, e.g. sinas@my-project.iam). postgres.password is
+##     still required: pgbouncer uses it to authenticate the Sinas pods.
+##     Give it a random value that is not a database password: with a proxy
+##     that logs the workload in, the database never checks it.
+## The sinas_data database must exist (created by an operator, owned by the
+## same owner role as sinas) unless features.builtinDatabase=false: Sinas
+## then never needs CREATEDB. Database roles and ownership: the Kubernetes
+## docs, "Database proxy (log in without a password)".
+databaseProxy:
+  enabled: false
+  ## Full image reference (required when enabled), e.g. a digest-pinned
+  ## gcr.io/cloud-sql-connectors/cloud-sql-proxy:<version>@sha256:<digest>.
+  image: ""
+  imagePullPolicy: IfNotPresent
+  ## Where the proxy listens, on 127.0.0.1 in every pod. Not 5432, which is
+  ## pgbouncer's. The args must make the proxy listen here: they are
+  ## rendered as templates, so "--port={{ .Values.databaseProxy.port }}"
+  ## keeps the two in step.
+  port: 6432
+  ## The proxy's arguments (templates, see port). Typically its listen
+  ## address and port, how it logs in, its health server, and the instance.
+  args: []
+  env: []
+  ## Over the global containerSecurityContext, merged the same way as the
+  ## per-component securityContext maps above. The pod-level settings
+  ## (runAsUser, seccomp, ...) are the pod's: pgbouncer's or the Sinas
+  ## pods'.
+  securityContext: {}
+  resources: {}
+  ## Probes of the sidecar container, as Kubernetes takes them, e.g. an
+  ## httpGet on the proxy's health server. A startupProbe holds the pod's
+  ## own container back until the proxy is ready to connect.
+  startupProbe: {}
+  livenessProbe: {}
+  ## Labels added to every pod that runs the proxy, e.g. one a workload
+  ## identity webhook selects pods by.
+  podLabels: {}
+  ## The identity the proxy logs in with: a Kubernetes ServiceAccount that
+  ## the cloud's workload identity maps to a cloud identity.
+  ##   - The pods that don't use the Kubernetes API (pgbouncer, and the
+  ##     Sinas pods when code execution and the System page's pod list are
+  ##     off) run as this ServiceAccount, without an API token.
+  ##   - The pods that do use it run as the executor-manager ServiceAccount
+  ##     the chart creates, which gets the same annotations: map BOTH
+  ##     ServiceAccounts to the cloud identity.
+  serviceAccount:
+    ## Create it; false uses an existing ServiceAccount named `name`.
+    create: true
+    ## Empty: <release>-database.
+    name: ""
+    ## On this ServiceAccount and the executor-manager one, e.g. GKE's
+    ## iam.gke.io/gcp-service-account: <name>@<project>.iam.gserviceaccount.com
+    annotations: {}
+
 ## File storage — shared volume for uploaded files (/var/sinas/files).
-## Mounted into backend, queue-worker, queue-agent, scheduler.
-## Use an RWX storage class on multi-node clusters.
+## Mounted into backend, queue-worker, queue-agent, queue-agent-sub,
+## queue-pipeline, scheduler. Every one of those pods reads and writes the
+## SAME files (an upload through the API is read by an agent worker), so in
+## the split profile the volume must be shared:
+##   - one node: any storage class works (ReadWriteOnce);
+##   - several nodes: a ReadWriteMany volume — an NFS / Filestore / EFS /
+##     Azure Files class with accessMode: ReadWriteMany, or a pre-created
+##     RWX claim in existingClaim. Block storage (GKE pd, EBS, ...) is
+##     ReadWriteOnce: pods on another node can't mount it.
+## Without storageClass or existingClaim every pod gets its own emptyDir:
+## nothing is shared and files are lost on restart. The split profile
+## refuses that unless allowEphemeral is true; the all-in-one profile (one
+## pod) allows it with a warning.
 fileStorage:
   size: 5Gi
   storageClass: ""
+  ## Access mode of the PVC the chart creates from storageClass.
+  ## ReadWriteOnce is what earlier charts created (a PVC's access modes
+  ## can't be changed afterwards); use ReadWriteMany with an RWX class.
+  ## ReadWriteOncePod (one pod only) is accepted with allInOne only.
+  accessMode: ReadWriteOnce
+  ## Pre-created PVC to mount instead (wins over storageClass), e.g. one
+  ## bound to a Filestore / EFS / NFS PersistentVolume.
+  existingClaim: ""
+  ## Accept the per-pod emptyDir fallback in the split profile (evaluation
+  ## only: uploaded files are not shared between pods and vanish on restart).
+  allowEphemeral: false
 
 ## Network policy — namespace isolation + locked-down sandbox pods.
 ## ingressNamespace: the namespace your ingress controller runs in (allowed to
@@ -190,15 +536,17 @@ networkPolicy:
   egressNamespaces: []
   ## Private-IP (RFC1918) egress allowlist by CIDR, for destinations OUTSIDE
   ## the cluster — e.g. a Cloud SQL or Memorystore private IP (see
-  ## postgres.external). Applies to the sinas services only, never sandbox
-  ## pods. ports optional (all ports when omitted):
+  ## postgres.external, redis.external). Applies to the sinas services
+  ## only, never sandbox pods. ports optional (all ports when omitted):
   ##   egressCidrs:
   ##     - cidr: 10.23.96.3/32
   ##       ports: [5432]
   egressCidrs: []
 
 ## Scheduling — where the STATELESS workloads run (backend,
-## console, pgbouncer, queue-worker, queue-agent, scheduler, cdc-worker).
+## console, pgbouncer, queue-worker, queue-agent, queue-agent-sub,
+## queue-pipeline, scheduler, cdc-worker), and the pods the backend creates
+## at runtime (sandbox + trusted workers; override with executor.*).
 ## The single biggest cost lever on managed Kubernetes: moving these onto
 ## Spot/preemptible capacity has measured ~70% cheaper on GKE Autopilot,
 ## and they tolerate preemption (they restart and resume).
@@ -230,8 +578,56 @@ scheduling:
   tolerations: []
   affinity: {}
 
+## Probes. Every Deployment's container has readiness and liveness probes;
+## the backend also a startupProbe, so `alembic upgrade head` (it runs
+## before uvicorn) can't be cut short by liveness. Timings are set per
+## component in <component>.probes (backend, console, pgbouncer, queueWorker,
+## queueAgent, queueAgentSub, queuePipeline, scheduler, cdcWorker), deep-
+## merged over the built-in defaults: only the keys you set change, and a
+## null removes a key or a whole probe. Timing keys only (initialDelaySeconds,
+## periodSeconds, timeoutSeconds, successThreshold, failureThreshold,
+## terminationGracePeriodSeconds); the handler is the chart's.
+## Built-in defaults:
+##   backend (GET /health :8000):
+##     startup:   {periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 60}  # 10 min to boot
+##     liveness:  {initialDelaySeconds: 60, periodSeconds: 15, failureThreshold: 5}
+##     readiness: {initialDelaySeconds: 30, periodSeconds: 10}
+##   console (GET /health :8080):
+##     liveness:  {initialDelaySeconds: 10, periodSeconds: 15}
+##     readiness: {initialDelaySeconds: 5, periodSeconds: 5}
+##   pgbouncer (pg_isready):
+##     liveness:  {initialDelaySeconds: 15, periodSeconds: 10}
+##     readiness: {initialDelaySeconds: 5, periodSeconds: 5}
+## Example: allow 20 minutes of migrations
+##   backend:
+##     probes:
+##       startup: {failureThreshold: 120}
+##
+## workerProbes: the shared layer for the processes without an HTTP server
+## (queue-worker, queue-agent, queue-agent-sub, queue-pipeline, scheduler,
+## cdc-worker), under each one's own <component>.probes. Each process
+## touches /run/sinas-health/heartbeat (a small in-memory emptyDir) every
+## heartbeatIntervalSeconds from its event loop once it is up; the exec
+## probes (sh + stat, no Python) pass while the file is younger than
+## heartbeatMaxAgeSeconds. They don't depend on Redis or Postgres: an outage
+## of either never restarts the workers. Built-in defaults:
+##   heartbeatIntervalSeconds: 10
+##   heartbeatMaxAgeSeconds: 120    # at least 3x the interval
+##   startup:   {periodSeconds: 5, timeoutSeconds: 5, failureThreshold: 120}  # 10 min to start
+##   liveness:  {periodSeconds: 30, timeoutSeconds: 5, failureThreshold: 3}
+##   readiness: {periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3}
+## A worker is ready once its poll loop runs (the scheduler / CDC worker once
+## their service is up), and restarted when its event loop has been stuck for
+## heartbeatMaxAgeSeconds plus up to failureThreshold x periodSeconds.
+workerProbes: {}
+
 ## Backend (FastAPI)
 backend:
+  ## Full image reference override for the backend AND every worker
+  ## Deployment (queue-worker, queue-agent, queue-agent-sub, queue-pipeline,
+  ## scheduler, cdc-worker); empty = <image.registry>/backend:<tag>. Under
+  ## allInOne the backend pod runs lite.image instead.
+  image: ""
   replicas: 1
   ## Proxies trusted to report the client IP (FORWARDED_ALLOW_IPS), which IP
   ## rate limits and request logs use. uvicorn takes the client from
@@ -253,6 +649,11 @@ backend:
     - 192.168.0.0/16
     - 100.64.0.0/10
     - fc00::/7
+  ## Merged over the global podSecurityContext / containerSecurityContext.
+  podSecurityContext: {}
+  securityContext: {}
+  ## Probe timings over the built-in defaults (see "Probes" above).
+  probes: {}
   resources:
     requests:
       cpu: "300m"
@@ -268,6 +669,11 @@ queueWorker:
   ## Total burst envelope per release ≈ replicas × concurrency × per-execution
   ## memory, bounded by resources.limits.memory — size them together.
   concurrency: 10
+  ## Merged over the global podSecurityContext / containerSecurityContext.
+  podSecurityContext: {}
+  securityContext: {}
+  ## Probe timings over the built-in defaults (see "Probes" above).
+  probes: {}
   resources:
     requests:
       cpu: "150m"
@@ -281,6 +687,11 @@ queueAgent:
   replicas: 1
   ## Max concurrent agent jobs per worker (QUEUE_AGENT_CONCURRENCY).
   concurrency: 5
+  ## Merged over the global podSecurityContext / containerSecurityContext.
+  podSecurityContext: {}
+  securityContext: {}
+  ## Probe timings over the built-in defaults (see "Probes" above).
+  probes: {}
   resources:
     requests:
       cpu: "150m"
@@ -289,8 +700,57 @@ queueAgent:
       cpu: "1"
       memory: "768Mi"
 
+## Sub-agent worker — delegated (agent-to-agent) agent jobs on their own
+## queue, so parents waiting on children can never starve them of slots
+## (issue #90). enabled: false (or replicas: 0) drops the Deployment AND
+## routes delegated jobs to the main agent queue (AGENT_SUBAGENT_QUEUE=false).
+## Ignored by allInOne (the backend runs it in-process).
+queueAgentSub:
+  enabled: true
+  replicas: 1
+  ## Max concurrent delegated agent jobs per worker (QUEUE_AGENT_SUB_CONCURRENCY).
+  concurrency: 5
+  ## Merged over the global podSecurityContext / containerSecurityContext.
+  podSecurityContext: {}
+  securityContext: {}
+  ## Probe timings over the built-in defaults (see "Probes" above).
+  probes: {}
+  resources:
+    requests:
+      cpu: "150m"
+      memory: "192Mi"
+    limits:
+      cpu: "1"
+      memory: "768Mi"
+
+## Pipeline worker — pipeline runs (sinas:queue:pipelines). Required:
+## pipeline runs are always queued here. Await-heavy orchestration (child
+## steps run on the function/agent workers), so high concurrency is cheap.
+## Ignored by allInOne (the backend runs it in-process).
+queuePipeline:
+  replicas: 1
+  ## Max concurrent pipeline runs per worker (QUEUE_PIPELINE_CONCURRENCY).
+  concurrency: 50
+  ## Merged over the global podSecurityContext / containerSecurityContext.
+  podSecurityContext: {}
+  securityContext: {}
+  ## Probe timings over the built-in defaults (see "Probes" above).
+  probes: {}
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+
 ## Scheduler
 scheduler:
+  ## Merged over the global podSecurityContext / containerSecurityContext.
+  podSecurityContext: {}
+  securityContext: {}
+  ## Probe timings over the built-in defaults (see "Probes" above).
+  probes: {}
   resources:
     requests:
       cpu: "50m"
@@ -301,6 +761,11 @@ scheduler:
 
 ## CDC worker
 cdcWorker:
+  ## Merged over the global podSecurityContext / containerSecurityContext.
+  podSecurityContext: {}
+  securityContext: {}
+  ## Probe timings over the built-in defaults (see "Probes" above).
+  probes: {}
   resources:
     requests:
       cpu: "50m"
@@ -311,6 +776,14 @@ cdcWorker:
 
 ## Console (React SPA)
 console:
+  ## Full image reference override; empty = <image.registry>/console:<tag>.
+  ## Not rendered under allInOne (the lite image serves the console).
+  image: ""
+  ## Merged over the global podSecurityContext / containerSecurityContext.
+  podSecurityContext: {}
+  securityContext: {}
+  ## Probe timings over the built-in defaults (see "Probes" above).
+  probes: {}
   resources:
     requests:
       cpu: "25m"
@@ -335,7 +808,10 @@ features:
   ## false disables ALL user-code execution: Functions and the agent
   ## codeExecution tool. Also skips sandbox/shared-worker startup entirely, so
   ## no pool, no per-execution pods, and no executor image is needed — the
-  ## biggest single footprint saving available.
+  ## biggest single footprint saving available. The chart then renders no
+  ## executor RBAC (sandbox ServiceAccount, executor Role/RoleBinding), no
+  ## executor settings (K8S_SANDBOX_*), and the workers mount no Kubernetes
+  ## API token; see systemStats for the backend's own.
   codeExecution: true
   ## false skips creating the `sinas_data` database and its default Database
   ## Connection on startup, for operators who only use their own connections.
