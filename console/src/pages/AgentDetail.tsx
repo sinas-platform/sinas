@@ -106,6 +106,16 @@ export function AgentDetail() {
   });
 
   const [formData, setFormData] = useState<AgentUpdate>({});
+
+  // The provider this agent runs on: its own, or the default one. Prompt
+  // caching is an Anthropic request setting; other providers ignore it.
+  const selectedProviderId = agent && ('llm_provider_id' in formData ? formData.llm_provider_id : agent.llm_provider_id);
+  const effectiveProvider = selectedProviderId
+    ? llmProviders?.find((p) => p.id === selectedProviderId)
+    : llmProviders?.find((p) => p.is_default);
+  const cachingApplies = !effectiveProvider || effectiveProvider.provider_type === 'anthropic';
+  const overrides = (agent && (formData.provider_overrides ?? agent.provider_overrides)) || {};
+
   const { data: components } = useQuery({
     queryKey: ['components'],
     queryFn: () => apiClient.listComponents(),
@@ -752,6 +762,7 @@ for chunk in client.chats.stream(chat["id"], "Hello"):
               </p>
             </div>
 
+            {(cachingApplies || overrides.prompt_caching !== undefined) && (
             <div>
               <label htmlFor="prompt_caching" className="block text-sm font-medium text-gray-300 mb-2">
                 Prompt Caching
@@ -776,11 +787,22 @@ for chunk in client.chats.stream(chat["id"], "Hello"):
                 <option value="false">Disabled</option>
               </select>
               <p className="text-xs text-gray-500 mt-1">
-                Override the provider's prompt-caching setting for this agent.
-                Caching pays off for agents with large, reused system prompts;
-                one-shot agents may be cheaper without it.
+                {cachingApplies ? (
+                  <>
+                    Anthropic only: override the provider's prompt-caching setting
+                    for this agent. Caching pays off for agents with large, reused
+                    system prompts; one-shot agents may be cheaper without it.
+                  </>
+                ) : (
+                  <>
+                    Only Anthropic providers use this setting, so{' '}
+                    {effectiveProvider?.name} ignores it: set it back to Inherit.
+                    OpenAI and Gemini cache prompts on their own.
+                  </>
+                )}
               </p>
             </div>
+            )}
 
             <div>
               <label htmlFor="effort" className="block text-sm font-medium text-gray-300 mb-2">
