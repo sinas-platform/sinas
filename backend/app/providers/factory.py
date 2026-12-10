@@ -24,23 +24,28 @@ logger = logging.getLogger(__name__)
 # Strictly behavior settings: connection/credential settings (api_key,
 # base_url, org ids) must never be agent-overridable — an agent author could
 # redirect the provider's key. Keys whose attribute a provider doesn't have
-# are ignored for that provider (e.g. prompt_caching on OpenAI, where caching
-# is automatic; effort on every non-Anthropic provider).
+# are ignored for that provider (prompt_caching on OpenAI, where caching is
+# automatic).
 #
-# effort — Anthropic `output_config.effort`. On current Claude models thinking
-# is ON by default even when no `thinking` parameter is sent, and effort is
-# the only control over how much the model thinks and spends: `thinking:
-# {type: "enabled", budget_tokens}` is rejected with a 400 on Claude Sonnet 5 /
-# Opus 5 and later, and `{type: "disabled"}` is rejected on Opus 5.5 and
-# Sonnet 5.5. Without this, every Anthropic agent thought at the model's
-# default effort (`high` on most models) with no way to turn it down.
+# effort — how much the model thinks, on every provider type, sent as the
+# API's own control (BaseLLMProvider._apply_effort):
+#   - OpenAI, Azure, Gemini (its OpenAI endpoint), Mistral: `reasoning_effort`.
+#   - Anthropic: `output_config.effort`. On current Claude models thinking is
+#     ON by default and effort is the only control over it: `thinking:
+#     {type: "enabled", budget_tokens}` is rejected on Claude Sonnet 5 / Opus 5
+#     and later, `{type: "disabled"}` on Opus 5.5 and Sonnet 5.5.
+#   - Ollama: `think` (`none` is false, a level goes as is).
+# Thinking models on the other APIs also think at a default level unless
+# told otherwise; without this an agent had no way to turn it down.
 #
-# Model support varies and is left to the API to enforce, like the rest of
-# the request: Claude Haiku 4.5 and Sonnet 4.5 reject effort outright, and
-# `xhigh` needs Opus 4.7 / Sonnet 5 or later. That is also why there is no
-# provider-level default — a provider serving Haiku agents alongside Sonnet
-# ones would break every Haiku request.
-EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
+# The levels are the union of what these APIs take (`none`/`minimal` on
+# OpenAI and Gemini, `xhigh`/`max` on Anthropic). Which model takes which is
+# left to the API to enforce, like the rest of the request: a level a model
+# doesn't take is refused by the API, loudly, never dropped here. That is
+# also why there is no provider-level default — a provider serving Claude
+# Haiku 4.5 agents (which reject effort) alongside Sonnet ones would break
+# every Haiku request. (A provider-wide default can go in `extra_params`.)
+EFFORT_LEVELS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
 
 AGENT_OVERRIDABLE: dict[str, tuple[type, str, Optional[frozenset]]] = {
     "prompt_caching": (bool, "enable_prompt_caching", None),
@@ -115,7 +120,17 @@ def _apply_overrides(provider: BaseLLMProvider, overrides: Optional[dict[str, An
 
 
 def _build_provider(provider_config: Any, provider_type: str, api_key: Optional[str]) -> BaseLLMProvider:
-    """The provider instance for a provider row of `provider_type`."""
+    """The provider instance for a provider row of `provider_type`, with
+    the row's `extra_params` (request fields merged into every call, on
+    every provider type)."""
+    provider = _provider_of_type(provider_config, provider_type, api_key)
+    extra_params = (provider_config.config or {}).get("extra_params")
+    if isinstance(extra_params, dict):
+        provider.extra_params = dict(extra_params)
+    return provider
+
+
+def _provider_of_type(provider_config: Any, provider_type: str, api_key: Optional[str]) -> BaseLLMProvider:
     base_url = provider_config.api_endpoint or None
 
     if provider_type == "openai":

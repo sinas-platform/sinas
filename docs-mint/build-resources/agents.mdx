@@ -259,7 +259,7 @@ The thinking text itself is only sent when the client asks for it, with `"includ
 
 OpenAI's own API doesn't stream reasoning. Thinking is never saved with the message.
 
-To spend less time thinking, lower it per agent: `provider_overrides: {"effort": "low"}` on Anthropic models that support effort. Claude Haiku 4.5 and Sonnet 4.5 reject it, so leave it out for agents on those models.
+To spend less time thinking, lower it per agent: `provider_overrides: {"effort": "low"}`. It works on every provider type, sent as the API's own control (`reasoning_effort` on OpenAI-style APIs including Gemini and Mistral, `output_config.effort` on Anthropic, `think` on Ollama). Which levels a model takes is up to the API: Claude Haiku 4.5 and Sonnet 4.5 reject effort, `none`/`minimal` are OpenAI and Gemini levels, `xhigh`/`max` Anthropic ones. See [LLM providers](/configure/llm-providers#thinking-effort-per-agent).
 
 **Ephemeral chats** can be created with a TTL by passing `expires_in` (seconds) when creating the chat. Expired chats are automatically hard-deleted (with all messages) by a scheduled cleanup job:
 

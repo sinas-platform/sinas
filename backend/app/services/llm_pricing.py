@@ -389,7 +389,10 @@ class _Layer:
 
 @dataclass
 class _DeploymentCache:
-    checked: float = 0.0
+    # When the ratecard was last (re)loaded, by time.monotonic(); None until
+    # the first load. Not 0.0: monotonic time counts from boot, so on a host
+    # up for less than _CACHE_SECONDS a zero would pass for a fresh load.
+    checked: Optional[float] = None
     layers: dict[str, _Layer] = field(default_factory=lambda: {n: _Layer() for n in DEPLOYMENT_LAYERS})
     merged: dict[str, ModelPrice] = field(default_factory=dict)
     merged_keys: Optional[dict[str, Any]] = None  # the layer keys `merged` was built from
@@ -401,6 +404,11 @@ class _DeploymentCache:
 
 
 _cache = _DeploymentCache()
+
+
+def _fresh(loaded_at: Optional[float], now: float) -> bool:
+    """Whether something loaded at `loaded_at` (monotonic) is still current."""
+    return loaded_at is not None and now - loaded_at < _CACHE_SECONDS
 
 
 def reset_cache() -> None:
@@ -493,19 +501,19 @@ async def deployment_ratecard(db: AsyncSession, *, fresh: bool = False) -> dict[
     process (the file by mtime, the URL copy by its fetch time), unless
     `fresh`. Reloads are serialised; a reload that fails raises and leaves
     the previous ratecard in use (and due again)."""
-    if not fresh and time.monotonic() - _cache.checked < _CACHE_SECONDS:
+    if not fresh and _fresh(_cache.checked, time.monotonic()):
         return _cache.merged
     cache = _cache
     async with cache.lock:
         now = time.monotonic()
-        if not fresh and now - cache.checked < _CACHE_SECONDS:
+        if not fresh and _fresh(cache.checked, now):
             return cache.merged  # reloaded while this call waited
         layers = cache.layers
         _load_json_layer(layers["json"])
         _load_file_layer(layers["file"])
         await _load_url_layer(db, layers["url"])
         keys = {name: layer.key for name, layer in layers.items()}
-        if keys != cache.merged_keys or not cache.checked:
+        if keys != cache.merged_keys or cache.checked is None:
             merged: dict[str, ModelPrice] = {}
             for name in reversed(DEPLOYMENT_LAYERS):  # lowest precedence first
                 merged.update(layers[name].card)
@@ -563,7 +571,7 @@ async def provider_pricing(
 def _cached(provider_name: Optional[str]) -> bool:
     """Whether pricing a call through this provider needs no query now."""
     now = time.monotonic()
-    if now - _cache.checked >= _CACHE_SECONDS:
+    if not _fresh(_cache.checked, now):
         return False
     if not provider_name:
         return True

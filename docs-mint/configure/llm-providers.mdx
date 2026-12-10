@@ -24,7 +24,7 @@ LLM providers connect Sinas to language model APIs.
 | `api_key` | API key (encrypted at rest, never returned in API responses) |
 | `api_endpoint` | Custom endpoint URL (required for Ollama, useful for proxies) |
 | `default_model` | Model used when agents don't specify one |
-| `config` | Additional settings (e.g., `max_tokens`, `organization_id`) |
+| `config` | Additional settings (e.g., `max_tokens`, `organization_id`, `extra_params`) |
 | `is_default` | Whether this is the system-wide default provider |
 | `pricing` | Per-model prices for this provider's calls, in LiteLLM's per-token fields (see [Usage & Cost](/admin/usage-cost)) |
 | `model_aliases` | Model name as called → the ratecard model it is priced as (e.g. an Azure deployment name → `gpt-4o`) |
@@ -60,6 +60,33 @@ llmProviders:
         x-customer-id: "{{attribution.orgId}}"
         x-request-tags: "agent:{{agent.namespace}}/{{agent.name}}"
 ```
+
+**Extra request fields (`extra_params`):**
+
+`config.extra_params` adds fields to every request the provider sends, on every provider type. Use it for a provider-wide setting Sinas has no option for, such as a default reasoning effort or a sampling parameter:
+
+```yaml
+llmProviders:
+  - name: gemini
+    type: gemini
+    config:
+      extra_params:
+        reasoning_effort: low
+```
+
+What Sinas sends itself comes first: an agent's `effort` override wins over `extra_params`, and so do the model, the messages and the temperature, so `extra_params` only fills in what a request leaves out. An object fills in field by field: `output_config: {effort: low}` still applies to a request that has its own `output_config.format`, and on Ollama `options` merge into the request's options. It can't set `model`, `messages` or `stream`. Fields the API's SDK doesn't know yet still reach the request body. `extra_body: {...}` is accepted as another way to write fields (for Gemini's own settings, `extra_body: {google: {...}}`), and its fields go under what Sinas sends in the same way. A field the API doesn't accept is refused by the API on every call, so check a new setting with a test chat.
+
+**Thinking effort per agent:**
+
+`provider_overrides: {"effort": "low"}` on an agent sets how much its model thinks, on every provider type, sent as that API's own control:
+
+| Provider type | Sent as | Levels the API takes |
+|---|---|---|
+| `openai`, `azure`, `gemini`, `mistral` | `reasoning_effort` | OpenAI: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` (by model). Gemini: `none`, `minimal`, `low`, `medium`, `high` (by model) |
+| `anthropic` | `output_config.effort` | `low`, `medium`, `high`, `xhigh`, `max` (by model; Claude Haiku 4.5 and Sonnet 4.5 take none) |
+| `ollama` | `think` | `none` turns thinking off; `low`, `medium`, `high` on models with levels (gpt-oss) |
+
+Sinas sends the level as set; a level the model doesn't take is refused by the API, so the agent's calls fail with the API's error rather than running at a level you didn't choose. Unset, the model thinks at its own default, which on many current models is a lot: a thinking model can spend most of `max_tokens` thinking and cut its answer off. In the console this is **Effort** on the agent's LLM settings.
 
 **Provider resolution for agents:**
 1. Agent's explicit `llm_provider_id` if set

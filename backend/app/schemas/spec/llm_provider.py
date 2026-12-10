@@ -42,6 +42,11 @@ class ModelPricing(BaseModel):
 # A LiteLLM provider family: "mistral", "together_ai", "vertex_ai-language-models".
 _FAMILY = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
+# Request fields `config.extra_params` can't set: Sinas sends them on every
+# request (extra_params only fills in what a request leaves out, so these
+# would be ignored, and `stream` would turn a call into the wrong kind).
+_RESERVED_EXTRA_PARAMS = frozenset({"model", "messages", "stream"})
+
 _CONFIG_NAMES = {
     "type": "provider_type",
     "endpoint": "api_endpoint",
@@ -107,6 +112,22 @@ class LLMProviderSpec(SpecModel):
         from app.providers.errors import validate_budget_rules
 
         out = dict(value)
+        if "extra_params" in out:
+            extra = out["extra_params"]
+            if extra is None:
+                out.pop("extra_params")
+            elif not isinstance(extra, dict):
+                raise ValueError("config.extra_params must be an object of request fields")
+            else:
+                body = extra.get("extra_body")
+                if body is not None and not isinstance(body, dict):
+                    raise ValueError("config.extra_params.extra_body must be an object of request fields")
+                reserved = sorted((set(extra) | set(body or {})) & _RESERVED_EXTRA_PARAMS)
+                if reserved:
+                    raise ValueError(
+                        f"config.extra_params can't set {', '.join(reserved)}: Sinas sends "
+                        "those itself on every request"
+                    )
         if "headers" in out:
             headers = validate_header_templates(out["headers"])
             if headers:

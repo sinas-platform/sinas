@@ -36,8 +36,9 @@ class LLMProvider(Base):
     #   {"api_version": "2024-10-21",        # Azure API version
     #    "azure_deployment": "<deployment>", # optional: pin one deployment
     #    "max_tokens_param": "max_completion_tokens",  # token-limit param name
-    #    "drop_params": ["temperature"],     # strip per-deployment (reasoning models)
-    #    "extra_params": {"reasoning_effort": "medium"}}  # merged into requests
+    #    "drop_params": ["temperature"]}     # strip per-deployment (reasoning models)
+    # Every type reads `extra_params`: request fields merged into every call,
+    # under what Sinas and the caller send, e.g. {"reasoning_effort": "low"}.
 
     # Pricing for this provider's calls (docs/design/usage-cost.md), ahead of
     # the deployment ratecard. pricing: {model: {input_cost_per_token, ...}}
