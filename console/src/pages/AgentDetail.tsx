@@ -113,7 +113,7 @@ export function AgentDetail() {
   const effectiveProvider = selectedProviderId
     ? llmProviders?.find((p) => p.id === selectedProviderId)
     : llmProviders?.find((p) => p.is_default);
-  const cachingApplies = !effectiveProvider || effectiveProvider.provider_type === 'anthropic';
+  const cachingApplies = !effectiveProvider || effectiveProvider.provider_type.toLowerCase() === 'anthropic';
   const overrides = (agent && (formData.provider_overrides ?? agent.provider_overrides)) || {};
 
   const { data: components } = useQuery({
