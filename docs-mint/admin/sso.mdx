@@ -73,7 +73,7 @@ identityProviders:
         field: plan
 ```
 
-- **claim** is a path into the verified ID token's claims, filled in from the userinfo response when the ID token lacks one: `org_id`, `organization.id` (inside `organization`), or a namespaced claim like `https://example.com/org_id`, found as one key.
+- **claim** is a path into the verified ID token's claims, filled in from the userinfo response and then from the access token when the ID token lacks one (see [Where claims come from](#where-claims-come-from)): `org_id`, `organization.id` (inside `organization`), or a namespaced claim like `https://example.com/org_id`, found as one key.
 - **field** is the custom field name: letters, digits and `_`, not starting with a digit. One mapping per field.
 - **target** is `user` (the default: a custom field, as described here) or `session`: the value goes into this login's [session context](/admin/llm-gateway-attribution#several-organizations-per-user-session-context) instead, carried by the tokens of this login only. Use it for a claim that says what the session is for, such as the organization chosen at sign-in (WorkOS `org_id`, Auth0 `org_id`), and a `user` mapping for the list of organizations the user belongs to, for the membership check:
 
@@ -95,7 +95,7 @@ Where common providers put an organization:
 
 | Provider | Claim | Notes |
 |---|---|---|
-| WorkOS (AuthKit) | `org_id` | The organization chosen at sign-in. WorkOS documents it on the access token; check a decoded ID token (or the userinfo response) of your environment, and add it through a JWT template if it's missing there. Sinas reads only the ID token and userinfo. |
+| WorkOS (AuthKit) | `org_id` | The organization chosen at sign-in. WorkOS puts it on the access token only; Sinas reads it from there. |
 | Auth0 | `org_id`, `org_name` | With Auth0 Organizations, on the ID token of an organization login. Any other value through a Post Login Action: `api.idToken.setCustomClaim("https://example.com/org_id", ...)`, mapped as `https://example.com/org_id`. |
 | Keycloak | `organization` | Keycloak 26 Organizations, with the `organization` client scope: a list of aliases (a one-item list is copied as its item). Or any user attribute through a **User Attribute** mapper with **Add to ID token** on, e.g. claim `org_id`. |
 | Entra ID | `tid` | The tenant id, for multi-tenant apps. Directory extension attributes appear as `extn.<name>` (or `extension_<app id>_<name>`) once added under *Token configuration*. |
@@ -168,7 +168,8 @@ Use AuthKit as the OpenID Connect provider:
 1. In the WorkOS dashboard, create an OAuth application for Sinas and add the redirect URI from the Sinas console.
 2. The issuer is your AuthKit domain (e.g. `https://acme.authkit.app`); check that `<issuer>/.well-known/openid-configuration` answers.
 3. Copy the client ID, and the client secret into a shared Secret.
-4. WorkOS sends organization roles as role slugs. Set **Groups claim** to the claim that holds them in your environment (commonly `roles`); if they're only in the userinfo response, Sinas reads them from there.
+4. WorkOS sends organization roles as role slugs in the `roles` claim of the access token (not the ID token). Set **Groups claim** to `roles`; Sinas reads it from the access token.
+5. Map the organization with a claim mapping on `org_id`, also from the access token.
 
 Connections to customer directories (SAML, Google Workspace, Entra ID) are then managed in WorkOS; Sinas only ever sees OpenID Connect.
 
@@ -179,6 +180,16 @@ Register a web application with the redirect URI from the console and use its is
 - **Entra ID**: `https://login.microsoftonline.com/<tenant id>/v2.0`. Group claims hold group object ids; enable them under *Token configuration*. Entra doesn't send `email_verified`, so existing Sinas users can't be linked by email: create them through SSO, or link their identity by hand.
 - **Okta**: `https://<your org>.okta.com` (or an authorization server's issuer); add a `groups` claim to the ID token.
 - **Google**: `https://accounts.google.com`. No groups; use **Email domain is** rules.
+
+## Where claims come from
+
+Sinas reads a claim (the email, the groups, a claim mapping) from, in order:
+
+1. **The ID token**, always verified: signature, issuer, audience, expiry and nonce.
+2. **The userinfo response**, fetched only when the ID token lacks a claim Sinas needs, and refused if it is about another subject.
+3. **The access token**, when it is a JWT signed by the same issuer for the same subject and not expired. Some providers put organization or role claims only there (WorkOS). Its audience isn't checked: an access token is meant for an API, not for Sinas. An opaque access token, or one Sinas can't verify (Entra ID's tokens for Microsoft Graph, for one), is skipped without failing the sign-in.
+
+An earlier source always wins: a later one only fills in claims the earlier ones left out.
 
 ## Declarative config and API
 

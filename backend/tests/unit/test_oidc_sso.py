@@ -72,6 +72,11 @@ class FakeIdP:
         self.overrides: dict = {}  # claims to force onto the next ID token
         self.signer: SigningKey | None = None  # sign with this instead
         self.token_status = 200
+        self.has_userinfo = True
+        # A JWT access token with these claims (iss, sub, iat, exp added),
+        # signed by access_signer or the IdP's key; None = an opaque one.
+        self.access_claims: dict | None = None
+        self.access_signer: SigningKey | None = None
 
     def grant(self, code: str, claims: dict, nonce: str) -> None:
         self.grants[code] = {**claims, "nonce": nonce}
@@ -79,14 +84,17 @@ class FakeIdP:
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         if url == f"{ISSUER}/.well-known/openid-configuration":
-            return httpx.Response(200, json={
+            doc = {
                 "issuer": ISSUER,
                 "authorization_endpoint": f"{ISSUER}/protocol/openid-connect/auth",
                 "token_endpoint": f"{ISSUER}/protocol/openid-connect/token",
                 "jwks_uri": f"{ISSUER}/protocol/openid-connect/certs",
                 "userinfo_endpoint": f"{ISSUER}/protocol/openid-connect/userinfo",
                 "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
-            })
+            }
+            if not self.has_userinfo:
+                del doc["userinfo_endpoint"]
+            return httpx.Response(200, json=doc)
         if url == f"{ISSUER}/protocol/openid-connect/certs":
             return httpx.Response(200, json={"keys": [k.jwk for k in self.published]})
         if url == f"{ISSUER}/protocol/openid-connect/token":
@@ -99,8 +107,13 @@ class FakeIdP:
                 return httpx.Response(400, json={"error": "invalid_grant"})
             now = int(time.time())
             claims = {"iss": ISSUER, "aud": CLIENT_ID, "iat": now, "exp": now + 300, **grant, **self.overrides}
+            access = "at-" + uuid.uuid4().hex
+            if self.access_claims is not None:
+                access = (self.access_signer or self.key).sign({
+                    "iss": ISSUER, "sub": grant["sub"], "iat": now, "exp": now + 300, **self.access_claims,
+                })
             return httpx.Response(200, json={
-                "access_token": "at-" + uuid.uuid4().hex, "token_type": "Bearer",
+                "access_token": access, "token_type": "Bearer",
                 "id_token": (self.signer or self.key).sign(claims),
             })
         if url == f"{ISSUER}/protocol/openid-connect/userinfo":
@@ -892,3 +905,60 @@ class TestReviewRound:
         assert body["expires_in"] == 3600
         exp = datetime.fromtimestamp(decode_access_token(body["access_token"])["exp"], UTC)
         assert exp <= datetime.now(UTC) + timedelta(hours=1, seconds=5)
+
+
+class TestAccessTokenClaims:
+    """Claims only the access token carries (WorkOS AuthKit puts org_id and
+    roles there, and has no userinfo endpoint) fill in what the ID token and
+    userinfo left out, when the access token is a JWT the issuer signed for
+    the same subject."""
+
+    async def test_org_and_roles_only_in_the_access_token(self, client, db, idp):
+        team = await _role(db)
+        provider = await _provider(
+            db, groups_claim="roles", role_mappings=[{"group": "admin", "roles": [team.name]}],
+            claim_mappings=[{"claim": "org_id", "field": "orgId"}],
+        )
+        idp.has_userinfo = False
+        idp.access_claims = {"client_id": CLIENT_ID, "org_id": "org_01", "roles": ["admin"], "sid": "s1"}
+        body = await _login(client, provider, idp, _claims(f"wo-{_uid()}@acme.com"))
+        assert team.name in body["user"]["roles"]
+        user = await db.get(User, uuid.UUID(body["user"]["id"]))
+        assert user.custom_fields["orgId"] == "org_01"
+
+    async def test_the_id_token_and_userinfo_win(self, client, db, idp):
+        provider = await _provider(db, claim_mappings=[
+            {"claim": "org_id", "field": "orgId"}, {"claim": "plan", "field": "plan"},
+        ])
+        claims = _claims(f"wi-{_uid()}@acme.com", org_id="from-id-token")
+        idp.userinfo = {"sub": claims["sub"], "plan": "from-userinfo"}
+        idp.access_claims = {"org_id": "from-access", "plan": "from-access", "email": "other@evil.com"}
+        body = await _login(client, provider, idp, claims)
+        user = await db.get(User, uuid.UUID(body["user"]["id"]))
+        assert user.custom_fields == {"orgId": "from-id-token", "plan": "from-userinfo"}
+        assert body["user"]["email"] == claims["email"]
+
+    @pytest.mark.parametrize("case", ["other_subject", "unpublished_key", "expired", "other_issuer"])
+    async def test_an_access_token_that_doesnt_check_out_adds_nothing(self, client, db, idp, case):
+        provider = await _provider(db, claim_mappings=[{"claim": "org_id", "field": "orgId"}])
+        idp.has_userinfo = False
+        idp.access_claims = {"org_id": "org_01"}
+        now = int(time.time())
+        if case == "other_subject":
+            idp.access_claims["sub"] = "someone-else"
+        elif case == "unpublished_key":
+            idp.access_signer = SigningKey("k-unknown")
+        elif case == "expired":
+            idp.access_claims.update(iat=now - 3600, exp=now - 600)
+        else:
+            idp.access_claims["iss"] = "https://elsewhere.example.com"
+        body = await _login(client, provider, idp, _claims(f"wx-{_uid()}@acme.com"))
+        user = await db.get(User, uuid.UUID(body["user"]["id"]))
+        assert "orgId" not in (user.custom_fields or {})
+
+    async def test_an_opaque_access_token_changes_nothing(self, client, db, idp):
+        provider = await _provider(db, claim_mappings=[{"claim": "org_id", "field": "orgId"}])
+        idp.has_userinfo = False
+        body = await _login(client, provider, idp, _claims(f"wp-{_uid()}@acme.com"))
+        user = await db.get(User, uuid.UUID(body["user"]["id"]))
+        assert "orgId" not in (user.custom_fields or {})

@@ -89,7 +89,7 @@ class ClaimMappingSpec(SpecModel):
     """Copy a claim into a user custom field at every login.
 
     `claim` is a dotted path into the verified ID token claims (filled in
-    from userinfo), like emailClaim: `org_id`, `organization.id`, or a key
+    from userinfo, then a verified JWT access token), like emailClaim: `org_id`, `organization.id`, or a key
     holding dots as is (`https://example.com/org_id`). `field` is the
     users.custom_fields key it lands in, an identifier.
 
