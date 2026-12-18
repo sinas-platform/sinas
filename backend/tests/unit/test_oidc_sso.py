@@ -962,3 +962,15 @@ class TestAccessTokenClaims:
         body = await _login(client, provider, idp, _claims(f"wp-{_uid()}@acme.com"))
         user = await db.get(User, uuid.UUID(body["user"]["id"]))
         assert "orgId" not in (user.custom_fields or {})
+
+    async def test_an_unreachable_key_set_never_fails_the_sign_in(self, monkeypatch):
+        key = SigningKey("k-rotated")
+        now = int(time.time())
+        token = key.sign({"iss": ISSUER, "sub": "s", "iat": now, "exp": now + 300, "org_id": "o"})
+
+        async def unavailable(uri, *, refetch=False):
+            raise sso.SsoError("The identity provider's key set could not be fetched.")
+
+        monkeypatch.setattr(sso, "_jwks", unavailable)
+        doc = {"issuer": ISSUER, "jwks_uri": f"{ISSUER}/certs"}
+        assert await sso.with_access_token(doc, {"sub": "s"}, token) == {"sub": "s"}

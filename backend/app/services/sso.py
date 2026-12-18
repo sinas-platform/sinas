@@ -343,9 +343,14 @@ async def with_access_token(doc: dict, claims: dict, access_token: Optional[str]
     if alg not in ID_TOKEN_ALGORITHMS:
         return claims
     kid = header.get("kid")
-    key = _pick_key(await _jwks(doc["jwks_uri"]), kid, alg)
-    if key is None:
-        key = _pick_key(await _jwks(doc["jwks_uri"], refetch=True), kid, alg)
+    try:
+        key = _pick_key(await _jwks(doc["jwks_uri"]), kid, alg)
+        if key is None:
+            key = _pick_key(await _jwks(doc["jwks_uri"], refetch=True), kid, alg)
+    except SsoError:
+        # The key set couldn't be fetched again: the access token is optional.
+        logger.info("SSO: key set unavailable for the access token; not read")
+        return claims
     if key is None:
         logger.info("SSO: access token signed with a key the issuer doesn't publish; not read")
         return claims
