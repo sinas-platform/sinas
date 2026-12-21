@@ -245,6 +245,14 @@ for _api in (app, management_app):
     install_error_handler(_api)
 install_error_handler(adapters_openai_app, openai_format=True)
 
+# A write an applier refuses answers with its own status wherever it
+# surfaces (e.g. 409 for a direct delete of a package-owned row), not as a
+# generic 500. Endpoints that catch it themselves are unaffected.
+from app.services.resources.base import install_applier_error_handler
+
+for _api in (app, management_app):
+    install_applier_error_handler(_api)
+
 # Console SPA served from this process (lite profile — replaces the console
 # container). app.frontend() is only consulted when no API route matched, so
 # the runtime routes above keep priority; the console owning exactly the /ui

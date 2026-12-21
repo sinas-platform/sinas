@@ -6,6 +6,7 @@ import { useState, useMemo } from 'react';
 import { useToast } from '../lib/toast-context';
 import { SchemaFormField } from '../components/SchemaFormField';
 import type { AgentCreate, ChatCreate } from '../types';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
 
 export function Agents() {
   const queryClient = useQueryClient();
@@ -259,9 +260,9 @@ export function Agents() {
                         deleteMutation.mutate({ namespace: agent.namespace, name: agent.name });
                       }
                     }}
-                    className="p-2 text-gray-500 hover:text-red-600 hover:bg-hover-strong rounded-md transition-colors"
-                    disabled={deleteMutation.isPending}
-                    title="Delete"
+                    className="p-2 text-gray-500 hover:text-red-600 hover:bg-hover-strong rounded-md transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                    disabled={deleteMutation.isPending || !!packageOf(agent)}
+                    title={packageOf(agent) ? packageOwnedHint(packageOf(agent)!) : 'Delete'}
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>

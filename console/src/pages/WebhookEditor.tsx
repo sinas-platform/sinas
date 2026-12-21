@@ -3,6 +3,8 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient, API_BASE_URL, getApiErrorMessage } from '../lib/api';
 import { ArrowLeft, Save, Trash2 } from 'lucide-react';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import { ApiUsage } from '../components/ApiUsage';
 
 export function WebhookEditor() {
@@ -37,6 +39,8 @@ export function WebhookEditor() {
     queryFn: () => apiClient.getWebhook(webhookPath!),
     enabled: !isNew && !!webhookPath,
   });
+  // A package's webhook is read-only here (detach it to edit).
+  const owner = isNew ? null : packageOf(webhook);
 
   // Load webhook data when available
   useEffect(() => {
@@ -201,7 +205,8 @@ export function WebhookEditor() {
                 }
               }}
               className="btn btn-danger flex items-center"
-              disabled={deleteMutation.isPending}
+              disabled={deleteMutation.isPending || !!owner}
+              title={owner ? packageOwnedHint(owner) : undefined}
             >
               <Trash2 className="w-4 h-4 mr-2" />
               Delete
@@ -209,7 +214,8 @@ export function WebhookEditor() {
           )}
           <button
             onClick={handleSave}
-            disabled={saveMutation.isPending}
+            disabled={saveMutation.isPending || !!owner}
+            title={owner ? packageOwnedHint(owner) : undefined}
             className="btn btn-primary flex items-center"
           >
             <Save className="w-4 h-4 mr-2" />
@@ -249,7 +255,12 @@ print(result["execution_id"], result["result"])`,
         />
       )}
 
-      <form onSubmit={handleSave} className="space-y-6">
+      {!isNew && webhook && (
+        <PackageOwnership row={webhook} kind="webhooks" resourceKey={webhook.path} label="webhook" />
+      )}
+
+      <form onSubmit={handleSave}>
+        <fieldset disabled={!!owner} className="space-y-6 border-0 p-0 m-0 min-w-0">
         {/* Basic Info */}
         <div className="card">
           <h2 className="text-lg font-semibold text-gray-100 mb-4">Webhook Configuration</h2>
@@ -633,6 +644,7 @@ print(result["execution_id"], result["result"])`,
             Webhook saved successfully!
           </div>
         )}
+        </fieldset>
       </form>
 
     </div>

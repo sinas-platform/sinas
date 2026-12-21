@@ -55,6 +55,10 @@ class CollectionResponse(BaseModel):
     allow_private_files: bool
     created_at: datetime
     updated_at: datetime
+    managed_by: Optional[str] = None
+    # Set when it was detached from a package: {install_name, package_name,
+    # detached_at, detached_by, detached_by_email}.
+    detached_from: Optional[dict[str, Any]] = None
 
     class Config:
         from_attributes = True

@@ -21,7 +21,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from .base import Base, created_at, updated_at, uuid_pk
+from .base import Base, created_at, detached_from_column, updated_at, uuid_pk
 from .execution import TriggerType
 from .mixins import PermissionMixin
 
@@ -81,6 +81,7 @@ class Pipeline(Base, PermissionMixin):
     managed_by: Mapped[Optional[str]] = mapped_column(Text)
     config_name: Mapped[Optional[str]] = mapped_column(Text)
     config_checksum: Mapped[Optional[str]] = mapped_column(Text)
+    detached_from = detached_from_column()
 
     created_at: Mapped[created_at]
     updated_at: Mapped[updated_at]

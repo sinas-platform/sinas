@@ -42,8 +42,12 @@ class ConfigApplyService:
         supplied_secrets: Optional[set[str]] = None,
         adopt_unmanaged: bool = False,
         extra_pending_references: Optional[dict[str, dict[str, bool]]] = None,
+        cause: Optional[str] = None,
     ):
         self.db = db
+        # Recorded on every revision this apply writes (ConfigRevision.cause):
+        # package installs pass "package:<install name>@<version>".
+        self.cause = cause
         # Previews only: what other packages in the same dependency plan
         # declare, by kind ({"connectors": {"gmail/api": True}}). Their dry
         # runs create nothing, so a reference to one of their resources can
@@ -317,8 +321,9 @@ class ConfigApplyService:
         Scoped to resources stamped with this source's managed_by — and, for a
         plain config (where every file shares managed_by="config"), to its
         config_name too, or applying one file would delete another's
-        resources. A resource someone edited by hand was detached from the
-        package at that edit, so an upgrade never removes it. Part of the same
+        resources. A resource detached from the package (POST
+        /packages/{install}/detach) is a manual row, so an upgrade never
+        removes it. Part of the same
         all-or-nothing transaction, reported in summary.deleted, and a dry run
         lists what would go without removing anything.
         """
@@ -441,6 +446,7 @@ class ConfigApplyService:
             effects=self.effects,
             pending_references=self._pending_references,
             adopt_unmanaged=self.adopt_unmanaged,
+            cause=self.cause,
         )
 
     async def _apply_kind(self, applier, items: list, dry_run: bool) -> None:

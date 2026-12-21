@@ -317,6 +317,17 @@ export type FunctionParameterValue =
 export type FunctionParameters = Record<string, Record<string, FunctionParameterValue>>;
 
 // Agents
+/** Set on a resource detached from its package (now a manual one). */
+export interface DetachedFrom {
+  install_name: string;
+  package_name?: string | null;
+  detached_at?: string | null;
+  detached_by?: string | null;
+  detached_by_email?: string | null;
+  /** Reconstructed from change history (detached before this was recorded). */
+  backfilled?: boolean;
+}
+
 export interface Agent {
   id: string;
   user_id: string | null;
@@ -360,6 +371,8 @@ export interface Agent {
   tool_approvals?: ToolApprovals | null;
   created_at: string;
   updated_at: string;
+  managed_by?: string | null;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface AgentCreate {
@@ -443,6 +456,7 @@ export interface Role {
   // "system" for roles the platform owns (e.g. the built-in Deployers).
   managed_by?: string | null;
   created_at: string;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface RoleCreate {
@@ -491,6 +505,8 @@ export interface Function {
   is_active: boolean;
   created_at: string;
   updated_at: string;
+  managed_by?: string | null;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface FunctionCreate {
@@ -558,6 +574,8 @@ export interface Connector {
   is_active: boolean;
   created_at: string;
   updated_at: string;
+  managed_by?: string | null;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface ConnectorCreate {
@@ -615,6 +633,7 @@ export interface McpServer {
   managed_by: string | null;
   created_at: string;
   updated_at: string;
+  detached_from?: DetachedFrom | null;
 }
 
 // Enabled MCP server config for agents
@@ -652,6 +671,8 @@ export interface Webhook {
   dedup: { key: string; ttl_seconds: number } | null;
   created_at: string;
   updated_at: string;
+  managed_by?: string | null;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface WebhookCreate {
@@ -704,6 +725,8 @@ export interface Schedule {
   last_run: string | null;
   next_run: string | null;
   created_at: string;
+  managed_by?: string | null;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface ScheduleCreate {
@@ -1202,6 +1225,7 @@ export interface Template {
   managed_by?: string;
   config_name?: string;
   config_checksum?: string;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface TemplateCreate {
@@ -1249,6 +1273,7 @@ export interface Skill {
   managed_by?: string;
   config_name?: string;
   config_checksum?: string;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface SkillCreate {
@@ -1286,6 +1311,8 @@ export interface Component {
   render_token?: string;
   created_at: string;
   updated_at: string;
+  managed_by?: string | null;
+  detached_from?: DetachedFrom | null;
 }
 
 export type ComponentShareMode = 'snapshot' | 'viewer' | 'creator';
@@ -1372,6 +1399,7 @@ export interface Collection {
   config_name?: string | null;
   created_at: string;
   updated_at: string;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface CollectionCreate {
@@ -1475,6 +1503,8 @@ export interface Manifest {
   is_active: boolean;
   created_at: string;
   updated_at: string | null;
+  managed_by?: string | null;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface ManifestCreate {
@@ -1685,6 +1715,8 @@ export interface Query {
   is_active: boolean;
   created_at: string;
   updated_at: string | null;
+  managed_by?: string | null;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface QueryCreate {
@@ -1754,6 +1786,8 @@ export interface DatabaseTrigger {
   error_message: string | null;
   created_at: string;
   updated_at: string;
+  managed_by?: string | null;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface DatabaseTriggerCreate {
@@ -1820,6 +1854,8 @@ export interface Pipeline {
   is_active: boolean;
   created_at: string;
   updated_at?: string | null;
+  managed_by?: string | null;
+  detached_from?: DetachedFrom | null;
 }
 
 export interface PipelineCreate {
@@ -1892,6 +1928,9 @@ export interface ConfigRevision {
   managed_by: string | null;
   config_name: string | null;
   restored_from_id: number | null;
+  // Why, where the origin alone doesn't say: "detach" (detached from its
+  // package), "package:<install>@<version>" (a package install or upgrade).
+  cause?: string | null;
   changed_fields: string[];
   // Only on the detail endpoint: {field: {from, to}} and the state after.
   changes?: Record<string, { from: unknown; to: unknown }> | null;

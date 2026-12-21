@@ -220,13 +220,17 @@ class TestRest:
         defaults = (await db.execute(select(Agent.name).where(Agent.is_default.is_(True)))).scalars().all()
         assert defaults == [b]
 
-    async def test_an_edit_detaches_a_package_agent(self, client, db: AsyncSession, admin_user):
+    async def test_an_edit_of_a_package_agent_is_refused(self, client, db: AsyncSession, admin_user):
         name = f"a{_uid()}"
         db.add(Agent(namespace=NS, name=name, user_id=admin_user.id, managed_by="pkg:x", config_name="x"))
         await db.flush()
         r = await client.put(f"/api/v1/agents/{NS}/{name}", json={"description": "ours"}, headers=auth_headers(admin_user))
-        assert r.status_code == 200, r.text
-        assert (await _row(db, name)).managed_by is None
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"] == (
+            f"Agent '{NS}/{name}' belongs to package 'x'. Adapt it (/api/v1/overlays) or detach it "
+            "from the package (POST /api/v1/packages/x/detach) first."
+        )
+        assert (await _row(db, name)).managed_by == "pkg:x"
 
 
 def _package(pkg: str, version: str, names: list[str]) -> str:

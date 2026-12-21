@@ -41,6 +41,7 @@ async def record_revision(
         config_name=ctx.config_name,
         owner_user_id=uuid.UUID(str(owner)) if owner else None,
         restored_from_id=ctx.restored_from_id,
+        cause=ctx.cause,
         secret_state=_encrypt(secrets) if secrets else None,
     )
     ctx.db.add(revision)

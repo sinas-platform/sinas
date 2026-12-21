@@ -1,6 +1,8 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient, getApiErrorMessage } from '../lib/api';
 import { Activity, Plus, Trash2, PlayCircle, PauseCircle, AlertTriangle, Database } from 'lucide-react';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import { useState } from 'react';
 import type { DatabaseTrigger, DatabaseConnection } from '../types';
 
@@ -443,14 +445,16 @@ export function DatabaseTriggers() {
                       <PlayCircle className="w-5 h-5" />
                     )}
                   </button>
+                  <PackageOwnership row={trigger} kind="databaseTriggers" resourceKey={trigger.name} label="database trigger" compact />
                   <button
                     onClick={() => {
                       if (confirm('Are you sure you want to delete this trigger?')) {
                         deleteMutation.mutate(trigger.name);
                       }
                     }}
-                    className="text-red-600 hover:text-red-400"
-                    disabled={deleteMutation.isPending}
+                    className="text-red-600 hover:text-red-400 disabled:opacity-40 disabled:cursor-not-allowed"
+                    disabled={deleteMutation.isPending || !!packageOf(trigger)}
+                    title={packageOf(trigger) ? packageOwnedHint(packageOf(trigger)!) : 'Delete'}
                   >
                     <Trash2 className="w-5 h-5" />
                   </button>

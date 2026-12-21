@@ -1,7 +1,7 @@
 """Secret schemas."""
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
@@ -26,6 +26,10 @@ class SecretResponse(BaseModel):
     user_id: uuid.UUID
     created_at: datetime
     updated_at: datetime
+    managed_by: Optional[str] = None
+    # Set when it was detached from a package: {install_name, package_name,
+    # detached_at, detached_by, detached_by_email}.
+    detached_from: Optional[dict[str, Any]] = None
 
     class Config:
         from_attributes = True

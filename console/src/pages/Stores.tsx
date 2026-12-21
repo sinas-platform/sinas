@@ -7,6 +7,8 @@ import {
 } from 'lucide-react';
 import CodeEditor from '@uiw/react-textarea-code-editor';
 import { JSONSchemaEditor } from '../components/JSONSchemaEditor';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 
 export function Stores() {
   const queryClient = useQueryClient();
@@ -151,17 +153,20 @@ export function Stores() {
                     </div>
                   </div>
                   <div className="flex items-center space-x-2 ml-4">
+                    <PackageOwnership row={store} kind="stores" resourceKey={`${store.namespace}/${store.name}`} label="store" compact />
                     <button
                       onClick={() => openEditModal(store)}
                       className="btn btn-sm btn-secondary"
-                      title="Edit"
+                      disabled={!!packageOf(store)}
+                      title={packageOf(store) ? packageOwnedHint(packageOf(store)!) : 'Edit'}
                     >
                       <Edit2 className="w-4 h-4" />
                     </button>
                     <button
                       onClick={() => handleDelete(store)}
                       className="btn btn-sm btn-danger"
-                      title="Delete"
+                      disabled={!!packageOf(store)}
+                      title={packageOf(store) ? packageOwnedHint(packageOf(store)!) : 'Delete'}
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>

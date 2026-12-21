@@ -45,15 +45,53 @@ spec:
 **Key behaviors:**
 
 - Resources created by packages are tagged with `managed_by: "pkg:<name>"`
-- **Detach-on-edit**: Editing a package-managed resource clears `managed_by` — the resource survives uninstall
+- **Read-only**: a package's resources can't be edited or deleted directly (see [Package resources are read-only](#package-resources-are-read-only)); switching one off is allowed, and **Detach** turns one into a resource you manage by hand
 - **Uninstall**: Deletes all resources where `managed_by = "pkg:<name>"` + the package record
 - **Upgrade**: Re-installing an existing package updates its resources in place (idempotent apply)
 - **Excluded types**: Packages cannot include users, LLM providers, database connections or package repositories (these are environment-specific). A package can define roles but never assign them.
 - **Dependencies**: Packages can declare Python dependencies — these are recorded in the database and installed in containers on worker restart
 
+## Package resources are read-only
+
+A resource a package installed belongs to that package: the package's next upgrade updates it, and uninstalling the package removes it. So it can't be changed directly. An update or delete through the console or the API, or restoring an older revision of it from the change history, is refused with `409`:
+
+```
+Agent 'support/triage' belongs to package 'support-desk'. Adapt it
+(/api/v1/overlays) or detach it from the package
+(POST /api/v1/packages/support-desk/detach) first.
+```
+
+In the console, **Edit** and **Delete** are off on such a resource, with a note naming the package.
+
+**Operator state stays yours.** A change that only touches operator state goes through, and the resource stays the package's: switching it on or off (`isActive`), making an agent the default (`isDefault`), a function's `sharedPool` and `requiresApproval`, a secret's value and description, a dependency's version. The package keeps your value on upgrade unless it declares the field itself. Deleting is not operator state: to stop using an agent of a package, switch it off.
+
+A config apply that declares a package's resource skips it with a warning, as before.
+
+### Detaching a resource from its package
+
+To take a resource over yourself, detach it: **Detach from package** on the resource in the console, or
+
+```
+POST /api/v1/packages/{install_name}/detach
+{"kind": "agents", "key": "support/triage"}
+```
+
+`kind` is the resource kind as the change history names it (`agents`, `functions`, `skills`, `connectors`, `mcp_servers`, `databaseTriggers`, …; a config section name such as `mcpServers` works too). `key` is `namespace/name`, or the name for kinds without a namespace (a webhook: its path).
+
+Detached, the resource:
+
+- keeps the values it has, and is a resource you manage by hand: edit and delete it as any other;
+- is no longer updated by the package, and **uninstalling the package leaves it in place**;
+- records where it came from in `detached_from` (install name, package name, when and by whom), shown in the console and the API;
+- has the detach in its change history: an update with cause `detach` whose change is `managed_by` going from `pkg:<install>` to none.
+
+Detaching needs `sinas.<kind>/<namespace>/<name>.detach:all`, granted through a role like any permission (for kinds without a namespace: `sinas.<kind>.detach:all`, e.g. `sinas.secrets.detach:all`). Admins have it through `sinas.*:all`; no other default role does.
+
+Before this, editing a package's resource detached it silently. Resources detached that way stay as they are; they were given `detached_from` from their change history where it shows which package they came from.
+
 ## Taking over resources edited by hand
 
-A package never takes over a resource that exists but was created or edited by hand: the install skips it, with a warning that names it. Editing a package's resource detaches it, so after a quick fix by hand the package no longer updates it, and uninstalling leaves it in place.
+A package never takes over a resource that exists but was created or edited by hand: the install skips it, with a warning that names it. For a resource detached from this package, the warning says by whom and when it was detached. The package no longer updates it, and uninstalling leaves it in place.
 
 To hand such resources back to the package, install (or update) it with **Take over N resources edited by hand** checked in the install dialog, or `adoptUnmanaged: true` on `POST /api/v1/packages/install`. The package agent tools never take resources over: an operator decides that. The package then:
 
@@ -298,6 +336,7 @@ GET    /api/v1/packages               # List installed packages
 GET    /api/v1/packages/{name}        # Get package details
 DELETE /api/v1/packages/{name}        # Uninstall package
 GET    /api/v1/packages/{name}/export # Export original YAML
+POST   /api/v1/packages/{name}/detach # Detach one resource ({kind, key}) from the package
 ```
 
 **Creating a package from existing resources:**

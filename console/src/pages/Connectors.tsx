@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '../lib/api';
 import { Plus, Trash2, Plug, Globe, ChevronRight } from 'lucide-react';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
 import { Link } from 'react-router-dom';
 
 const authTypeBadge: Record<string, { label: string; className: string }> = {
@@ -113,8 +114,9 @@ export function Connectors() {
                 <div className="flex items-center gap-2 flex-shrink-0">
                   <button
                     onClick={(e) => { e.preventDefault(); e.stopPropagation(); handleDelete(conn); }}
-                    className="p-1.5 text-gray-500 hover:text-red-400 transition-colors opacity-0 group-hover:opacity-100"
-                    title="Delete"
+                    className="p-1.5 text-gray-500 hover:text-red-400 transition-colors opacity-0 group-hover:opacity-100 disabled:opacity-40 disabled:cursor-not-allowed"
+                    disabled={!!packageOf(conn)}
+                    title={packageOf(conn) ? packageOwnedHint(packageOf(conn)!) : 'Delete'}
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>

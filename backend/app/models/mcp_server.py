@@ -11,7 +11,7 @@ from typing import Any, Optional
 from sqlalchemy import JSON, Boolean, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .base import Base, created_at, updated_at, uuid_pk
+from .base import Base, created_at, detached_from_column, updated_at, uuid_pk
 from .mixins import PermissionMixin
 
 
@@ -54,6 +54,7 @@ class McpServer(Base, PermissionMixin):
     managed_by: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     config_name: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     config_checksum: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    detached_from = detached_from_column()
 
     created_at: Mapped[created_at]
     updated_at: Mapped[updated_at]

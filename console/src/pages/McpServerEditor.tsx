@@ -3,6 +3,8 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient, getApiErrorMessage } from '../lib/api';
 import { useToast } from '../lib/toast-context';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import { Save, ArrowLeft, Trash2, Play, Check, X } from 'lucide-react';
 
 const TRANSPORTS = [
@@ -157,12 +159,21 @@ export function McpServerEditor() {
               {toolsMutation.isPending ? 'Connecting...' : 'Test & List Tools'}
             </button>
           )}
-          <button onClick={() => saveMutation.mutate(payload())} disabled={saveMutation.isPending} className="btn btn-primary flex items-center">
+          <button
+            onClick={() => saveMutation.mutate(payload())}
+            disabled={saveMutation.isPending || !!packageOf(server)}
+            title={packageOf(server) ? packageOwnedHint(packageOf(server)!) : undefined}
+            className="btn btn-primary flex items-center"
+          >
             <Save className="w-4 h-4 mr-2" />
             {saveMutation.isPending ? 'Saving...' : 'Save'}
           </button>
         </div>
       </div>
+
+      {!isNew && server && (
+        <PackageOwnership row={server} kind="mcp_servers" resourceKey={`${server.namespace}/${server.name}`} label="MCP server" />
+      )}
 
       {saveMutation.isError && (
         <div className="p-3 bg-red-900/20 border border-red-800 rounded-lg">

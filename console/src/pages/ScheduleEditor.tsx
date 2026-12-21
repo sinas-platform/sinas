@@ -3,6 +3,8 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '../lib/api';
 import { ArrowLeft, Save, Trash2, Code } from 'lucide-react';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import { SchemaFormField } from '../components/SchemaFormField';
 import CodeEditor from '@uiw/react-textarea-code-editor';
 
@@ -32,6 +34,8 @@ export function ScheduleEditor() {
     queryFn: () => apiClient.getSchedule(scheduleId!),
     enabled: !isNew && !!scheduleId,
   });
+  // A package's schedule is read-only here (detach it to edit).
+  const owner = isNew ? null : packageOf(schedule);
 
   const { data: functions } = useQuery({
     queryKey: ['functions'],
@@ -183,7 +187,8 @@ export function ScheduleEditor() {
                 }
               }}
               className="btn btn-danger flex items-center"
-              disabled={deleteMutation.isPending}
+              disabled={deleteMutation.isPending || !!owner}
+              title={owner ? packageOwnedHint(owner) : undefined}
             >
               <Trash2 className="w-4 h-4 mr-2" />
               Delete
@@ -191,7 +196,8 @@ export function ScheduleEditor() {
           )}
           <button
             onClick={handleSave}
-            disabled={saveMutation.isPending}
+            disabled={saveMutation.isPending || !!owner}
+            title={owner ? packageOwnedHint(owner) : undefined}
             className="btn btn-primary flex items-center"
           >
             <Save className="w-4 h-4 mr-2" />
@@ -200,7 +206,12 @@ export function ScheduleEditor() {
         </div>
       </div>
 
-      <form onSubmit={handleSave} className="space-y-6">
+      {!isNew && schedule && (
+        <PackageOwnership row={schedule} kind="schedules" resourceKey={schedule.name} label="schedule" />
+      )}
+
+      <form onSubmit={handleSave}>
+        <fieldset disabled={!!owner} className="space-y-6 border-0 p-0 m-0 min-w-0">
         {/* Basic Info */}
         <div className="card">
           <h2 className="text-lg font-semibold text-gray-100 mb-4">Schedule Configuration</h2>
@@ -498,6 +509,7 @@ export function ScheduleEditor() {
             Schedule saved successfully!
           </div>
         )}
+        </fieldset>
       </form>
     </div>
   );

@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.sql import func
 
-from app.models.base import Base
+from app.models.base import Base, detached_from_column
 from app.models.mixins import PermissionMixin
 
 
@@ -50,6 +50,7 @@ class Manifest(Base, PermissionMixin):
     managed_by = Column(String, nullable=True)
     config_name = Column(String, nullable=True)
     config_checksum = Column(String, nullable=True)
+    detached_from = detached_from_column()
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())

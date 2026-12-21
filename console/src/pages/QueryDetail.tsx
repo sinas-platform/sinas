@@ -5,6 +5,8 @@ import { useState, useEffect } from 'react';
 import { ArrowLeft, Save, Play, Loader } from 'lucide-react';
 import type { QueryUpdate, QueryExecuteResponse, DatabaseConnection } from '../types';
 import { ErrorDisplay } from '../components/ErrorDisplay';
+import { packageOf } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import { JSONSchemaEditor } from '../components/JSONSchemaEditor';
 import { SchemaFormField } from '../components/SchemaFormField';
 import { ApiUsage } from '../components/ApiUsage';
@@ -171,7 +173,13 @@ print(result)`,
         />
       )}
 
-      <form onSubmit={handleSave} className="space-y-6">
+      {query && (
+        <PackageOwnership row={query} kind="queries" resourceKey={`${query.namespace}/${query.name}`} label="query" />
+      )}
+
+      <form onSubmit={handleSave}>
+        {/* A package's query is read-only here (detach it to edit). */}
+        <fieldset disabled={!!packageOf(query)} className="space-y-6 border-0 p-0 m-0 min-w-0">
         {/* Basic Info */}
         <div className="card">
           <h2 className="text-lg font-semibold text-gray-100 mb-4">Configuration</h2>
@@ -306,6 +314,7 @@ print(result)`,
             {updateMutation.isPending ? 'Saving...' : 'Save Changes'}
           </button>
         </div>
+        </fieldset>
       </form>
 
       {/* Execute Section */}

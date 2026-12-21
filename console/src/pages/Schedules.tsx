@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '../lib/api';
 import { Clock, Plus, Edit2, Trash2, PlayCircle, PauseCircle } from 'lucide-react';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
 import { Link } from 'react-router-dom';
 
 export function Schedules() {
@@ -132,8 +133,9 @@ export function Schedules() {
                         deleteMutation.mutate(schedule.name);
                       }
                     }}
-                    className="text-red-600 hover:text-red-400"
-                    disabled={deleteMutation.isPending}
+                    className="text-red-600 hover:text-red-400 disabled:opacity-40 disabled:cursor-not-allowed"
+                    disabled={deleteMutation.isPending || !!packageOf(schedule)}
+                    title={packageOf(schedule) ? packageOwnedHint(packageOf(schedule)!) : 'Delete'}
                   >
                     <Trash2 className="w-5 h-5" />
                   </button>

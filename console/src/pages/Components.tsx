@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Layers, Plus, Trash2, ExternalLink, Edit } from 'lucide-react';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
 import { apiClient, getComponentRenderUrl } from '../lib/api';
 import type { ComponentCreate } from '../types';
 
@@ -134,8 +135,9 @@ export function Components() {
                         deleteMutation.mutate({ namespace: comp.namespace, name: comp.name });
                       }
                     }}
-                    className="p-1 text-gray-500 hover:text-red-400 transition-colors"
-                    title="Delete"
+                    className="p-1 text-gray-500 hover:text-red-400 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                    disabled={!!packageOf(comp)}
+                    title={packageOf(comp) ? packageOwnedHint(packageOf(comp)!) : 'Delete'}
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>

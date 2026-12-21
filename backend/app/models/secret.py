@@ -5,7 +5,7 @@ from typing import Optional
 from sqlalchemy import ForeignKey, Index, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .base import Base, created_at, updated_at, uuid_pk
+from .base import Base, created_at, detached_from_column, updated_at, uuid_pk
 
 
 class Secret(Base):
@@ -28,6 +28,7 @@ class Secret(Base):
     managed_by: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     config_name: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     config_checksum: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    detached_from = detached_from_column()
 
     created_at: Mapped[created_at]
     updated_at: Mapped[updated_at]

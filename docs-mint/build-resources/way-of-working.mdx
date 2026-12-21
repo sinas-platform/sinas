@@ -116,7 +116,7 @@ A delivery into a chat whose turn is still running, or that is parked on an `ask
 
 ## Tuning the skill
 
-The skill is an ordinary [skill](/build-resources/skills): edit it in the console or ship your own under a different name. Editing a package-managed skill detaches it from the package (it survives uninstall and no longer follows upgrades). It is injected into every turn, so additions should earn their tokens: a rule that changes what the agent does, not an explanation of why.
+The skill is an ordinary [skill](/build-resources/skills): edit it in the console or ship your own under a different name. A package-managed skill can't be edited directly: [detach it from the package](/admin/packages#detaching-a-resource-from-its-package) first (it then survives uninstall and no longer follows upgrades). It is injected into every turn, so additions should earn their tokens: a rule that changes what the agent does, not an explanation of why.
 
 ## Staging check
 

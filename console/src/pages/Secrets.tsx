@@ -2,6 +2,9 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient, getApiErrorMessage } from '../lib/api';
 import { Plus, Trash2, Edit2, KeyRound, X, Eye, EyeOff } from 'lucide-react';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
+import type { DetachedFrom } from '../types';
 
 interface Secret {
   id: string;
@@ -11,6 +14,8 @@ interface Secret {
   user_id: string;
   created_at: string;
   updated_at: string;
+  managed_by?: string | null;
+  detached_from?: DetachedFrom | null;
 }
 
 interface SecretFormData {
@@ -141,6 +146,8 @@ export function Secrets() {
                 <span className="text-xs text-gray-600">
                   {new Date(secret.updated_at).toLocaleDateString()}
                 </span>
+                {/* A package's secret: its value may still be set here (operator state). */}
+                <PackageOwnership row={secret} kind="secrets" resourceKey={secret.name} label="secret" compact />
                 <button
                   onClick={() => openEditModal(secret)}
                   className="p-1.5 text-gray-500 hover:text-gray-300 transition-colors"
@@ -150,9 +157,9 @@ export function Secrets() {
                 </button>
                 <button
                   onClick={() => handleDelete(secret)}
-                  className="p-1.5 text-gray-500 hover:text-red-400 transition-colors"
-                  title="Delete"
-                  disabled={deleteMutation.isPending}
+                  className="p-1.5 text-gray-500 hover:text-red-400 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                  title={packageOf(secret) ? packageOwnedHint(packageOf(secret)!) : 'Delete'}
+                  disabled={deleteMutation.isPending || !!packageOf(secret)}
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>

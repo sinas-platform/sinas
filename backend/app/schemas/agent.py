@@ -291,6 +291,10 @@ class AgentResponse(BaseModel):
     tool_approvals: Optional[dict[str, Any]] = None
     created_at: datetime
     updated_at: datetime
+    managed_by: Optional[str] = None
+    # Set when it was detached from a package: {install_name, package_name,
+    # detached_at, detached_by, detached_by_email}.
+    detached_from: Optional[dict[str, Any]] = None
 
     @field_validator("enabled_skills", mode="before")
     @classmethod

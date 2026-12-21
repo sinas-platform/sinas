@@ -14,7 +14,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
-from .base import Base, created_at, updated_at, uuid_pk
+from .base import Base, created_at, detached_from_column, updated_at, uuid_pk
 from .mixins import PermissionMixin
 
 
@@ -55,6 +55,7 @@ class Component(Base, PermissionMixin):
     managed_by: Mapped[Optional[str]] = mapped_column(Text)
     config_name: Mapped[Optional[str]] = mapped_column(Text)
     config_checksum: Mapped[Optional[str]] = mapped_column(Text)
+    detached_from = detached_from_column()
     created_at: Mapped[created_at]
     updated_at: Mapped[updated_at]
 

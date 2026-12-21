@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '../lib/api';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
 import { Code, Plus, Trash2, Edit2, PackageOpen, ChevronDown, ChevronRight, Search, Filter, Upload, Play, X } from 'lucide-react';
 import { useState, useMemo } from 'react';
 import { Link } from 'react-router-dom';
@@ -232,8 +233,9 @@ export function Functions() {
                 <span className="text-xs text-gray-500 ml-2">{dep.version}</span>
                 <button
                   onClick={() => deleteDependencyMutation.mutate(dep.id)}
-                  className="ml-2 text-red-600 hover:text-red-400"
-                  disabled={deleteDependencyMutation.isPending}
+                  className="ml-2 text-red-600 hover:text-red-400 disabled:opacity-40 disabled:cursor-not-allowed"
+                  disabled={deleteDependencyMutation.isPending || !!packageOf(dep)}
+                  title={packageOf(dep) ? packageOwnedHint(packageOf(dep)!) : 'Remove'}
                 >
                   ×
                 </button>
@@ -339,9 +341,9 @@ export function Functions() {
                           deleteMutation.mutate({ namespace: func.namespace, name: func.name });
                         }
                       }}
-                      className="p-2 text-gray-500 hover:text-red-600 hover:bg-hover-strong rounded-md transition-colors"
-                      disabled={deleteMutation.isPending}
-                      title="Delete"
+                      className="p-2 text-gray-500 hover:text-red-600 hover:bg-hover-strong rounded-md transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                      disabled={deleteMutation.isPending || !!packageOf(func)}
+                      title={packageOf(func) ? packageOwnedHint(packageOf(func)!) : 'Delete'}
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>

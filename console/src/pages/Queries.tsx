@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { Query, QueryCreate, DatabaseConnection } from '../types';
 import { ErrorDisplay } from '../components/ErrorDisplay';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
 import { JSONSchemaEditor } from '../components/JSONSchemaEditor';
 
 export function Queries() {
@@ -154,8 +155,9 @@ export function Queries() {
                             deleteMutation.mutate({ namespace: query.namespace, name: query.name });
                           }
                         }}
-                        className="text-red-600 hover:text-red-400 ml-4 flex-shrink-0"
-                        disabled={deleteMutation.isPending}
+                        className="text-red-600 hover:text-red-400 ml-4 flex-shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                        disabled={deleteMutation.isPending || !!packageOf(query)}
+                        title={packageOf(query) ? packageOwnedHint(packageOf(query)!) : 'Delete'}
                       >
                         <Trash2 className="w-5 h-5" />
                       </button>
