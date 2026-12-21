@@ -100,7 +100,8 @@ async def get_overlay_status(
 ):
     """The overlay's status, computed now: applied, redundant, broken (with
     why), dormant (its package isn't installed, or the target isn't the
-    package's) or suspended."""
+    package's) or suspended. A conflict a package install found stays until
+    the overlay is written again or a later install finds none."""
     _user_id, permissions = current_user_data
     computed = await compute_status(db, await _get(db, overlay_id, permissions))
     return OverlayStatusResponse(

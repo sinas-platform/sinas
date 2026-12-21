@@ -10,7 +10,12 @@ validation and reference checks as any write and a revision of its own
 puts the package's version back ("Reset to package").
 
 A package install or upgrade layers the overlay itself (ResourceApplier.
-layered), so an upgrade never drops it.
+layered), so an upgrade never drops it. Before it writes, the package's
+preview and install check every overlay on the install against the new
+version (check_package_overlays: the previous version, the new one, the
+overlay): a broken overlay refuses the install unless the operator
+suspends it (suspendBrokenOverlays), and statuses are kept on the overlay.
+Uninstalling leaves the install's overlays dormant (leave_dormant).
 
 The overlay applies only while its target belongs to that install of that
 package (declared name included); otherwise it is dormant and applies once
@@ -113,7 +118,14 @@ def package_entry(package: Package, kind: str, key: str) -> Optional[PackageEntr
         config = SinasConfig(**yaml.safe_load(package.source_yaml))
     except Exception:
         return None
-    for item in config.spec.agents:
+    return config_entry(config, kind, key)
+
+
+def config_entry(config: Any, kind: str, key: str) -> Optional[PackageEntry]:
+    """The target as a parsed package (SinasConfig) declares it, or None."""
+    if kind != "agents":
+        return None
+    for item in getattr(config.spec, kind, None) or []:
         if f"{item.namespace}/{item.name}" == key:
             declared = item.model_dump(exclude_none=True)
             adaptable = declared.pop("adaptable", None)
@@ -185,12 +197,12 @@ async def _find_unlocked(ctx: ApplyContext, applier: ResourceApplier, key: str) 
     ).scalar_one_or_none()
 
 
-def _base_spec(applier: ResourceApplier, target: Target) -> tuple[Any, set[str]]:
+def _base_spec(applier: ResourceApplier, entry: PackageEntry) -> tuple[Any, set[str]]:
     """The package's spec for the target, and the operator-state fields it
     leaves to the row (as config apply's `keep`)."""
     from pydantic.alias_generators import to_camel
 
-    declared = target.entry.declared
+    declared = entry.declared
     spec = applier.spec_model.model_validate(declared)
     keep = {f for f in applier.keep_unless_declared if to_camel(f) not in declared}
     return spec, keep
@@ -232,7 +244,7 @@ class OverlayStatus:
 
 
 async def compute_status(
-    db, row: Overlay, *, honor_suspended: bool = True, previous_base: Any = None,
+    db, row: Overlay, *, honor_stored: bool = True, previous_base: Any = None,
 ) -> OverlayStatus:
     """The overlay's status now, on read:
 
@@ -243,20 +255,21 @@ async def compute_status(
       overlay uses, an `add` names something that doesn't exist, or the
       adapted resource doesn't validate;
     - conflict: the package changed a field the overlay sets, against
-      `previous_base` (the package's spec before an upgrade; given by the
-      package check, never on a plain read);
+      `previous_base` (the package's spec before an upgrade). A plain read
+      has no previous version to compare with, so a conflict the package
+      check stored stays, with its reason and check time, while the overlay
+      still applies: until the overlay is written again (which re-evaluates
+      it) or a later install's check finds no conflict;
     - redundant: an `add` the package ships itself, a `remove` of something
       it doesn't have;
     - applied: everything applies.
+
+    `honor_stored=False` (after a write) ignores a stored suspended or
+    conflict and evaluates afresh.
     """
-    from app.services.resources.agent_overlay import (
-        conflicts,
-        layer_agent,
-        redundancies,
-    )
     from app.services.resources.registry import applier_for
 
-    if honor_suspended and row.status == SUSPENDED:
+    if honor_stored and row.status == SUSPENDED:
         return OverlayStatus(SUSPENDED, row.status_reason)
     ctx = ApplyContext(db=db, origin="api", dry_run=True)
     target = await resolve_target(
@@ -264,18 +277,47 @@ async def compute_status(
     )
     if target.status is not None:
         return OverlayStatus(target.status, target.reason)
-    applier = applier_for(row.target_kind)
-    operations = dict(row.operations or {})
+    status = await evaluate(
+        ctx, applier_for(row.target_kind), dict(row.operations or {}), target.entry,
+        previous_base=previous_base,
+    )
+    if honor_stored and row.status == CONFLICT and status.status in (APPLIED, REDUNDANT):
+        kept = OverlayStatus(CONFLICT, row.status_reason)
+        if row.checked_at is not None:
+            kept.checked_at = row.checked_at
+        return kept
+    return status
+
+
+async def evaluate(
+    ctx: ApplyContext, applier: ResourceApplier, operations: dict[str, Any], entry: PackageEntry,
+    *, previous_base: Any = None, removed: frozenset = frozenset(),
+) -> OverlayStatus:
+    """The status of `operations` layered over `entry` (the package's
+    declaration of the target), for a target the overlay applies to.
+
+    `removed`: (kind, key) of the resources going away with this package
+    write (an upgrade's prune): an overlay that adds one is broken, as if
+    it no longer existed (it is a user of it like any agent)."""
+    from app.services.resources.agent_overlay import conflicts, layer_agent, redundancies
+    from app.services.resources.usage import references_of
+
     try:
-        base, _keep = _base_spec(applier, target)
-        effective = layer_agent(
-            base, operations, locked_fields(target.entry.adaptable), label="the overlay"
-        )
+        base, _keep = _base_spec(applier, entry)
+        effective = layer_agent(base, operations, locked_fields(entry.adaptable), label="the overlay")
         # Only what the overlay adds is checked: the package's own
         # references are the package's business.
         await applier.check_new_references(effective, ctx, base)
     except (ApplierError, ValidationError) as e:
         return OverlayStatus(BROKEN, str(e))
+    gone = sorted((references_of(applier.kind, effective) - references_of(applier.kind, base)) & removed)
+    if gone:
+        from app.services.resources.registry import applier_for
+
+        names = ", ".join(f"{applier_for(kind).noun} '{key}'" for kind, key in gone)
+        return OverlayStatus(
+            BROKEN, f"the overlay adds {names}, which this version of the package no longer ships"
+        )
     if previous_base is not None:
         found = conflicts(previous_base, base, operations)
         if found:
@@ -284,6 +326,207 @@ async def compute_status(
     if found:
         return OverlayStatus(REDUNDANT, "; ".join(found))
     return OverlayStatus(APPLIED)
+
+
+# --------------------------------------------------------------- the package check
+
+
+@dataclass
+class OverlayCheck:
+    """One overlay as a package install or preview finds it: the three-way
+    check (the package's previous version, the new one, the overlay)."""
+
+    row: Overlay
+    status: str
+    reason: Optional[str] = None
+    # What the install does about it: "suspend" (a broken overlay, with
+    # suspendBrokenOverlays), else None.
+    action: Optional[str] = None
+
+    @property
+    def applies(self) -> bool:
+        """Layered over the package's write (else left out of it)."""
+        return self.status in (APPLIED, REDUNDANT, CONFLICT)
+
+    @property
+    def label(self) -> str:
+        noun = {"agents": "agent"}.get(self.row.target_kind, self.row.target_kind)
+        return f"Overlay {self.row.id} on {noun} '{self.row.target_key}'"
+
+    def message(self) -> str:
+        return f"{self.label} is {self.status}: {self.reason}" if self.reason else f"{self.label} is {self.status}"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "id": str(self.row.id),
+            "target": {
+                "kind": self.row.target_kind, "package": self.row.target_package,
+                "package_name": self.row.target_package_name, "key": self.row.target_key,
+            },
+            "status": self.status,
+            "status_reason": self.reason,
+            "action": self.action,
+        }
+
+
+async def check_package_overlays(
+    db, *, install_name: str, package_name: str, config: Any, previous: Optional[Package],
+    skip_kinds: set[str], adopt_unmanaged: bool = False,
+    pending_references: Optional[dict[str, dict[str, bool]]] = None, lock: bool = False,
+) -> list[OverlayCheck]:
+    """Check every overlay on `install_name` against the package version
+    about to be written: `config` is the parsed new version, `previous` the
+    installed package (None: a fresh install, so nothing to conflict with).
+
+    Each overlay gets a status: applied, redundant, conflict (a field it
+    sets changed between the two versions; the org's value keeps winning),
+    broken (the new version doesn't ship the target, locks a field the
+    overlay uses, no longer ships something it adds, or the adapted
+    resource doesn't validate), dormant (bound to another package, or the
+    target row isn't the package's and stays that way) or suspended (an
+    operator's earlier decision, kept until the overlay is written again).
+
+    `pending_references`: what the new version (and, in a preview, the
+    packages planned before it) declares, so an overlay may add it."""
+    from app.services.resources.registry import applier_for
+
+    stmt = select(Overlay).where(Overlay.target_package == install_name).order_by(
+        Overlay.target_kind, Overlay.target_key
+    )
+    if lock:
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    rows = (await db.execute(stmt)).scalars().all()
+    if not rows:
+        return []
+    ctx = ApplyContext(db=db, origin="api", dry_run=True, pending_references=pending_references or {})
+    removed = await _removed_by(db, install_name, config, skip_kinds)
+    return [
+        await _check_one(
+            ctx, row, install_name=install_name, package_name=package_name, config=config,
+            previous=previous, removed=removed, adopt_unmanaged=adopt_unmanaged,
+            applier=applier_for(row.target_kind),
+        )
+        for row in rows
+    ]
+
+
+async def _check_one(
+    ctx: ApplyContext, row: Overlay, *, install_name: str, package_name: str, config: Any,
+    previous: Optional[Package], removed: frozenset, adopt_unmanaged: bool, applier: ResourceApplier,
+) -> OverlayCheck:
+    if row.target_package_name != package_name:
+        return OverlayCheck(
+            row, DORMANT,
+            f"bound to package '{row.target_package_name}', but '{install_name}' is package "
+            f"'{package_name}'",
+        )
+    if row.status == SUSPENDED:
+        return OverlayCheck(
+            row, SUSPENDED,
+            f"{row.status_reason or 'suspended'} (write the overlay again to resume it)",
+        )
+    target = await _find_unlocked(ctx, applier, row.target_key)
+    entry = config_entry(config, row.target_kind, row.target_key)
+    if target is not None and package_install_of(target.managed_by) != install_name:
+        # The package skips a row it doesn't own, so the overlay has nothing
+        # to apply to, unless this install takes a manual row back.
+        if not (adopt_unmanaged and target.managed_by is None and entry is not None):
+            detached = getattr(target, "detached_from", None)
+            how = "was detached from the package" if detached else "isn't the package's"
+            return OverlayCheck(row, DORMANT, f"{applier.label} '{row.target_key}' {how}")
+    if entry is None:
+        version = config.package.version if config.package else "?"
+        return OverlayCheck(
+            row, BROKEN, f"{package_name} {version} doesn't ship {applier.noun} '{row.target_key}'",
+        )
+    previous_base = None
+    if previous is not None and (previous.package_name or previous.name) == package_name:
+        before = package_entry(previous, row.target_kind, row.target_key)
+        if before is not None:
+            try:
+                previous_base, _keep = _base_spec(applier, before)
+            except ValidationError:
+                previous_base = None  # stored YAML the spec no longer reads
+    status = await evaluate(
+        ctx, applier, dict(row.operations or {}), entry,
+        previous_base=previous_base, removed=removed,
+    )
+    return OverlayCheck(row, status.status, status.reason)
+
+
+async def _removed_by(db, install_name: str, config: Any, skip_kinds: set[str]) -> frozenset:
+    """(kind, key) of what the install's prune removes: the package's rows
+    the new version no longer declares (a collection or store holding users'
+    content is kept, as the prune keeps it)."""
+    from app.services.config_apply.service import _contents
+    from app.services.resources.registry import all_appliers
+
+    managed_by = f"pkg:{install_name}"
+    removed: set[tuple[str, str]] = set()
+    for applier in all_appliers():
+        if applier.kind in skip_kinds or not applier.deleted_with_package:
+            continue
+        declared = {
+            applier.config_key(item) for item in getattr(config.spec, applier.config_section, None) or []
+        }
+        rows = (
+            await db.execute(select(applier.model).where(applier.model.managed_by == managed_by))
+        ).scalars().all()
+        for row in rows:
+            key = applier.key_of_row(row)
+            if key not in declared and not await _contents(db, applier.kind, row):
+                removed.add((applier.kind, key))
+    return frozenset(removed)
+
+
+def overlays_left_out(checks: list[OverlayCheck]) -> dict[str, None]:
+    """The overlays a package write must not layer, as pending_overlays (None
+    leaves an overlay out): dormant, broken (then refused or suspended) and
+    suspended ones."""
+    from app.models.overlay import overlay_key
+
+    return {
+        overlay_key(c.row.target_kind, c.row.target_package, c.row.target_key): None
+        for c in checks if not c.applies
+    }
+
+
+def record_checks(checks: list[OverlayCheck], *, by: str) -> None:
+    """Keep each overlay's status from the package check, with its reason
+    and when. A broken one the install suspends (`action` "suspend") is
+    suspended, with why and by which install (`by`). An overlay suspended
+    before stays suspended until an operator writes it again."""
+    now = datetime.now(timezone.utc)
+    for check in checks:
+        row = check.row
+        if check.status == SUSPENDED:
+            continue
+        if check.action == "suspend":
+            row.status, row.status_reason = SUSPENDED, f"suspended by {by}: {check.reason}"
+        else:
+            row.status, row.status_reason = check.status, check.reason
+        row.checked_at = now
+
+
+async def leave_dormant(db, install_name: str) -> list[Overlay]:
+    """Uninstall: the install's overlays stay, dormant, and apply again once
+    the same package is installed under that name (suspended ones stay
+    suspended). Returns them."""
+    rows = (
+        await db.execute(
+            select(Overlay).where(Overlay.target_package == install_name)
+            .order_by(Overlay.target_kind, Overlay.target_key)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalars().all()
+    now = datetime.now(timezone.utc)
+    for row in rows:
+        if row.status != SUSPENDED:
+            row.status = DORMANT
+            row.status_reason = f"package '{install_name}' isn't installed (uninstalled)"
+            row.checked_at = now
+    return list(rows)
 
 
 # --------------------------------------------------------------- applier
@@ -367,9 +610,17 @@ class OverlayApplier(ResourceApplier[OverlaySpec]):
         before_id = existing.id if existing is not None else None
         # One savepoint for the overlay and its target: an overlay the target
         # refuses (a locked field, a missing reference) leaves nothing behind.
+        # A suspended overlay (a package install suspended it) resumes when an
+        # operator writes it again through the API, even unchanged. Config
+        # apply re-applying the same overlay doesn't: that's no decision.
+        resume = (
+            existing is not None and existing.status == SUSPENDED and ctx.origin == "api"
+        )
         async with ctx.db.begin_nested():
             result = await super().apply(spec, ctx, **kwargs)
-            if result.action in ("create", "update"):
+            if result.action == "unchanged" and resume and result.obj is None:
+                result.obj = existing
+            if result.action in ("create", "update") or (resume and result.action == "unchanged"):
                 overlay_id = getattr(result.obj, "id", None)
                 layer = OverlayLayer(
                     key=spec.key, operations=spec.operations(),
@@ -418,7 +669,7 @@ class OverlayApplier(ResourceApplier[OverlaySpec]):
                 return None  # nothing of the overlay's to take away
             raise ApplierError(f"Overlay '{layer.key}' can't apply: {target.reason}")
         applier = applier_for(kind)
-        base, keep = _base_spec(applier, target)
+        base, keep = _base_spec(applier, target.entry)
         from app.models.overlay import overlay_key
 
         pctx = package_context(ctx, target, kind, key, {overlay_key(kind, install, key): layer}, cause)
@@ -427,7 +678,7 @@ class OverlayApplier(ResourceApplier[OverlaySpec]):
         return await applier.apply(base, pctx, existing=target.row, keep=keep)
 
     async def record_status(self, ctx: ApplyContext, row: Overlay) -> None:
-        status = await compute_status(ctx.db, row, honor_suspended=False)
+        status = await compute_status(ctx.db, row, honor_stored=False)
         row.status, row.status_reason, row.checked_at = status.status, status.reason, status.checked_at
         await ctx.db.flush()
 

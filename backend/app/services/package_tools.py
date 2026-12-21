@@ -409,7 +409,15 @@ async def _uninstall(db, arguments, user_id, permissions):
 
     service = PackageService(db)
     deleted = await service.uninstall(package_name, actor_user_id=str(user_id) if user_id else None)
-    return {"package_name": package_name, "deleted": deleted}
+    return {
+        "package_name": package_name,
+        "deleted": deleted,
+        # The org's overlays on it: kept, dormant until it is installed again.
+        "dormant_overlays": [
+            {"id": str(o.id), "kind": o.target_kind, "key": o.target_key, "status": o.status}
+            for o in service.dormant_overlays
+        ],
+    }
 
 
 async def _list(db, permissions):

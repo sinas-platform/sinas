@@ -23,6 +23,7 @@ from app.services.config_apply.data_sources import (
 from pydantic.alias_generators import to_camel
 
 from app.services.resources import ApplyContext, SideEffectBus
+from app.services.resources.base import ApplierError
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +45,13 @@ class ConfigApplyService:
         extra_pending_references: Optional[dict[str, dict[str, bool]]] = None,
         cause: Optional[str] = None,
         package_name: Optional[str] = None,
+        pending_overlays: Optional[dict[str, Any]] = None,
     ):
         self.db = db
+        # Package installs: overlays this write must not layer (overlay key ->
+        # None), as the package's overlay check decided: dormant, broken or
+        # suspended ones.
+        self.pending_overlays = dict(pending_overlays or {})
         # Package installs: the declared package name (package.name), which an
         # overlay on one of its resources must be bound to.
         self.package_name = package_name
@@ -455,6 +461,13 @@ class ConfigApplyService:
                 existing = rows.get(key)
                 if existing is not None and applier.ownership(existing, ctx) == "skip":
                     continue  # not this apply's to write: what's stored stays
+                if ctx.origin == "package":
+                    # What the row will hold: with the org's overlay, whose
+                    # additions use what they name like the package's own.
+                    try:
+                        spec = await applier.layered(spec, ctx)
+                    except ApplierError:
+                        pass  # refused by the apply itself
                 after[key] = spec
             for key, spec in after.items():
                 if (kind, key) in removing:
@@ -482,6 +495,7 @@ class ConfigApplyService:
             cause=self.cause,
             package_name=self.package_name,
             adaptable=self._adaptable,
+            pending_overlays=self.pending_overlays,
         )
 
     async def _apply_kind(self, applier, items: list, dry_run: bool) -> None:

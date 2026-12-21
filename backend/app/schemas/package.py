@@ -68,6 +68,17 @@ class PackageInstallRequest(BaseModel):
             "accept the new version (listed by preview as breaks). Off by default."
         ),
     )
+    suspendBrokenOverlays: bool = Field(
+        False,
+        description=(
+            "Install (upgrade) even though it breaks overlays on the package's resources "
+            "(listed by preview under overlays with status broken: the new version no "
+            "longer ships the target, locks a field the overlay uses, no longer ships "
+            "something the overlay adds, or the adapted resource wouldn't validate). "
+            "Those overlays are suspended instead: kept and listed, not applied until "
+            "written again. Off by default: a broken overlay refuses the install."
+        ),
+    )
 
 
 class PackagePreviewRequest(BaseModel):
@@ -95,6 +106,13 @@ class PackagePreviewRequest(BaseModel):
     )
     allowBreakingDependents: bool = Field(
         False, description="Preview the install as if accepting broken dependents",
+    )
+    suspendBrokenOverlays: bool = Field(
+        False,
+        description=(
+            "Preview the install as if suspending broken overlays: they are listed as "
+            "warnings (action: suspend) instead of errors"
+        ),
     )
 
 
@@ -168,8 +186,13 @@ class PackageInstallResponse(BaseModel):
     """Response from package install."""
     package: dict[str, Any]
     apply: dict[str, Any]
-    # Required packages this install installed first: [{package, apply}].
+    # Required packages this install installed first: [{package, apply, overlays}].
     dependencies: list[dict[str, Any]] = Field(default_factory=list)
+    # The org's overlays on the package's resources as the install checked
+    # them: [{id, target, status, status_reason, action}],
+    # status applied | redundant | conflict | broken | dormant | suspended;
+    # action "suspend" for a broken one suspendBrokenOverlays suspended.
+    overlays: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class PackageDetachRequest(BaseModel):
