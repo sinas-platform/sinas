@@ -858,6 +858,9 @@ export interface PackageInstallOptions {
   dependencyVariables?: Record<string, Record<string, any>>;
   /** Upgrade although installed packages requiring it don't accept the new version. */
   allowBreakingDependents?: boolean;
+  /** Install although it breaks the org's overlays on the package's agents:
+   * those are suspended (kept, not applied until saved again). */
+  suspendBrokenOverlays?: boolean;
 }
 
 /** One resource in a config apply or package install/preview result. */
