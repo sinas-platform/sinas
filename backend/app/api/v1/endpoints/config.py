@@ -370,6 +370,11 @@ async def restore_config_revision(
         from app.services.resources.base import lock_singleton
 
         await lock_singleton(ctx, applier.singleton_lock)
+    if applier.takes_package_lock:
+        # Before the row lock (lock order: see lock_packages).
+        from app.services.package_dependencies import lock_packages
+
+        await lock_packages(db)
     current = (
         await applier.find_by_id(ctx, revision.resource_id) if revision.resource_id else None
     )

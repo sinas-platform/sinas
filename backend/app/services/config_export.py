@@ -98,6 +98,7 @@ class ConfigExportService:
         config_dict["spec"]["webhooks"] = await self._export_webhooks()
         config_dict["spec"]["schedules"] = await self._export_schedules()
         config_dict["spec"]["databaseTriggers"] = await self._export_database_triggers()
+        config_dict["spec"]["overlays"] = await self._export_overlays()
 
         # Convert to YAML
         return yaml.dump(config_dict, default_flow_style=False, sort_keys=False, allow_unicode=True)
@@ -453,3 +454,18 @@ class ConfigExportService:
             stmt = stmt.where(DatabaseTrigger.managed_by == self.managed_by)
         result = await self.db.execute(stmt)
         return [serialize_database_trigger(trigger, name) for trigger, name in result.all()]
+
+    async def _export_overlays(self) -> list[dict]:
+        """Export overlays, in both modes: a full export is a flattened
+        snapshot (package agents come out with their effective values) and
+        also lists the overlays; a managed_only export (GitOps)
+        leaves package rows out and carries every overlay, so applying it and
+        installing the packages reproduces the same agents. An overlay whose
+        package isn't installed is dormant there until it is."""
+        from app.models.overlay import Overlay
+        from app.services.resources.overlays import OverlayApplier
+
+        applier = OverlayApplier()
+        stmt = select(Overlay).order_by(Overlay.target_kind, Overlay.target_package, Overlay.target_key)
+        result = await self.db.execute(stmt)
+        return [applier.spec_from_row(o).to_config() for o in result.scalars().all()]

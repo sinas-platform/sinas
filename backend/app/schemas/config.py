@@ -5,6 +5,8 @@ from typing import Any, Optional, Union
 
 from pydantic import BaseModel, Field, field_validator, model_validator, validator
 
+from app.schemas.spec.overlay import OverlaySpec
+
 
 class ConfigMetadata(BaseModel):
     """Configuration metadata"""
@@ -303,6 +305,18 @@ class AgentConfig(BaseModel):
             "rule wins; 'auto' overrides a function's requiresApproval."
         ),
     )
+
+    # Packages only: which fields an org may adapt with an overlay. Unset:
+    # the whole whitelist; false: nothing; {locked: [field, ...]}: all but
+    # those. Config apply refuses it.
+    adaptable: Optional[Union[bool, dict[str, Any]]] = None
+
+    @field_validator("adaptable", mode="before")
+    @classmethod
+    def _validate_adaptable(cls, v):
+        from app.schemas.spec.overlay import validate_adaptable
+
+        return validate_adaptable(v)
 
     @field_validator("toolApprovals", mode="before")
     @classmethod
@@ -800,6 +814,9 @@ class ConfigSpec(BaseModel):
     webhooks: list[WebhookConfig] = Field(default_factory=list)
     schedules: list[ScheduleConfig] = Field(default_factory=list)
     databaseTriggers: list[DatabaseTriggerConfig] = Field(default_factory=list)
+    # The org's adaptations of package resources. Never in a
+    # package. Applied after everything they can refer to.
+    overlays: list[OverlaySpec] = Field(default_factory=list)
 
 
 class PackageRequirement(BaseModel):

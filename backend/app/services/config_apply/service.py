@@ -43,8 +43,14 @@ class ConfigApplyService:
         adopt_unmanaged: bool = False,
         extra_pending_references: Optional[dict[str, dict[str, bool]]] = None,
         cause: Optional[str] = None,
+        package_name: Optional[str] = None,
     ):
         self.db = db
+        # Package installs: the declared package name (package.name), which an
+        # overlay on one of its resources must be bound to.
+        self.package_name = package_name
+        # Package installs: each resource's `adaptable`, by (kind, key).
+        self._adaptable: dict[tuple[str, str], Any] = {}
         # Recorded on every revision this apply writes (ConfigRevision.cause):
         # package installs pass "package:<install name>@<version>".
         self.cause = cause
@@ -201,6 +207,13 @@ class ConfigApplyService:
             merged = self._pending_references.setdefault(kind, {})
             for key, active in keys.items():
                 merged.setdefault(key, active)
+        if getattr(config.spec, "overlays", None) and "overlays" not in self.skip_resource_types:
+            # Overlay writes re-derive package rows, never interleaved with a
+            # package install: the packages lock comes before any row lock
+            # this apply takes (lock order: see lock_packages).
+            from app.services.package_dependencies import lock_packages
+
+            await lock_packages(self.db)
         if not dry_run:
             # Promotions to "the default" serialize on a lock taken before any
             # row lock this apply takes (lock order: see lock_singleton).
@@ -415,7 +428,9 @@ class ConfigApplyService:
             after = {key: await applier.current_spec(ctx, row) for key, row in rows.items()}
             for item in getattr(config.spec, applier.config_section, None) or []:
                 try:
-                    spec = applier.spec_model.model_validate(item.model_dump(exclude_none=True))
+                    declared = item.model_dump(exclude_none=True)
+                    declared.pop("adaptable", None)  # the package's say on overlays, not state
+                    spec = applier.spec_model.model_validate(declared)
                 except Exception:
                     continue  # reported by the apply itself
                 key = applier.key_of(spec)
@@ -447,6 +462,8 @@ class ConfigApplyService:
             pending_references=self._pending_references,
             adopt_unmanaged=self.adopt_unmanaged,
             cause=self.cause,
+            package_name=self.package_name,
+            adaptable=self._adaptable,
         )
 
     async def _apply_kind(self, applier, items: list, dry_run: bool) -> None:
@@ -454,7 +471,22 @@ class ConfigApplyService:
         for item in items:
             key = applier.config_key(item)
             try:
-                declared = item.model_dump(exclude_none=True)
+                if isinstance(item, applier.spec_model):
+                    # A section declared as the spec itself (overlays): None
+                    # can be a value there ({set: null}).
+                    declared = item.model_dump()
+                else:
+                    declared = item.model_dump(exclude_none=True)
+                if "adaptable" in declared:
+                    # Which fields an org may adapt with an overlay: the
+                    # package author's say, so a package's only.
+                    adaptable = declared.pop("adaptable")
+                    if ctx.origin != "package":
+                        raise ValueError(
+                            "adaptable is only for resources a package ships (overlays "
+                            "adapt package resources)"
+                        )
+                    self._adaptable[(applier.kind, key)] = adaptable
                 spec = applier.spec_model.model_validate(declared)
                 keep = {
                     field for field in applier.keep_unless_declared

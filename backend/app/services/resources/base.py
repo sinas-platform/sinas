@@ -172,6 +172,15 @@ class ApplyContext:
     # Why the change happened, beyond its channel (ConfigRevision.cause):
     # "detach", "package:<install name>@<version>". None: the origin says it.
     cause: Optional[str] = None
+    # Package applies: the declared package name (package.name) of the
+    # install writing, so an overlay bound to another package never applies.
+    package_name: Optional[str] = None
+    # Package applies: each resource's `adaptable` as the package declares it,
+    # by (kind, key). Locks fields against overlays.
+    adaptable: dict[tuple[str, str], Any] = field(default_factory=dict)
+    # Overlays being written in this apply, by overlay key: layered() uses
+    # these instead of what's stored (None: the overlay is going away).
+    pending_overlays: dict[str, Any] = field(default_factory=dict)
     _actor_email: Optional[str] = field(default=None, repr=False)
 
     def declared(self, kind: str, key: str, *, active: bool = False) -> bool:
@@ -388,6 +397,9 @@ class ResourceApplier(Generic[TSpec]):
     # deletes rows of this kind. Off for kinds whose rows hold what an
     # operator entered (secrets): they outlive the package.
     deleted_with_package: ClassVar[bool] = True
+    # Whether writes take the package install lock (lock_packages), which
+    # then has to come before this kind's row lock on every entry point.
+    takes_package_lock: ClassVar[bool] = False
 
     # ---- hooks -------------------------------------------------------------
 
@@ -459,6 +471,14 @@ class ResourceApplier(Generic[TSpec]):
     def effects(self, action: str, row: Any) -> list[Any]:
         return []
 
+    async def layered(self, spec: TSpec, ctx: ApplyContext) -> TSpec:
+        """The spec a package ships, with the org's overlay for it layered on.
+        Called for every package write (install, upgrade, preview) and for
+        the re-derivation an overlay write does, so the row always holds the
+        effective spec. Kinds that can't be adapted return the spec as it
+        is."""
+        return spec
+
     def history_spec(self, spec: TSpec) -> dict[str, Any]:
         """What change history shows (and diffs). Kinds with secret-bearing
         fields MUST override this to redact them (history.redact) and return
@@ -494,6 +514,9 @@ class ResourceApplier(Generic[TSpec]):
         """
         from app.services.resources.history import record_revision
 
+        if ctx.origin == "package":
+            # The org's overlay on what the package ships, if any.
+            spec = await self.layered(spec, ctx)
         new_key = self.key_of(spec)
         row = existing if existing is not None else await self.find(ctx, new_key)
 
