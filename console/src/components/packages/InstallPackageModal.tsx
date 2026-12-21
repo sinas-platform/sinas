@@ -13,6 +13,8 @@ import {
 } from '../../lib/packageDependencies';
 import type { ApplyChange, DependencyBreak, DependencyPlanEntry, PackageSource } from '../../types';
 import { errorMessage } from './hooks';
+import { checkText, hasBrokenOverlays, overlayStatusInfo, previewOverlayChecks } from '../../lib/overlays';
+import { OverlayStatusBadge } from './AgentAdaptation';
 
 // Kinds a package never deletes on uninstall (deleted_with_package = False
 // in their backend appliers): taking one over doesn't make uninstall remove it.
@@ -49,6 +51,7 @@ type PreviewRequest = {
   adoptUnmanaged?: boolean;
   dependencyVariables?: Record<string, Record<string, any>>;
   allowBreakingDependents?: boolean;
+  suspendBrokenOverlays?: boolean;
 };
 
 /** The values, install name and choices a preview (or an install) is for,
@@ -61,6 +64,7 @@ const requestKey = (r: PreviewRequest) =>
     !!r.adoptUnmanaged,
     sortedEntries(r.dependencyVariables).map(([k, v]) => [k, sortedEntries(v)]),
     !!r.allowBreakingDependents,
+    !!r.suspendBrokenOverlays,
   ]);
 
 /** Preview → variables → confirm → install, for either kind of target. */
@@ -85,6 +89,8 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
   const [dependencyValues, setDependencyValues] = useState<Record<string, Record<string, any>>>({});
   // Upgrade although installed packages requiring this one don't accept the version.
   const [allowBreaking, setAllowBreaking] = useState(false);
+  // Install although it breaks the org's adaptations (overlays): suspend them.
+  const [suspendBroken, setSuspendBroken] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Any edit to what would be installed withdraws the consent: it was given
@@ -108,13 +114,14 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
       : { source: yamlInput };
 
   const previewMutation = useMutation({
-    mutationFn: ({ variables, instance, adoptUnmanaged, dependencyVariables, allowBreakingDependents }: PreviewRequest) =>
+    mutationFn: ({ variables, instance, adoptUnmanaged, dependencyVariables, allowBreakingDependents, suspendBrokenOverlays }: PreviewRequest) =>
       apiClient.previewPackage(source(), {
         variables,
         instance,
         adoptUnmanaged: adoptUnmanaged || undefined,
         dependencyVariables,
         allowBreakingDependents: allowBreakingDependents || undefined,
+        suspendBrokenOverlays: suspendBrokenOverlays || undefined,
       }),
     onSuccess: (data, request) => {
       setPreviewResult(data);
@@ -140,7 +147,7 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
   });
 
   const installMutation = useMutation({
-    mutationFn: ({ variables, instance, adoptUnmanaged, dependencyVariables, allowBreakingDependents }: PreviewRequest) =>
+    mutationFn: ({ variables, instance, adoptUnmanaged, dependencyVariables, allowBreakingDependents, suspendBrokenOverlays }: PreviewRequest) =>
       apiClient.installPackage(source(), {
         variables,
         instance,
@@ -148,6 +155,7 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
         adoptUnmanaged: adoptUnmanaged || undefined,
         dependencyVariables,
         allowBreakingDependents: allowBreakingDependents || undefined,
+        suspendBrokenOverlays: suspendBrokenOverlays || undefined,
       }),
     onSuccess: (data) => {
       setInstallResult(data);
@@ -159,6 +167,9 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
       // Installed versions and update badges, in the list and the catalog.
       queryClient.invalidateQueries({ queryKey: ['packages'] });
       queryClient.invalidateQueries({ queryKey: ['package-catalog'] });
+      // Adaptations' statuses, and the agents they adapt.
+      queryClient.invalidateQueries({ queryKey: ['overlay'] });
+      queryClient.invalidateQueries({ queryKey: ['overlay-target'] });
     },
   });
 
@@ -168,17 +179,18 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
 
   /** What to send: these values, for the packages the shown plan installs. */
   const currentRequest = (
-    overrides: Partial<Pick<PreviewRequest, 'adoptUnmanaged' | 'allowBreakingDependents'>> = {},
+    overrides: Partial<Pick<PreviewRequest, 'adoptUnmanaged' | 'allowBreakingDependents' | 'suspendBrokenOverlays'>> = {},
   ): PreviewRequest => ({
     variables: payloadValues(),
     instance: instanceName.trim() || undefined,
     adoptUnmanaged,
     dependencyVariables: dependencyPayload(dependencyValues, previewResult?.dependencies),
     allowBreakingDependents: allowBreaking,
+    suspendBrokenOverlays: suspendBroken,
     ...overrides,
   });
 
-  const runPreview = (overrides: Partial<Pick<PreviewRequest, 'adoptUnmanaged' | 'allowBreakingDependents'>> = {}) => {
+  const runPreview = (overrides: Partial<Pick<PreviewRequest, 'adoptUnmanaged' | 'allowBreakingDependents' | 'suspendBrokenOverlays'>> = {}) => {
     previewMutation.mutate(currentRequest(overrides));
   };
 
@@ -192,6 +204,11 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
   const changeAllowBreaking = (allow: boolean) => {
     setAllowBreaking(allow);
     runPreview({ allowBreakingDependents: allow });
+  };
+  // Suspending broken adaptations changes the verdict too.
+  const changeSuspendBroken = (suspend: boolean) => {
+    setSuspendBroken(suspend);
+    runPreview({ suspendBrokenOverlays: suspend });
   };
 
   // A repository package has nothing to paste: preview it straight away.
@@ -236,6 +253,8 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
   const previewFailed = !!previewResult && (previewResult.success === false || (previewResult.errors || []).length > 0);
 
   const plan = planSummary(previewResult?.dependencies);
+  // The org's adaptations (overlays) of the packages' agents, as this preview checked them.
+  const overlayChecks = previewOverlayChecks(previewResult);
   const breaks: DependencyBreak[] = previewResult?.breaks || [];
   // The consent covers every package the install installs: the ones it
   // installs first too, their broad permissions named after them.
@@ -274,6 +293,8 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
       ? 'Preview with these values first'
       : plan.blocked.length > 0
         ? 'Its required packages can\'t all be installed'
+      : hasBrokenOverlays(overlayChecks) && !suspendBroken
+        ? 'It would break adaptations your organization made: change them first, or suspend them'
       : previewFailed
         ? 'The preview failed: fix the values, then preview again'
         : broadRoleWarnings.length > 0 && !allowBroadRolePermissions
@@ -442,6 +463,49 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
                 <p className="text-sm text-gray-400">No changes detected</p>
               )}
             </div>
+
+            {overlayChecks.length > 0 && (
+              <div className="p-3 bg-surface-2 border border-line-soft rounded">
+                <h3 className="text-sm font-medium text-gray-200 mb-1">Your organization's adaptations</h3>
+                <p className="text-xs text-gray-500 mb-2">
+                  Agents of this package your organization adapted. The update keeps the adaptations; here is how each one fares.
+                </p>
+                <div className="space-y-1.5">
+                  {overlayChecks.map((c) => (
+                    <div key={c.id} className="text-sm">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <OverlayStatusBadge status={c.action === 'suspend' ? 'suspended' : c.status} />
+                        <span className="text-gray-300">agent</span>
+                        <span className="font-mono text-gray-400">{c.target.key}</span>
+                        {c.install !== previewResult.instance && (
+                          <span className="text-xs text-gray-500">in <span className="font-mono">{c.install}</span></span>
+                        )}
+                      </div>
+                      {c.status !== 'applied' && (
+                        <p className="text-xs text-gray-500 mt-0.5 ml-1">
+                          {c.status_reason ? checkText(c) : overlayStatusInfo(c.status).help}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                {(hasBrokenOverlays(overlayChecks) || suspendBroken) && (
+                  <label className="flex items-start gap-2 mt-3 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={suspendBroken}
+                      disabled={previewMutation.isPending}
+                      onChange={(e) => changeSuspendBroken(e.target.checked)}
+                      className="w-4 h-4 mt-0.5 text-primary-600 border-line rounded"
+                    />
+                    <span className="text-sm text-gray-300">
+                      Install anyway and suspend the broken adaptations. They are kept and listed but not applied
+                      until someone changes and saves them again.
+                    </span>
+                  </label>
+                )}
+              </div>
+            )}
 
             {previewResult.errors && previewResult.errors.length > 0 && (
               <div className="p-3 bg-red-900/20 border border-red-900/30 rounded">
@@ -667,6 +731,17 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
                     ))}
                   </p>
                 )}
+              </div>
+            )}
+
+            {previewOverlayChecks(installResult).filter((c) => c.status !== 'applied').length > 0 && (
+              <div className="p-3 bg-surface-2 border border-line-soft rounded space-y-1">
+                <h3 className="text-sm font-medium text-gray-200">Your organization's adaptations</h3>
+                {previewOverlayChecks(installResult).filter((c) => c.status !== 'applied').map((c) => (
+                  <p key={c.id} className="text-xs text-gray-400">
+                    <span className="font-mono">{c.target.key}</span>: {checkText(c, { installed: true })}
+                  </p>
+                ))}
               </div>
             )}
 
