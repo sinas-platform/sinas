@@ -39,6 +39,10 @@ def handler(input_data, context):
     #     "chat_id":        str,   # Chat ID (when triggered by an agent, empty otherwise)
     #     "secrets":        dict,  # Decrypted secrets (shared pool only): {"NAME": "value"}
     # }
+    #
+    # Only in a perUser pipeline's function step over an OAuth connector
+    # (shared pool only; see Pipelines → Per-user pipelines):
+    #     "connector_token": {"connector": str, "access_token": str, "expires_at": str | None}
 
     return {"result": "value"}  # Must match output_schema
 ```
