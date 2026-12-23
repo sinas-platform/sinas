@@ -68,6 +68,7 @@ class ConfigParser:
         db: Optional[AsyncSession] = None,
         strict: bool = True,
         extra_names: Optional[dict[str, Any]] = None,
+        allow_value_from_env: bool = False,
     ) -> tuple[Optional[SinasConfig], ConfigValidation]:
         """
         Parse and validate SINAS configuration
@@ -80,6 +81,10 @@ class ConfigParser:
                 by config kind ({"skills": {"gmail/search", ...}}): what the
                 packages planned before this one declare, in a preview
                 (docs/design/package-dependencies.md)
+            allow_value_from_env: the startup apply only (scheduler). Any
+                other caller gets a config with a secret's `valueFromEnv`
+                refused, as an error and no config, so nothing (`force`
+                included) goes on to apply it.
 
         Returns:
             Tuple of (parsed config, validation result)
@@ -110,6 +115,25 @@ class ConfigParser:
                 ConfigValidationError("root", f"Schema validation failed: {str(e)}")
             )
             return None, validation
+
+        # valueFromEnv reads the backend's environment: only the startup
+        # apply may (app/core/secret_env.py). A request-driven apply that
+        # could would let a caller copy any variable into a secret.
+        if not allow_value_from_env:
+            refused = [
+                (i, s) for i, s in enumerate(config.spec.secrets) if s.valueFromEnv is not None
+            ]
+            for i, secret in refused:
+                validation.errors.append(
+                    ConfigValidationError(
+                        f"spec.secrets[{i}].valueFromEnv",
+                        f"Secret '{secret.name}': valueFromEnv is only read by the startup "
+                        "apply (CONFIG_FILE with AUTO_APPLY_CONFIG); an apply through the API "
+                        "can't use it. Set the value in the console or the API instead.",
+                    )
+                )
+            if refused:
+                return None, validation
 
         # Add warnings for SinasPackage with environment-specific resources
         if config.kind == "SinasPackage":
