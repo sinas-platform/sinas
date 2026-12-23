@@ -321,6 +321,63 @@ async def with_userinfo(doc: dict, claims: dict, access_token: Optional[str]) ->
     return _fill_missing(claims, info)
 
 
+async def with_access_token(doc: dict, claims: dict, access_token: Optional[str]) -> dict:
+    """Fill in claims that neither the ID token nor userinfo gave from the
+    access token, when it is a JWT this issuer signed for the same subject.
+
+    Some providers put organization or role claims only there (WorkOS
+    AuthKit: `org_id`, `roles`). It came straight from the token endpoint
+    in exchange for this sign-in's code; the signature, issuer, expiry and
+    subject are still checked. Its audience is not: an access token is
+    meant for an API, not for Sinas. An opaque token, or one that doesn't
+    verify, adds nothing and fails nothing (Entra ID's Graph tokens, for
+    one, can't be verified by anyone but Graph). The claims already there
+    always win."""
+    if not access_token or access_token.count(".") != 2:
+        return claims
+    try:
+        header = jwt.get_unverified_header(access_token)
+    except JWTError:
+        return claims
+    alg = header.get("alg")
+    if alg not in ID_TOKEN_ALGORITHMS:
+        return claims
+    kid = header.get("kid")
+    try:
+        key = _pick_key(await _jwks(doc["jwks_uri"]), kid, alg)
+        if key is None:
+            key = _pick_key(await _jwks(doc["jwks_uri"], refetch=True), kid, alg)
+    except SsoError:
+        # The key set couldn't be fetched again: the access token is optional.
+        logger.info("SSO: key set unavailable for the access token; not read")
+        return claims
+    if key is None:
+        logger.info("SSO: access token signed with a key the issuer doesn't publish; not read")
+        return claims
+    try:
+        extra = jwt.decode(
+            access_token,
+            key,
+            algorithms=[alg],
+            issuer=doc["issuer"],
+            options={
+                "verify_aud": False,
+                "verify_at_hash": False,
+                "leeway": CLOCK_SKEW_SECONDS,
+                "require_exp": True,
+                "require_iss": True,
+                "require_sub": True,
+            },
+        )
+    except JWTError as e:
+        logger.info(f"SSO: access token not read ({type(e).__name__})")
+        return claims
+    if extra.get("sub") != claims["sub"]:
+        logger.info("SSO: access token names another subject; not read")
+        return claims
+    return _fill_missing(claims, extra)
+
+
 def _fill_missing(claims: dict, extra: dict) -> dict:
     """`claims` with what only `extra` has added, at every depth: an ID
     token holding realm_access without roles still gets userinfo's
