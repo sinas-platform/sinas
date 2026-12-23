@@ -10,6 +10,7 @@ value shows up in no apply result, export or history; a reboot with the
 same environment changes nothing.
 """
 
+import asyncio
 import json
 import uuid
 
@@ -178,6 +179,72 @@ class TestStartupApply:
         monkeypatch.delenv(names["env"], raising=False)
         with pytest.raises(RuntimeError, match="Config application failed"):
             await apply_startup_config(db, config_file)
+
+
+class TestAllInOneStartup:
+    """In the all-in-one profile the startup apply runs in the API's
+    startup, awaited before any embedded service starts, so a failure stops
+    the process instead of being logged by the task supervisor while the API
+    serves without its config."""
+
+    @pytest.fixture
+    def startup(self, db, monkeypatch, config_file):
+        from contextlib import asynccontextmanager
+
+        from app.core import allinone
+        from app.scheduler import service as scheduler_service
+
+        monkeypatch.setattr(scheduler_service.settings, "config_file", config_file)
+        monkeypatch.setattr(scheduler_service.settings, "auto_apply_config", True)
+
+        @asynccontextmanager
+        async def session():
+            yield db
+
+        monkeypatch.setattr(scheduler_service, "AsyncSessionLocal", session)
+
+        # Embedded services replaced by stand-ins that record how they ran.
+        calls: list[tuple[str, dict]] = []
+
+        async def scheduler_run(stop_event, **kwargs):
+            calls.append(("scheduler", kwargs))
+
+        async def cdc_run(stop_event):
+            calls.append(("cdc", {}))
+
+        class _Worker:
+            async def async_run(self):
+                pass
+
+            async def close(self):
+                pass
+
+        monkeypatch.setattr(scheduler_service, "run", scheduler_run)
+        monkeypatch.setattr("app.cdc.service.run", cdc_run)
+        monkeypatch.setattr(allinone, "create_worker", lambda *a, **k: _Worker())
+        return allinone.AllInOneRuntime(), calls
+
+    async def test_a_failed_apply_stops_the_startup(self, admin_user, monkeypatch, names, startup):
+        runtime, calls = startup
+        monkeypatch.delenv(names["env"], raising=False)
+        with pytest.raises(RuntimeError, match="Config application failed"):
+            await runtime.start()
+        assert runtime._tasks == [] and runtime._workers == []
+        assert calls == []
+
+    async def test_applied_once_before_the_scheduler_starts(
+        self, db, admin_user, monkeypatch, names, startup
+    ):
+        runtime, calls = startup
+        monkeypatch.setenv(names["env"], VALUE)
+        await runtime.start()
+        try:
+            row = await _secret(db, names["secret"])
+            assert encryption_service.decrypt(row.encrypted_value) == VALUE
+            await asyncio.gather(*runtime._tasks)
+            assert ("scheduler", {"apply_config": False}) in calls
+        finally:
+            await runtime.stop()
 
 
 # --------------------------------------------------------------- every other channel

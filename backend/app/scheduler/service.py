@@ -274,12 +274,38 @@ async def apply_startup_config(db, config_file: str) -> ConfigApplyResponse:
     return result
 
 
-async def run(stop_event: asyncio.Event) -> None:
+async def apply_configured_startup_config() -> None:
+    """Apply CONFIG_FILE when AUTO_APPLY_CONFIG is on. Raises on any failure.
+
+    The scheduler runs it at the start of run(). The all-in-one profile runs
+    it in the API's startup instead, before the embedded scheduler task
+    exists: a failure there is fatal to the process, as it is to the
+    scheduler container in the full profile, instead of being logged by the
+    task supervisor while the API keeps serving without its config.
+    """
+    if not (settings.config_file and settings.auto_apply_config):
+        return
+    logger.info(f"🔧 AUTO_APPLY_CONFIG enabled, applying config from {settings.config_file}...")
+    async with AsyncSessionLocal() as db:
+        try:
+            await apply_startup_config(db, settings.config_file)
+        except FileNotFoundError:
+            logger.error(f"❌ Config file not found: {settings.config_file}")
+            raise
+        except Exception as e:
+            logger.error(f"❌ Failed to apply config: {e}", exc_info=True)
+            raise
+
+
+async def run(stop_event: asyncio.Event, *, apply_config: bool = True) -> None:
     """Scheduler service body: startup, run until stop_event, graceful stop.
 
     Factored out of main() so the all-in-one profile can run it as a task
     inside the API process. Owns everything except signal handling and the
     shared Redis client's lifecycle (the caller closes that).
+
+    apply_config=False skips the startup config apply, for a caller that
+    already ran apply_configured_startup_config() itself.
     """
     # --- Redis ---
     redis = await get_redis()
@@ -294,17 +320,8 @@ async def run(stop_event: asyncio.Event) -> None:
     log_runtime_problems("scheduler")
 
     # --- Declarative config apply ---
-    if settings.config_file and settings.auto_apply_config:
-        logger.info(f"🔧 AUTO_APPLY_CONFIG enabled, applying config from {settings.config_file}...")
-        async with AsyncSessionLocal() as db:
-            try:
-                await apply_startup_config(db, settings.config_file)
-            except FileNotFoundError:
-                logger.error(f"❌ Config file not found: {settings.config_file}")
-                raise
-            except Exception as e:
-                logger.error(f"❌ Failed to apply config: {e}", exc_info=True)
-                raise
+    if apply_config:
+        await apply_configured_startup_config()
 
     # --- Built-in database (sinas_data) ---
     await _initialize_builtin_database()

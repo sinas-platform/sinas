@@ -66,7 +66,7 @@ CONFIG_FILE=config/production.yaml
 AUTO_APPLY_CONFIG=true
 ```
 
-The scheduler applies the file once each time it starts (in the all-in-one profile, the one Sinas process does). An invalid config, or one that fails to apply, is logged and stops the boot. Applying an unchanged file again changes nothing. On Kubernetes, the chart's `config:` value does this for you ([Startup config](/getting-started/kubernetes#startup-config)).
+The scheduler applies the file once each time it starts (in the all-in-one profile, the one Sinas process does). An invalid config, or one that fails to apply, is logged and stops the boot: the scheduler exits, or in the all-in-one profile Sinas exits before it serves a request. It never runs without its config. Applying an unchanged file again changes nothing. On Kubernetes, the chart's `config:` value does this for you ([Startup config](/getting-started/kubernetes#startup-config)).
 
 This apply is the only one that reads a secret's `valueFromEnv`, so a deployment can declare what needs a credential (an [identity provider](/admin/sso#as-code-with-no-secret-in-the-file), a connector) with no value in the file:
 
