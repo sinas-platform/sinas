@@ -320,6 +320,14 @@ class Settings(BaseSettings):
     queue_pipeline_concurrency: int = 50
     pipeline_job_timeout: int = 1800  # hard ceiling for one queued run (incl. agent steps)
     pipeline_run_retention_days: int = 30  # pipeline_runs rows older than this are pruned
+    # forEach steps (run a connector/function step once per item of a list).
+    # maxItems / concurrency above these caps are refused at save and apply.
+    pipeline_foreach_max_items: int = 1000
+    pipeline_foreach_default_concurrency: int = 5
+    pipeline_foreach_max_concurrency: int = 20
+    # The collected output array; a step whose output grows past this fails
+    # (it is never truncated: a cut array is a wrong array).
+    pipeline_foreach_max_output_bytes: int = 10 * 1024 * 1024
 
     # GET /chats without limit or cursor returns at most this many chats;
     # past it the response is truncated (X-Truncated: true) and carries the

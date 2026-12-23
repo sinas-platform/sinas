@@ -26,7 +26,7 @@ pipelines:
           userId: me
         cursor:
           param: startHistoryId    # cursor injected here
-          path: body.historyId     # new high-water mark read here
+          path: steps.fetch.output.body.historyId   # new high-water mark read here
         retry: { maxAttempts: 3, backoff: exponential }
 
       - name: extract
@@ -56,6 +56,9 @@ pipelines:
 | `agent` | An agent with a fresh chat; the JSON reply is validated against the agent's `outputSchema` | Parsed structured output (or raw text without a schema) |
 | `query` | A saved query | `{rows, rowCount, affectedRows}` |
 | `load` | Idempotent JSONB upsert into a database connection | `{upserted, table}` |
+
+`connector` and `function` steps can also run once per item of a list; see
+[forEach](#foreach-one-call-per-item).
 
 ## Run input
 
@@ -133,11 +136,170 @@ pipeline is saved. The mapping layer is for projection and selection — real
 computation (format conversion, embeddings, MIME building) belongs in a
 `function` step.
 
+## forEach: one call per item
+
+A `connector` or `function` step can run once per item of a list with
+`forEach`. The typical use is a "list" operation that returns ids, followed by
+a "get" for each id:
+
+```yaml
+- name: messages
+  type: connector
+  connector: mail/mail-api
+  operation: get-message
+  forEach:
+    items.$: steps.history.output.body.history[].messagesAdded[].message.id
+    maxItems: 200        # required; at most PIPELINE_FOREACH_MAX_ITEMS
+    concurrency: 5       # optional; default PIPELINE_FOREACH_DEFAULT_CONCURRENCY
+    distinct: true       # optional; drop repeated items (keeps the first)
+    onItemError: skip    # optional; fail (default) | skip
+  input:
+    id.$: item           # the current item
+    format: full
+```
+
+| Key | Meaning |
+|---|---|
+| `items.$` | JMESPath for the list. `null` counts as an empty list; anything else that isn't an array fails the step. |
+| `maxItems` | Required. A list longer than this fails the step (see [Paging](#paging-a-backlog)). With `distinct`, the count after dropping repeats is what counts. |
+| `concurrency` | How many items run at once. |
+| `distinct` | Drop repeated items before running. Items are compared by value. |
+| `onItemError` | `fail`: the first item that still fails after its retries fails the step, and items still running are cancelled. `skip`: failed items are left out of the output and counted in the step summary. |
+
+**Per-item input.** The step's `input` (or `input.$`) is evaluated once per
+item, against the run context plus `item` (the current item) and `index` (its
+position in the list, from 0). `item` and `index` exist only inside a
+`forEach` step; using them anywhere else is refused when the pipeline is saved.
+
+**Output.** The step's output is an array of the per-item results, in the
+order of the input list: for a connector step, one `{statusCode, body,
+elapsedMs}` per item; for a function step, each return value. Later steps
+read it as `steps.<name>.output`, for example
+`steps.messages.output[].body`. If the array grows past
+`PIPELINE_FOREACH_MAX_OUTPUT_BYTES`, the step fails. It is never truncated,
+because a cut array is a wrong array.
+
+**Retries, auth and limits** work per item, as for a single step: the step's
+`retry` applies to each item separately, each connector call uses the run
+user's credentials (their OAuth token in a `perUser` pipeline), and the
+connector's own limits count each item.
+
+**What is recorded.** The step summary in the run record has counts and
+codes only: `itemCount`, `distinctCount`, `succeededCount`, `skippedCount`,
+`concurrency`, `durationMs`, and, when items failed, `errorCodes` (e.g.
+`{"http_status": 2}`) and `statusCodes` (e.g. `{"404": 2}`). Item inputs,
+outputs and response bodies are never recorded, and a failed item's error
+names its code and status only, without the body summary a single connector
+step's error carries. Two things to keep in mind:
+
+- A **function** step still stores each item's output in its execution record
+  (`executions.output_data`), as every function call does. Use a connector
+  step when content must stay out of Sinas.
+- The run's **output** is stored. If a `forEach` step is the last step and the
+  pipeline has no `output` mapping, its whole array becomes the stored run
+  output. Map the output to a summary instead, e.g.
+  `output.$: "{messages: length(steps.messages.output)}"`.
+
+`forEach` is not available on `agent`, `query` or `load` steps (`load`
+already takes an array), can't be nested, and can't be combined with `cursor`
+on the same step: put the cursor on the list step.
+
+### Example: mail sync, per user
+
+Each connected user's run reads new mail since their cursor, fetches every
+new message, and hands the batch to a downstream service in one call. The
+run's output is just a count.
+
+```yaml
+pipelines:
+  - namespace: mail
+    name: sync
+    perUser:
+      connector: mail/mail-api
+    output.$: "{messages: length(steps.messages.output)}"
+    steps:
+      - name: profile                 # the starting point for a user's first run
+        type: connector
+        connector: mail/mail-api
+        operation: get-profile
+
+      - name: history
+        type: connector
+        connector: mail/mail-api
+        operation: list-history
+        input:
+          maxResults: 200             # page size: at most forEach.maxItems
+        cursor:
+          param: startHistoryId
+          initial.$: steps.profile.output.body.historyId
+          # The last record fetched, not the response's top-level historyId.
+          path: steps.history.output.body.history[-1].id
+
+      - name: messages
+        type: connector
+        connector: mail/mail-api
+        operation: get-message
+        forEach:
+          items.$: steps.history.output.body.history[].messagesAdded[].message.id
+          maxItems: 200
+          concurrency: 5
+          distinct: true              # history repeats ids
+          onItemError: skip           # a message deleted since listing is a 404
+        input:
+          id.$: item
+          format: full
+        retry: { maxAttempts: 3, backoff: exponential }
+
+      - name: ingest
+        type: connector
+        connector: downstream/ingest-api
+        operation: ingest-batch
+        input:
+          messages.$: steps.messages.output[].body
+```
+
+### Paging a backlog
+
+A list longer than `maxItems` fails the step: the whole list can't be
+handled, and handling part of it would lose the rest. That failure doesn't fix
+itself. The cursor stays where it was, so the next run fetches the same list
+(or a longer one) and fails again until someone steps in. A backlog drains
+over several runs only when the list step is paged:
+
+- its page size is at most `maxItems` (`maxResults: 200` above), and
+- the cursor is taken from the **last item fetched**, not from the source's
+  newest position: `steps.history.output.body.history[-1].id`, not the
+  response's top-level `body.historyId`. Taking the newest position would skip everything past the
+  first page.
+
+Each run then handles one page and moves the cursor to its end; the next run
+picks up from there. An empty page leaves the cursor unchanged.
+
+### Limits
+
+Set by the operator (env vars, or `pipelines.forEach` in the Helm values).
+`maxItems` and `concurrency` above the caps are refused when the pipeline is
+saved or applied.
+
+| Setting | Default |
+|---|---|
+| `PIPELINE_FOREACH_MAX_ITEMS` | 1000 |
+| `PIPELINE_FOREACH_DEFAULT_CONCURRENCY` | 5 |
+| `PIPELINE_FOREACH_MAX_CONCURRENCY` | 20 |
+| `PIPELINE_FOREACH_MAX_OUTPUT_BYTES` | 10485760 (10 MB) |
+
+A `forEach` step can take a while (items × latency ÷ concurrency). It runs
+within the run's time limit: `syncTimeoutSeconds` for sync and tool runs, and
+the worker's job timeout for queued runs.
+
 ## Cursors and delivery semantics
 
 A step may declare `cursor: {param, path, initial?}`. The committed cursor is
-injected into the step's input and the new high-water mark is read from its
-output — but it **commits only when the whole run succeeds**. Failed runs hold
+injected into the step's input as `param`, and the new high-water mark is
+read with `path` right after the step succeeds. `path` (like `initial.$`) is
+evaluated against the run context, so it names the step:
+`steps.<name>.output.body.…`. The cursor **commits only when the whole run
+succeeds**. Failed runs hold
 the cursor, so the next firing re-reads from the same position: **at-least-once
 delivery**. This is safe because `load` steps are idempotent upserts; agent
 steps should tolerate occasional duplicate runs. An empty poll (cursor path
@@ -199,7 +361,9 @@ tool latency is acceptable.
 
 ## Failure semantics
 
-- Per-step `retry: {maxAttempts, backoff}` (agent steps are never auto-retried).
+- Per-step `retry: {maxAttempts, backoff}` (agent steps are never auto-retried;
+  `forEach` steps retry each item separately). Connector timeouts and
+  network errors count as step failures, so `retry` applies to them.
 - The first step to exhaust retries fails the run; later steps are skipped and
   the cursor is held.
 - The run record stores the input, per-step summaries (with linked execution or

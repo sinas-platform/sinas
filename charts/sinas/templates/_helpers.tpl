@@ -210,6 +210,24 @@ mints a one-time setup link with `python -m app.cli setup-link` (see NOTES.txt).
   value: {{ .Values.features.codeExecution | quote }}
 - name: BUILTIN_DATABASE_ENABLED
   value: {{ .Values.features.builtinDatabase | quote }}
+{{- /* Paren-safe for `--reuse-values` from a release without `pipelines`. */}}
+{{- $forEach := ((.Values.pipelines).forEach) | default dict }}
+{{- with $forEach.maxItems }}
+- name: PIPELINE_FOREACH_MAX_ITEMS
+  value: {{ . | int64 | quote }}
+{{- end }}
+{{- with $forEach.defaultConcurrency }}
+- name: PIPELINE_FOREACH_DEFAULT_CONCURRENCY
+  value: {{ . | int64 | quote }}
+{{- end }}
+{{- with $forEach.maxConcurrency }}
+- name: PIPELINE_FOREACH_MAX_CONCURRENCY
+  value: {{ . | int64 | quote }}
+{{- end }}
+{{- with $forEach.maxOutputBytes }}
+- name: PIPELINE_FOREACH_MAX_OUTPUT_BYTES
+  value: {{ . | int64 | quote }}
+{{- end }}
 {{- with (.Values.jwt).algorithm }}
 - name: JWT_ALGORITHM
   value: {{ . | quote }}
