@@ -207,3 +207,30 @@ test('server errors land on the fields they name', () => {
   assert.deepEqual(own.byField, {});
   assert.equal(own.general.length, 1);
 });
+
+test('a field the package locked later: found, and removable on its own', () => {
+  const draft = m.draftFromOperations(OPS, 'Ours');
+  const { operations } = m.operationsFromDraft(draft);
+  assert.deepEqual(m.lockedInUse(operations, ['model', 'systemPrompt', 'maxTokens']), ['systemPrompt', 'model']);
+  assert.deepEqual(m.lockedInUse(operations, []), []);
+  assert.deepEqual(m.lockedInUse(operations, undefined), []);
+
+  let cleared = m.clearField(draft, 'model');
+  cleared = m.clearField(cleared, 'system_prompt');
+  const after = m.operationsFromDraft(cleared).operations;
+  assert.equal(after.model, undefined);
+  assert.equal(after.system_prompt, undefined);
+  assert.deepEqual(m.lockedInUse(after, ['model', 'systemPrompt', 'maxTokens']), []);
+  // Everything else stays as it was.
+  const { model, system_prompt, ...rest } = operations;
+  assert.deepEqual(after, rest);
+  assert.equal(cleared.description, 'Ours');
+
+  // Each kind of field clears.
+  for (const name of ['enabledConnectors', 'systemTools', 'toolApprovals', 'temperature']) {
+    const field = m.overlayField(name).field;
+    assert.ok(field in operations, name);
+    assert.equal(field in m.operationsFromDraft(m.clearField(draft, name)).operations, false, name);
+  }
+  assert.equal(m.clearField(draft, 'nope'), draft);
+});
