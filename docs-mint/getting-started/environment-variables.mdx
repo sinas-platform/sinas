@@ -23,6 +23,7 @@ description: "All configuration options"
 | `PASSWORD_RESET_TOKEN_TTL_HOURS` | `24` | How long a setup or password-reset link stays valid. Links are single use either way. |
 | `TOKEN_EXCHANGE_DEFAULT_ROLE` | `GuestUsers` | Role assigned to users auto-provisioned via `POST /auth/token/exchange`. See [Token Exchange](/platform/authentication#token-exchange-bring-your-own-auth). |
 | `OAUTH_BIND_BROWSER_SESSION` | `true` | Bind connector OAuth (authorization-code) flows to the browser that started them via an HttpOnly nonce cookie — prevents account-linking CSRF. Set `false` only for split-origin local dev (console and API on different ports); keep `true` in production. |
+| `CONNECTOR_OAUTH_ALLOWED_ORIGINS` | _(none)_ | Comma-separated origins (`https://app.example.com`, no paths or wildcards) of your own apps allowed to connect people's connector accounts through `oauth/start`. The flow's completion code is sent to these origins only. The console's origin is always allowed. See [Connecting accounts from your own app](/build-resources/connectors#connecting-accounts-from-your-own-app). |
 | `JWT_ALGORITHM` | `HS256` | Access-token signing. `RS256` signs with an RSA keypair and publishes it at `/.well-known/jwks.json` so external services can verify tokens offline. See [Verifying Sinas Tokens](/platform/verifying-tokens). |
 | `JWT_ISSUER` | instance URL | `iss` claim on RS256 access tokens. |
 | `JWT_AUDIENCE` | `sinas` | `aud` claim on RS256 access tokens. |

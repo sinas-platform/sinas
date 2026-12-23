@@ -12,6 +12,36 @@ VALID_AUTH_MODES = {"otp", "password", "password+otp"}
 VALID_SSL_MODES = {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
 
 
+def normalize_origin(value: Optional[str], *, strip_path: bool = False) -> Optional[str]:
+    """Return 'scheme://host[:port]' (lowercased, default port dropped) or None.
+
+    Strict by default: anything beyond an origin (a path other than "/", a query, a
+    fragment, credentials) makes it invalid, so an allowlist entry or a requested origin
+    can't smuggle in more than it appears to. `strip_path=True` instead takes the origin
+    of a full URL (e.g. the console URL).
+    """
+    from urllib.parse import urlsplit
+
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        parts = urlsplit(value.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if scheme not in ("http", "https") or not host or parts.username or parts.password:
+        return None
+    if not strip_path and (parts.path not in ("", "/") or parts.query or parts.fragment):
+        return None
+    if port is None or (scheme, port) in (("http", 80), ("https", 443)):
+        netloc = host if ":" not in host else f"[{host}]"
+    else:
+        netloc = f"{host}:{port}" if ":" not in host else f"[{host}]:{port}"
+    return f"{scheme}://{netloc}"
+
+
 class Settings(BaseSettings):
     # Database - can be set as full URL or individual components
     database_url: Optional[str] = None
@@ -795,6 +825,22 @@ class Settings(BaseSettings):
     # API run on different origins (e.g. console :51245 + API :8000) so the cookie can't
     # round-trip — disabling it there just removes the extra CSRF check for local testing.
     oauth_bind_browser_session: bool = True
+
+    # Origins (comma-separated, "scheme://host[:port]") of external apps allowed to run the
+    # per-user connector OAuth flow through POST /connectors/{ns}/{name}/oauth/start. The
+    # flow's result (a single-use completion code) is postMessaged only to the origin named
+    # at start, which must be listed here. The console's own origin is always allowed.
+    # No wildcards: every origin listed can receive completion codes for its users.
+    connector_oauth_allowed_origins: str = ""
+
+    @property
+    def connector_oauth_allowed_origin_set(self) -> set[str]:
+        """Normalized allowlist for the external connector OAuth flow, console included."""
+        allowed = {normalize_origin(self.public_console_url, strip_path=True)}
+        for raw in (self.connector_oauth_allowed_origins or "").split(","):
+            allowed.add(normalize_origin(raw))
+        allowed.discard(None)
+        return allowed
 
     @property
     def public_base_url(self) -> str:

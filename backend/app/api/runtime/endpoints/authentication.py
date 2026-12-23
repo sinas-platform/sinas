@@ -688,20 +688,37 @@ async def check_permissions(
     return PermissionCheckResponse(result=result, logic=check_request.logic, checks=checks)
 
 
-def _oauth_result_page(ok: bool, message: str) -> HTMLResponse:
+def _oauth_result_page(
+    ok: bool,
+    message: str,
+    *,
+    target_origin: Optional[str] = None,
+    completion_code: Optional[str] = None,
+) -> HTMLResponse:
     """Render a tiny page that notifies the opener window and closes itself.
 
-    The connector OAuth flow is opened in a popup; this signals the console (via
-    postMessage) whether the connection succeeded, then closes. No secrets are sent.
-    The message is targeted at the console's own origin (not "*") so it can't be read by
-    an unrelated opener, and the console-side listener validates event.origin in turn.
+    The connector OAuth flow is opened in a popup; this signals the opener (via
+    postMessage) whether the connection succeeded, then closes.
+
+    Console flows (no `target_origin`): the message is just a status flag, no secret, and
+    the console and API can be on different origins in local dev, so it is posted to "*".
+    Spoofing is prevented on the RECEIVER side: the console validates event.origin against
+    the API origin before trusting the message (see ConnectorEditor's message listener).
+
+    External-app flows pass the app's allowlisted `target_origin` and, on success, the
+    single-use `completion_code`. That message is posted to exactly that origin, so the
+    browser delivers it only if the opener is a page of that origin.
     """
     status_word = "success" if ok else "error"
     safe = html_lib.escape(message)
-    # The message carries no secret (just a status flag), and the console/API can be on
-    # different origins in local dev, so we post to "*". Spoofing is prevented on the
-    # RECEIVER side: the console validates event.origin against the API origin before
-    # trusting the message (see ConnectorEditor's message listener).
+    data: dict = {"type": "connector-oauth", "status": status_word}
+    if completion_code:
+        data["completion_code"] = completion_code
+
+    def _js(value) -> str:
+        # JSON is a JS literal; escape "<" so no value can close the <script> element.
+        return json.dumps(value).replace("<", "\\u003c")
+
     html = f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Connector authorization</title></head>
 <body style="font-family:system-ui;background:#0d0d0d;color:#e5e5e5;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">
@@ -711,11 +728,59 @@ def _oauth_result_page(ok: bool, message: str) -> HTMLResponse:
 </div>
 <script>
   try {{ window.opener && window.opener.postMessage(
-    {{ type: "connector-oauth", status: "{status_word}" }}, "*"); }} catch (e) {{}}
+    {_js(data)}, {_js(target_origin or "*")}); }} catch (e) {{}}
   setTimeout(function () {{ window.close(); }}, 1200);
 </script>
 </body></html>"""
-    return HTMLResponse(content=html, status_code=200 if ok else 400)
+    resp = HTMLResponse(content=html, status_code=200 if ok else 400)
+    # The page may carry a completion code: keep it out of caches and referrers.
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
+@router.get("/connectors/oauth/start", include_in_schema=False)
+async def connector_oauth_start(
+    request: Request,
+    ticket: str = Query(default=""),
+    db: AsyncSession = Depends(get_db),
+):
+    """Public browser hop for app-started connector OAuth flows.
+
+    The app's server got this URL from the authenticated POST
+    /api/v1/connectors/{ns}/{name}/oauth/start; its page opens it in a popup. Consuming the
+    single-use ticket here, on the Sinas host, is what lets Sinas set the browser-binding
+    cookie the callback requires, just as /oauth/authorize does for the console.
+    """
+    from fastapi.responses import RedirectResponse
+
+    from app.core.oauth_state import begin_flow, consume_start_ticket, set_bind_cookie
+    from app.models.connector import Connector
+
+    ctx = await consume_start_ticket(ticket)
+    if ctx is None:
+        return _oauth_result_page(False, "This sign-in link has expired or was already used.")
+    origin = ctx["origin"]
+    # Re-check: the allowlist may have shrunk since the ticket was minted.
+    if origin not in settings.connector_oauth_allowed_origin_set:
+        return _oauth_result_page(False, "This app is not allowed to connect accounts.")
+
+    connector = await Connector.get_by_name(db, ctx["namespace"], ctx["name"])
+    if connector is None or (connector.auth or {}).get("type") != "oauth2_authorization_code":
+        return _oauth_result_page(
+            False, "Connector is no longer configured for OAuth.", target_origin=origin
+        )
+
+    url, browser_nonce = await begin_flow(connector, user_id=ctx["user_id"], origin=origin)
+    if not url:
+        return _oauth_result_page(
+            False, "Connector OAuth configuration is incomplete.", target_origin=origin
+        )
+    resp = RedirectResponse(url, status_code=status.HTTP_302_FOUND)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    set_bind_cookie(resp, browser_nonce, secure=request.url.scheme == "https")
+    return resp
 
 
 @router.get("/connectors/oauth/callback", include_in_schema=False)
@@ -742,6 +807,8 @@ async def connector_oauth_callback(
     ctx = await consume_state(state)
     if ctx is None:
         return _oauth_result_page(False, "This authorization link has expired or was already used.")
+    # App-started flows (see /connectors/oauth/start) report to the app's origin only.
+    origin = ctx.get("origin") if ctx.get("external") else None
 
     # Browser-binding check: the flow must be completed by the same browser that started
     # it. The nonce was set as an HttpOnly cookie by the authenticated begin endpoint;
@@ -757,6 +824,7 @@ async def connector_oauth_callback(
             False,
             "This authorization could not be verified for your session. "
             "Please start the connection again from the connector page.",
+            target_origin=origin,
         )
         resp.delete_cookie(BIND_COOKIE_NAME, path="/")
         return resp
@@ -767,11 +835,20 @@ async def connector_oauth_callback(
         )
 
     if not code:
-        return _oauth_result_page(False, "No authorization code was returned by the provider.")
+        return _oauth_result_page(
+            False, "No authorization code was returned by the provider.", target_origin=origin
+        )
 
     connector = await Connector.get_by_name(db, ctx["namespace"], ctx["name"])
     if connector is None or (connector.auth or {}).get("type") != "oauth2_authorization_code":
-        return _oauth_result_page(False, "Connector is no longer configured for OAuth.")
+        return _oauth_result_page(
+            False, "Connector is no longer configured for OAuth.", target_origin=origin
+        )
+
+    if origin:
+        result = await _park_external_token(db, connector, ctx, code, origin)
+        result.delete_cookie(BIND_COOKIE_NAME, path="/")
+        return result
 
     ok = await connector_service.exchange_authorization_code(
         db=db, connector=connector, user_id=ctx["user_id"], code=code, code_verifier=ctx["code_verifier"],
@@ -789,3 +866,39 @@ async def connector_oauth_callback(
     )
     result.delete_cookie(BIND_COOKIE_NAME, path="/")
     return result
+
+
+async def _park_external_token(db: AsyncSession, connector, ctx: dict, code: str, origin: str):
+    """Exchange the code for an app-started flow, but don't make the token live.
+
+    The token is parked, encrypted, under a single-use completion code that only the
+    initiating user can redeem (POST /connectors/{ns}/{name}/oauth/complete), and the
+    code is postMessaged to the app's origin alone. Until that redemption nothing is
+    stored, so a victim lured into finishing an attacker's flow links nothing.
+    """
+    from app.core.encryption import encryption_service
+    from app.core.oauth_state import store_pending_completion
+    from app.services.connector_service import connector_service, oauth_identity
+
+    payload = await connector_service.fetch_authorization_code_tokens(
+        db, connector, ctx["user_id"], code, ctx["code_verifier"]
+    )
+    if payload is None:
+        return _oauth_result_page(
+            False, "Failed to exchange the authorization code for a token.", target_origin=origin
+        )
+    completion_code = await store_pending_completion(
+        user_id=ctx["user_id"],
+        connector_id=str(connector.id),
+        namespace=connector.namespace,
+        name=connector.name,
+        origin=origin,
+        encrypted_token_payload=encryption_service.encrypt(json.dumps(payload)),
+        oauth_identity=list(oauth_identity(connector.auth)),
+    )
+    return _oauth_result_page(
+        True,
+        f"Authorized {connector.namespace}/{connector.name}. Returning to the app.",
+        target_origin=origin,
+        completion_code=completion_code,
+    )
