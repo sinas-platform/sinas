@@ -514,6 +514,19 @@ async def test_skip_leaves_failed_items_out(db, test_user, runner_env, fake_conn
     assert BODY_SECRET not in json.dumps(row.steps)
 
 
+async def test_each_result_carries_its_index(db, test_user, runner_env, fake_connector):
+    """`index` is the position in the list the step ran over (after distinct),
+    so results still line up with that list when failed items are skipped."""
+    fake_connector.handler = _failing_handler(["a", "b", "a", "c", "d"], {"b"})
+    outcome, row = await _run(
+        db, test_user, [_list_step(), _messages_step(distinct=True, onItemError="skip")]
+    )
+    assert outcome["status"] == "succeeded", outcome["error"]
+    # Ran over [a, b, c, d]; b (index 1) failed and was skipped.
+    assert [(r["index"], r["body"]["id"]) for r in outcome["output"]] == [(0, "a"), (2, "c"), (3, "d")]
+    assert set(outcome["output"][0]) == {"index", "statusCode", "body", "elapsedMs"}
+
+
 async def test_skip_still_respects_allow_statuses(db, test_user, runner_env, fake_connector):
     fake_connector.handler = _failing_handler(["a", "b"], {"b"})
     step = _messages_step(onItemError="skip")
@@ -695,7 +708,10 @@ async def test_function_foreach(db, test_user, runner_env, monkeypatch):
         user_id=str(test_user.id), user_token=USER_TOKEN, sync=True,
     )
     assert outcome["status"] == "succeeded", outcome["error"]
-    assert outcome["output"] == [{"double": 0}, {"double": 4}]
+    assert outcome["output"] == [
+        {"index": 0, "output": {"double": 0}},
+        {"index": 2, "output": {"double": 4}},
+    ]
     assert sorted(c["input_data"]["i"] for c in calls) == [0, 1, 2]
     assert len({c["execution_id"] for c in calls}) == 3
     summary = outcome["steps"][0]

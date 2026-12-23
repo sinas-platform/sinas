@@ -172,10 +172,15 @@ position in the list, from 0). `item` and `index` exist only inside a
 `forEach` step; using them anywhere else is refused when the pipeline is saved.
 
 **Output.** The step's output is an array of the per-item results, in the
-order of the input list: for a connector step, one `{statusCode, body,
-elapsedMs}` per item; for a function step, each return value. Later steps
-read it as `steps.<name>.output`, for example
-`steps.messages.output[].body`. If the array grows past
+order of the input list: for a connector step, one `{index, statusCode, body,
+elapsedMs}` per item; for a function step, one `{index, output}` with the
+function's return value in `output`. Later steps read it as
+`steps.<name>.output`, for example `steps.messages.output[].body`.
+
+`index` is the item's position in the list the step ran over (after
+`distinct`), the same `index` its input saw. Use it to line results up with
+that list: with `onItemError: skip`, a skipped item leaves a gap, so the
+array's own positions no longer match the list's. If the array grows past
 `PIPELINE_FOREACH_MAX_OUTPUT_BYTES`, the step fails. It is never truncated,
 because a cut array is a wrong array.
 

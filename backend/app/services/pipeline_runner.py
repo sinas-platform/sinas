@@ -421,7 +421,7 @@ async def _execute_foreach_step(
 
     `run_item(step_input)` executes the step for one resolved input. Each item
     gets the step's `retry` separately. Returns the per-item results in input
-    order (skipped items left out). The summary gets counts and error codes
+    order (skipped items left out), each with its `index`. The summary gets counts and error codes
     only: item inputs, outputs and error messages are never recorded, since
     they carry the content this step exists to keep out of Sinas.
     """
@@ -507,6 +507,12 @@ async def _execute_foreach_step(
                 status_code=e.status_code,
             )) from None
 
+        # Each element carries its item's position (after distinct), so later
+        # steps can line results up with the list even when items were skipped.
+        if step["type"] == "connector":
+            result = {"index": index, **result}
+        else:  # a function may return any value
+            result = {"index": index, "output": result}
         size = len(json.dumps(result, default=str).encode()) + 1
         output_bytes += size
         if output_bytes > max_bytes:
