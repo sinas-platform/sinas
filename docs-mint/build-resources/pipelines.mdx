@@ -295,8 +295,10 @@ saved or applied.
 
 A `forEach` step can take a while (items × latency ÷ concurrency). It runs
 within the run's time limit: `syncTimeoutSeconds` for sync and tool runs, and
-the worker's job timeout for queued runs. If the run times out, function items already
-running finish on their own, as a single function step's job does.
+the worker's job timeout for queued runs. If the run times out, or a function item's wait
+times out, that item's job is cancelled: a job still in the queue never
+starts, and one already running finishes on its own (a running function
+can't be stopped).
 
 ## Cursors and delivery semantics
 

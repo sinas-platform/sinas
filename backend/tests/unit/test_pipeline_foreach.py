@@ -641,6 +641,79 @@ async def test_function_fail_waits_for_running_items_and_starts_no_more(
     assert sorted(finished) == [0, 2]         # the running ones were waited for
 
 
+async def test_function_item_that_times_out_cancels_its_job(db, test_user, runner_env, monkeypatch):
+    from app.services import queue_service as qs
+
+    cancelled: list[str] = []
+    ids: dict[int, str] = {}
+
+    async def enqueue_and_wait(**kw):
+        ids[kw["input_data"]["n"]] = kw["execution_id"]
+        if kw["input_data"]["n"] == 1:
+            raise TimeoutError("waited too long")
+        return kw["input_data"]["n"]
+
+    async def cancel_job(job_id):
+        cancelled.append(job_id)
+
+    monkeypatch.setattr(qs.queue_service, "enqueue_and_wait", enqueue_and_wait)
+    monkeypatch.setattr(qs.queue_service, "cancel_job", cancel_job)
+    step = {
+        "name": "each", "type": "function", "function": "ns/f",
+        "forEach": {"items.$": "input.numbers", "maxItems": 10, "onItemError": "skip"},
+        "input": {"n.$": "item"},
+    }
+    pipeline = Pipeline(user_id=test_user.id, namespace="fe", name=f"c-{uuid.uuid4().hex[:6]}",
+                        steps=[step], concurrency="parallel")
+    db.add(pipeline)
+    await db.flush()
+    outcome = await pr.run_pipeline(
+        str(pipeline.id), {"numbers": [0, 1, 2]}, trigger_type="MANUAL", trigger_id="t",
+        user_id=str(test_user.id), user_token=USER_TOKEN, sync=True,
+    )
+    assert outcome["status"] == "succeeded", outcome["error"]
+    assert outcome["steps"][0]["errorCodes"] == {"timeout": 1}
+    assert cancelled == [ids[1]]  # only the item whose wait timed out
+
+
+async def test_cancelled_run_cancels_its_function_items_jobs(db, test_user, runner_env, monkeypatch):
+    from app.services import queue_service as qs
+
+    cancelled: list[str] = []
+    waiting: dict[str, asyncio.Event] = {}
+    both_waiting = asyncio.Event()
+
+    async def enqueue_and_wait(**kw):
+        waiting[kw["execution_id"]] = asyncio.Event()
+        if len(waiting) == 2:
+            both_waiting.set()
+        await asyncio.sleep(30)
+
+    async def cancel_job(job_id):
+        cancelled.append(job_id)
+
+    monkeypatch.setattr(qs.queue_service, "enqueue_and_wait", enqueue_and_wait)
+    monkeypatch.setattr(qs.queue_service, "cancel_job", cancel_job)
+    step = {
+        "name": "each", "type": "function", "function": "ns/f",
+        "forEach": {"items.$": "input.numbers", "maxItems": 10, "concurrency": 2},
+        "input": {"n.$": "item"},
+    }
+    pipeline = Pipeline(user_id=test_user.id, namespace="fe", name=f"k-{uuid.uuid4().hex[:6]}",
+                        steps=[step], concurrency="parallel")
+    db.add(pipeline)
+    await db.flush()
+    task = asyncio.create_task(pr.run_pipeline(
+        str(pipeline.id), {"numbers": [0, 1, 2, 3]}, trigger_type="MANUAL", trigger_id="t",
+        user_id=str(test_user.id), user_token=USER_TOKEN, sync=True,
+    ))
+    await asyncio.wait_for(both_waiting.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert sorted(cancelled) == sorted(waiting)  # both in-flight jobs, none other
+
+
 async def test_single_connector_step_error_keeps_its_body_summary(db, test_user, runner_env, fake_connector):
     """Unchanged for steps without forEach."""
     async def handler(op, params, n):

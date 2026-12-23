@@ -184,12 +184,27 @@ async def _execute_connector_step(
 async def _execute_function_step(
     step: dict[str, Any], step_input: Any, *,
     user_id: str, run_id: str, depth: int, summary: dict[str, Any],
+    cancel_on_abort: bool = False,
 ) -> Any:
+    """Run the function as a queued job and wait for its result.
+
+    `cancel_on_abort` (forEach items): when the wait ends without a result
+    (it timed out, or the run was cancelled), cancel the job so that, if it
+    is still queued, it never starts. A job that already runs can't be
+    stopped; it finishes on its own.
+    """
     from app.services.queue_service import queue_service
 
     namespace, name = _split_ref(step["function"])
     execution_id = str(uuid.uuid4())
     summary["executionId"] = execution_id
+
+    async def _cancel_job() -> None:
+        try:
+            await queue_service.cancel_job(execution_id)
+        except Exception:  # best effort: not found, Redis down
+            logger.warning(f"Could not cancel function job {execution_id}", exc_info=True)
+
     try:
         return await queue_service.enqueue_and_wait(
             function_namespace=namespace,
@@ -201,7 +216,14 @@ async def _execute_function_step(
             user_id=user_id,
             depth=depth,
         )
+    except asyncio.CancelledError:
+        if cancel_on_abort:
+            # Shielded: a second cancel of this task must not skip it.
+            await asyncio.shield(_cancel_job())
+        raise
     except TimeoutError as e:
+        if cancel_on_abort:
+            await _cancel_job()
         raise StepError(f"Function {namespace}/{name} timed out: {e}", code="timeout")
     except Exception as e:
         raise StepError(f"Function {namespace}/{name} failed: {e}", code="function_error")
@@ -430,7 +452,8 @@ async def _execute_foreach_step(
     start. Connector items still in flight are cancelled. Function items are
     waited for instead: a queued function job can't be stopped once it runs,
     so the step only reports failure once none of its functions are still
-    changing data.
+    changing data. A function item whose wait ends early (timeout, or the run
+    is cancelled) cancels its job, so a job still queued never starts.
     """
     cfg = step["forEach"]
     try:
@@ -909,7 +932,7 @@ async def run_pipeline(
                         # Item execution ids aren't recorded: counts only.
                         return await _execute_function_step(
                             _step, item_input, user_id=user_id, run_id=run_id,
-                            depth=exec_depth, summary={},
+                            depth=exec_depth, summary={}, cancel_on_abort=True,
                         )
                 try:
                     result = await _execute_foreach_step(

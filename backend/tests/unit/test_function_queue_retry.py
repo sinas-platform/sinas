@@ -659,6 +659,23 @@ class TestCancelledWhileWaiting:
         assert status["status"] == "cancelled"
 
 
+    async def test_a_job_cancelled_before_it_started_never_runs(self, db, test_user, use_test_db, sandbox):
+        """queue_service.cancel_job on a job still in the queue (e.g. a pipeline
+        forEach that stopped waiting for it): its first run drops it."""
+        from app.queue import worker
+
+        fn = await _function(db, test_user)
+        row = await _pending_row(db, test_user, fn)
+        fake = sandbox(ExecutionResult.failed("should not run"))
+        redis = _FakeRedis()
+        redis.store[f"{JOB_STATUS_PREFIX}{row.execution_id}"] = json.dumps(
+            {"status": "cancelled", "execution_id": row.execution_id}
+        )
+        kwargs = _kwargs(fn, row, test_user)
+        assert await worker.execute_function_job({"redis": redis, "job_try": 1}, **kwargs) is None
+        assert fake.calls == 0
+
+
 class TestDeadLetterQueueApi:
     async def test_list_and_requeue(self, client, db, admin_user, test_user, use_test_db, monkeypatch):
         """A dead-lettered job is listed with its error and can be requeued —
