@@ -240,6 +240,7 @@ class K8sSharedTrustedExecutor:
         user_custom_fields: dict[str, Any] | None = None,
         db: AsyncSession,
         timeout: int,
+        extra_context: dict[str, Any] | None = None,
     ) -> ExecutionResult:
         from app.models.function import Function
         from app.services.executor._k8s_runtime import (
@@ -276,6 +277,7 @@ class K8sSharedTrustedExecutor:
             "timeout": effective_timeout,
             "input_data": input_data,
             "context": {
+                **(extra_context or {}),
                 "user_id": user_id,
                 "user_email": user_email,
                 "user_custom_fields": user_custom_fields or {},
