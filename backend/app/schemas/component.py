@@ -91,6 +91,10 @@ class ComponentListResponse(BaseModel):
     render_token: Optional[str] = None
     created_at: datetime
     updated_at: datetime
+    # Ownership, as on ComponentResponse: the list knows which rows a
+    # package owns (and can't be edited or deleted directly).
+    managed_by: Optional[str] = None
+    detached_from: Optional[dict[str, Any]] = None
 
     class Config:
         from_attributes = True

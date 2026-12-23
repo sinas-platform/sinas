@@ -14,9 +14,14 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.encryption import encryption_service
 from app.models.agent import Agent
+from app.models.component import Component
 from app.models.config_revision import ConfigRevision
+from app.models.database_connection import DatabaseConnection
+from app.models.database_trigger import DatabaseTrigger
 from app.models.function import Function
+from app.models.schedule import ScheduledJob
 from app.models.secret import Secret
 from app.models.skill import Skill
 from app.models.user import Role, RolePermission, User, UserRole
@@ -193,6 +198,48 @@ class TestOperatorState:
         assert r.status_code == 200, r.text
         assert (await _row(db, Secret, name=names["secret"])).managed_by == f"pkg:{names['pkg']}"
 
+    async def test_package_jobs_can_be_paused_and_resumed(self, client, db, admin_user, names):
+        """Pause/Resume of a package's schedule or database trigger is
+        operator state: no 409, no detach, and an upgrade keeps it."""
+        conn = DatabaseConnection(
+            name=f"warehouse-{names['ns']}", connection_type="postgresql", host="db", port=5432,
+            database="dwh", username="reader",
+        )
+        db.add(conn)
+        await db.flush()
+        jobs = (
+            f"  schedules:\n    - name: {names['ns']}-nightly\n      functionName: {names['ns']}/lookup\n"
+            f"      cronExpression: \"0 3 * * *\"\n"
+            f"  databaseTriggers:\n    - name: {names['ns']}-orders\n      connectionName: {conn.name}\n"
+            f"      tableName: orders\n      functionName: {names['ns']}/lookup\n      pollColumn: updated_at\n"
+        )
+
+        async def install(version: str):
+            source = PACKAGE_YAML.format(version=version, prompt="Help.", **names) + jobs
+            _package, result = await PackageService(db).install(source, str(admin_user.id))
+            assert result.success, result.errors
+
+        await install("1.0.0")
+        pkg, ns, h = names["pkg"], names["ns"], auth_headers(admin_user)
+        for path in (f"schedules/{ns}-nightly", f"database-triggers/{ns}-orders"):
+            for active in (False, True, False):
+                r = await client.patch(f"/api/v1/{path}", json={"is_active": active}, headers=h)
+                assert r.status_code == 200, (path, r.text)
+        schedule = await _row(db, ScheduledJob, name=f"{ns}-nightly")
+        trigger = await _row(db, DatabaseTrigger, name=f"{ns}-orders")
+        assert (schedule.is_active, schedule.managed_by) == (False, f"pkg:{pkg}")
+        assert (trigger.is_active, trigger.managed_by) == (False, f"pkg:{pkg}")
+        # Anything else is still refused.
+        r = await client.patch(
+            f"/api/v1/schedules/{ns}-nightly", json={"cron_expression": "0 4 * * *"}, headers=h
+        )
+        assert r.status_code == 409, r.text
+
+        # An upgrade that doesn't declare isActive leaves them paused.
+        await install("1.0.1")
+        assert (await _row(db, ScheduledJob, name=f"{ns}-nightly")).is_active is False
+        assert (await _row(db, DatabaseTrigger, name=f"{ns}-orders")).is_active is False
+
     async def test_a_no_op_write_is_not_refused(self, client, db, admin_user, names):
         await _install(db, admin_user, names)
         r = await client.put(
@@ -200,6 +247,19 @@ class TestOperatorState:
             headers=auth_headers(admin_user),
         )
         assert r.status_code == 200, r.text
+
+
+async def test_the_component_list_shows_which_a_package_owns(client, db, admin_user, names):
+    """The console turns Delete off from the list: it needs managed_by there."""
+    db.add(Component(
+        namespace=names["ns"], name="card", user_id=admin_user.id, source_code="export default 1",
+        visibility="shared", managed_by=f"pkg:{names['pkg']}",
+    ))
+    await db.flush()
+    r = await client.get(f"/api/v1/components?namespace={names['ns']}", headers=auth_headers(admin_user))
+    assert r.status_code == 200, r.text
+    [card] = r.json()
+    assert (card["managed_by"], card["detached_from"]) == (f"pkg:{names['pkg']}", None)
 
 
 class TestConfigRows:
@@ -324,6 +384,33 @@ class TestDetach:
         assert r.status_code == 200, r.text
         secret = await _row(db, Secret, name=names["secret"])
         assert (secret.managed_by, secret.detached_from["install_name"]) == (None, names["pkg"])
+
+    async def test_a_detached_secret_is_not_taken_back_without_adopt_unmanaged(
+        self, client, db, admin_user, names
+    ):
+        """A package may fill in a manual secret, but not one detached from
+        it on purpose: that takes adoptUnmanaged, as for every other kind."""
+        await _install(db, admin_user, names)
+        pkg, secret_name, h = names["pkg"], names["secret"], auth_headers(admin_user)
+        r = await client.post(
+            f"/api/v1/packages/{pkg}/detach", json={"kind": "secrets", "key": secret_name}, headers=h
+        )
+        assert r.status_code == 200, r.text
+        r = await client.put(f"/api/v1/secrets/{secret_name}", json={"value": "ours"}, headers=h)
+        assert r.status_code == 200, r.text
+
+        result = await _install(db, admin_user, names, version="2.0.0")
+        [change] = [c for c in result.changes if c.resourceType == "secrets"]
+        assert (change.action, change.reason) == ("skipped", "edited_by_hand")
+        assert any("was detached from this package" in w and secret_name in w for w in result.warnings)
+        secret = await _row(db, Secret, name=secret_name)
+        assert (secret.managed_by, secret.detached_from["install_name"]) == (None, pkg)
+        assert encryption_service.decrypt(secret.encrypted_value) == "ours"
+
+        await _install(db, admin_user, names, version="2.0.0", adopt_unmanaged=True)
+        secret = await _row(db, Secret, name=secret_name)
+        assert (secret.managed_by, secret.detached_from) == (f"pkg:{pkg}", None)
+        assert encryption_service.decrypt(secret.encrypted_value) == "from-the-package"
 
     async def test_reapply_skips_it_and_adopt_unmanaged_takes_it_back(self, client, db, admin_user, names):
         await _install(db, admin_user, names)

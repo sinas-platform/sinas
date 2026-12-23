@@ -385,7 +385,8 @@ class ScheduleConfig(BaseModel):
     cronExpression: str
     timezone: str = "UTC"
     inputData: dict[str, Any] = Field(default_factory=dict)
-    isActive: bool = True
+    # Left out: a new schedule runs, an existing one stays paused or running.
+    isActive: Optional[bool] = None
 
     @validator("isActive", always=True)
     def validate_target(cls, v, values):
@@ -490,7 +491,8 @@ class DatabaseTriggerConfig(BaseModel):
     pollColumn: str
     pollIntervalSeconds: int = 10
     batchSize: int = 100
-    isActive: bool = True
+    # Left out: a new trigger runs, an existing one stays paused or running.
+    isActive: Optional[bool] = None
 
     @validator("targetType")
     def validate_target_type(cls, v):
