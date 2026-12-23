@@ -61,13 +61,23 @@ class PipelineBusyError(Exception):
 
 
 class StepError(Exception):
-    """A step failed after exhausting its retries. `code`: the error code an
-    agent step's turn failed with (budget_exceeded, rate_limited,
-    provider_not_configured, ...; app/providers/errors.py)."""
+    """A step failed after exhausting its retries.
 
-    def __init__(self, message: str, code: Optional[str] = None):
+    `code`: a short machine-readable reason. For agent steps, the error code
+    the turn failed with (budget_exceeded, rate_limited,
+    provider_not_configured, ...; app/providers/errors.py); for connector and
+    function steps, one of the codes set by their executors (http_status,
+    connector_auth, timeout, ...). `status_code`: the HTTP status of a
+    connector response that failed the step. forEach steps record only these
+    two, never the message, which may quote a response body.
+    """
+
+    def __init__(
+        self, message: str, code: Optional[str] = None, status_code: Optional[int] = None
+    ):
         super().__init__(message)
         self.code = code
+        self.status_code = status_code
 
 
 def _now() -> datetime:
@@ -116,6 +126,8 @@ def _summarize(value: Any, limit: int = 2000) -> str:
 async def _execute_connector_step(
     step: dict[str, Any], step_input: Any, *, user_id: str, user_token: Optional[str]
 ) -> Any:
+    import httpx
+
     from app.services.connector_service import ConnectorAuthError, connector_service
 
     namespace, name = _split_ref(step["connector"])
@@ -124,7 +136,9 @@ async def _execute_connector_step(
     async with AsyncSessionLocal() as db:
         connector = await Connector.get_by_name(db, namespace, name)
         if not connector or not connector.is_active:
-            raise StepError(f"Connector '{namespace}/{name}' not found or inactive")
+            raise StepError(
+                f"Connector '{namespace}/{name}' not found or inactive", code="connector_not_found"
+            )
         params = step_input if isinstance(step_input, dict) else {}
         try:
             result = await connector_service.execute_operation(
@@ -136,16 +150,30 @@ async def _execute_connector_step(
                 user_id=user_id,
             )
         except ConnectorAuthError as e:
-            raise StepError(str(e))
+            raise StepError(str(e), code="connector_auth")
         except ValueError as e:
-            raise StepError(str(e))
+            raise StepError(str(e), code="connector_error")
+        except httpx.TimeoutException as e:
+            # Transport failures are step failures (so `retry` applies), not
+            # internal pipeline errors.
+            raise StepError(
+                f"Connector {namespace}/{name}/{operation} timed out: {type(e).__name__}",
+                code="timeout",
+            ) from e
+        except httpx.HTTPError as e:
+            raise StepError(
+                f"Connector {namespace}/{name}/{operation} request failed: {type(e).__name__}",
+                code="network_error",
+            ) from e
 
     status_code = result.get("status_code", 0)
     allowed = step.get("allowStatuses") or []
     if not (200 <= status_code < 300) and status_code not in allowed:
         raise StepError(
             f"Connector {namespace}/{name}/{operation} returned {status_code}: "
-            f"{_summarize(result.get('body'), 500)}"
+            f"{_summarize(result.get('body'), 500)}",
+            code="http_status",
+            status_code=status_code,
         )
     return {
         "statusCode": status_code,
@@ -157,12 +185,27 @@ async def _execute_connector_step(
 async def _execute_function_step(
     step: dict[str, Any], step_input: Any, *,
     user_id: str, run_id: str, depth: int, summary: dict[str, Any],
+    cancel_on_abort: bool = False,
 ) -> Any:
+    """Run the function as a queued job and wait for its result.
+
+    `cancel_on_abort` (forEach items): when the wait ends without a result
+    (it timed out, or the run was cancelled), cancel the job so that, if it
+    is still queued, it never starts. A job that already runs can't be
+    stopped; it finishes on its own.
+    """
     from app.services.queue_service import queue_service
 
     namespace, name = _split_ref(step["function"])
     execution_id = str(uuid.uuid4())
     summary["executionId"] = execution_id
+
+    async def _cancel_job() -> None:
+        try:
+            await queue_service.cancel_job(execution_id)
+        except Exception:  # best effort: not found, Redis down
+            logger.warning(f"Could not cancel function job {execution_id}", exc_info=True)
+
     try:
         return await queue_service.enqueue_and_wait(
             function_namespace=namespace,
@@ -174,10 +217,17 @@ async def _execute_function_step(
             user_id=user_id,
             depth=depth,
         )
+    except asyncio.CancelledError:
+        if cancel_on_abort:
+            # Shielded: a second cancel of this task must not skip it.
+            await asyncio.shield(_cancel_job())
+        raise
     except TimeoutError as e:
-        raise StepError(f"Function {namespace}/{name} timed out: {e}")
+        if cancel_on_abort:
+            await _cancel_job()
+        raise StepError(f"Function {namespace}/{name} timed out: {e}", code="timeout")
     except Exception as e:
-        raise StepError(f"Function {namespace}/{name} failed: {e}")
+        raise StepError(f"Function {namespace}/{name} failed: {e}", code="function_error")
 
 
 async def _execute_query_step(
@@ -320,6 +370,240 @@ async def _execute_agent_step(
             raise StepError(f"Agent {namespace}/{name} reply violates outputSchema: {e.message}")
         return parsed
     return final_content
+
+
+# ---------------------------------------------------------------------------
+# Retries and forEach
+# ---------------------------------------------------------------------------
+
+
+async def _with_retries(
+    call, *, max_attempts: int, backoff: str, describe, log_prefix: str
+) -> Any:
+    """Await `call()` up to max_attempts times; raise the last StepError.
+
+    `describe(err)` renders an error for the retry log line, so forEach can
+    log codes instead of messages that may quote a response body.
+    """
+    last_err: Optional[StepError] = None
+    for attempt in range(max_attempts):
+        try:
+            return await call()
+        except StepError as e:
+            last_err = e
+            if e.code == "budget_exceeded":
+                break  # retrying can't help until the budget does
+            if attempt < max_attempts - 1:
+                delay = _backoff_delay(attempt, backoff)
+                logger.warning(
+                    f"{log_prefix} attempt {attempt + 1}/{max_attempts} failed: "
+                    f"{describe(e)}; retrying in {delay:.1f}s"
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+    assert last_err is not None
+    raise last_err
+
+
+def _error_label(err: StepError) -> str:
+    """A body-free description of a step error: its code and status only."""
+    code = err.code or "error"
+    if err.status_code is not None:
+        return f"{code} {err.status_code}"
+    return code
+
+
+def _distinct(items: list[Any]) -> list[Any]:
+    """Drop repeated items, keeping the first occurrence (and input order)."""
+    seen: set[str] = set()
+    out = []
+    for item in items:
+        key = json.dumps(item, sort_keys=True, default=str)
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+class _ForEachStopError(Exception):
+    """Internal: stops the forEach workers (fail mode, or output overflow)."""
+
+    def __init__(self, error: StepError):
+        self.error = error
+
+
+async def _execute_foreach_step(
+    step: dict[str, Any],
+    *,
+    context: dict[str, Any],
+    run_item,
+    summary: dict[str, Any],
+    log_prefix: str,
+) -> list[Any]:
+    """Run a connector/function step once per item of `forEach.items.$`.
+
+    `run_item(step_input)` executes the step for one resolved input. Each item
+    gets the step's `retry` separately. Returns the per-item results in input
+    order (skipped items left out), each with its `index`. The summary gets
+    counts and error codes only: item inputs, outputs and error messages are
+    never recorded, since they carry the content this step exists to keep
+    out of Sinas.
+
+    When an item stops the step (fail mode, or output overflow), no new items
+    start. Connector items still in flight are cancelled. Function items are
+    waited for instead: a queued function job can't be stopped once it runs,
+    so the step only reports failure once none of its functions are still
+    changing data. A function item whose wait ends early (timeout, or the run
+    is cancelled) cancels its job, so a job still queued never starts.
+    """
+    cfg = step["forEach"]
+    try:
+        items = pm.evaluate_expression(cfg["items.$"], context)
+    except Exception as e:
+        # JMESPath type errors quote the offending value: name the error only.
+        raise StepError(
+            f"forEach.items.$ mapping failed ({type(e).__name__})", code="input_mapping"
+        ) from None
+    if items is None:
+        items = []
+    if not isinstance(items, list):
+        raise StepError(
+            f"forEach.items.$ must resolve to an array, got {type(items).__name__}",
+            code="items_not_array",
+        )
+
+    summary["itemCount"] = len(items)
+    if cfg.get("distinct"):
+        items = _distinct(items)
+        summary["distinctCount"] = len(items)
+
+    # The env cap also applies at run time, in case it was lowered after save.
+    max_items = min(cfg["maxItems"], settings.pipeline_foreach_max_items)
+    if len(items) > max_items:
+        raise StepError(
+            f"forEach got {len(items)} items, more than maxItems ({max_items}). The whole "
+            "list must be handled in one run, so the step fails instead of dropping items. "
+            "Page the list step to at most maxItems and take the cursor from the last item.",
+            code="too_many_items",
+        )
+
+    concurrency = min(
+        cfg.get("concurrency") or settings.pipeline_foreach_default_concurrency,
+        settings.pipeline_foreach_max_concurrency,
+    )
+    if concurrency < 1:  # Settings refuses this; never "succeed" with no workers
+        raise StepError(
+            f"forEach concurrency resolved to {concurrency}; check "
+            "PIPELINE_FOREACH_DEFAULT_CONCURRENCY and PIPELINE_FOREACH_MAX_CONCURRENCY",
+            code="bad_concurrency",
+        )
+    drain_on_stop = step["type"] == "function"
+    skip = cfg.get("onItemError", "fail") == "skip"
+    retry_cfg = step.get("retry") or {}
+    max_attempts = retry_cfg.get("maxAttempts", 1)
+    backoff = retry_cfg.get("backoff", "none")
+    max_bytes = settings.pipeline_foreach_max_output_bytes
+
+    skipped_marker = object()
+    results: list[Any] = [skipped_marker] * len(items)
+    error_codes: dict[str, int] = {}
+    status_codes: dict[str, int] = {}
+    output_bytes = 2  # the enclosing []
+    next_index = 0
+    stop_error: Optional[StepError] = None
+
+    def _record(err: StepError) -> None:
+        code = err.code or "error"
+        error_codes[code] = error_codes.get(code, 0) + 1
+        if err.status_code is not None:
+            key = str(err.status_code)
+            status_codes[key] = status_codes.get(key, 0) + 1
+
+    async def _one(index: int) -> None:
+        nonlocal output_bytes
+        item_context = {**context, "item": items[index], "index": index}
+        try:
+            try:
+                step_input = pm.resolve_field(step, "input", item_context, default={})
+            except Exception as e:
+                raise StepError(
+                    f"input mapping failed ({type(e).__name__})", code="input_mapping"
+                ) from None
+            result = await _with_retries(
+                lambda: run_item(step_input),
+                max_attempts=max_attempts,
+                backoff=backoff,
+                describe=_error_label,
+                log_prefix=f"{log_prefix} item {index}",
+            )
+        except StepError as e:
+            _record(e)
+            if skip:
+                return
+            raise _ForEachStopError(StepError(
+                f"forEach item {index} of {len(items)} failed: {_error_label(e)}",
+                code=e.code,
+                status_code=e.status_code,
+            )) from None
+
+        # Each element carries its item's position (after distinct), so later
+        # steps can line results up with the list even when items were skipped.
+        if step["type"] == "connector":
+            result = {"index": index, **result}
+        else:  # a function may return any value
+            result = {"index": index, "output": result}
+        size = len(json.dumps(result, default=str).encode()) + 1
+        output_bytes += size
+        if output_bytes > max_bytes:
+            raise _ForEachStopError(StepError(
+                f"forEach output passed {max_bytes} bytes (PIPELINE_FOREACH_MAX_OUTPUT_BYTES) "
+                f"at item {index} of {len(items)}. The output is never truncated; lower "
+                "maxItems and the list step's page size, or fetch less per item.",
+                code="output_too_large",
+            ))
+        results[index] = result
+
+    async def _worker() -> None:
+        nonlocal next_index, stop_error
+        while next_index < len(items) and stop_error is None:
+            index = next_index
+            next_index += 1
+            try:
+                await _one(index)
+            except _ForEachStopError as e:
+                if stop_error is None:
+                    stop_error = e.error
+                if not drain_on_stop:
+                    raise  # the wait below cancels the other connector items
+                return  # function items: let the others finish, start no more
+
+    workers = [asyncio.create_task(_worker()) for _ in range(min(concurrency, len(items)))]
+    try:
+        if workers:
+            done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_EXCEPTION)
+            if stop_error is not None:
+                raise stop_error
+            failed = [t for t in done if not t.cancelled() and t.exception() is not None]
+            if failed:
+                raise failed[0].exception()
+    finally:
+        # Cancel connector items still in flight after a stop, and any item
+        # when the run itself is cancelled (sync timeout).
+        for task in workers:
+            if not task.done():
+                task.cancel()
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        succeeded = sum(1 for r in results if r is not skipped_marker)
+        summary["succeededCount"] = succeeded
+        summary["skippedCount"] = sum(error_codes.values()) if skip else 0
+        summary["concurrency"] = concurrency
+        if error_codes:
+            summary["errorCodes"] = error_codes
+        if status_codes:
+            summary["statusCodes"] = status_codes
+
+    return [r for r in results if r is not skipped_marker]
 
 
 def _quote_table(table: str) -> str:
@@ -661,6 +945,39 @@ async def run_pipeline(
             }
             step_summaries.append(summary)
             step_t0 = time.monotonic()
+            for_each = step.get("forEach")
+
+            if for_each:
+                # forEach: the input is resolved per item, with `item` and
+                # `index` in the context; retries apply per item.
+                if step_type == "connector":
+                    async def run_item(item_input, _step=step):
+                        return await _execute_connector_step(
+                            _step, item_input, user_id=user_id, user_token=user_token
+                        )
+                else:
+                    async def run_item(item_input, _step=step):
+                        # Item execution ids aren't recorded: counts only.
+                        return await _execute_function_step(
+                            _step, item_input, user_id=user_id, run_id=run_id,
+                            depth=exec_depth, summary={}, cancel_on_abort=True,
+                        )
+                try:
+                    result = await _execute_foreach_step(
+                        step, context=context, run_item=run_item, summary=summary,
+                        log_prefix=f"Pipeline {label} step '{name}'",
+                    )
+                except StepError as e:
+                    summary["durationMs"] = round((time.monotonic() - step_t0) * 1000)
+                    summary["status"] = "failed"
+                    summary["error"] = str(e)[:2000]  # body-free by construction
+                    if e.code:
+                        summary["errorCode"] = e.code
+                    raise StepError(f"Step '{name}': {e}", code=e.code)
+                summary["durationMs"] = round((time.monotonic() - step_t0) * 1000)
+                summary["status"] = "succeeded"
+                context["steps"][name] = {"output": result}
+                continue
 
             # Resolve input (mapping failure must fail the run BEFORE dispatch).
             try:
@@ -693,48 +1010,41 @@ async def run_pipeline(
                 max_attempts = 1  # agent steps are never retried by the runner (v1)
             backoff = retry_cfg.get("backoff", "none")
 
+            async def dispatch(step=step, step_type=step_type, step_input=step_input,
+                               summary=summary):
+                if step_type == "connector":
+                    return await _execute_connector_step(
+                        step, step_input, user_id=user_id, user_token=user_token
+                    )
+                if step_type == "function":
+                    return await _execute_function_step(
+                        step, step_input, user_id=user_id, run_id=run_id,
+                        depth=exec_depth, summary=summary,
+                    )
+                if step_type == "query":
+                    return await _execute_query_step(step, step_input, user_id=user_id)
+                if step_type == "agent":
+                    return await _execute_agent_step(
+                        step, step_input, user_id=user_id, user_token=user_token,
+                        run_id=run_id, agent_depth=agent_depth,
+                        pipeline_label=label, summary=summary,
+                    )
+                if step_type == "load":
+                    return await _execute_load_step(
+                        step, context=context, user_id=user_id,
+                        per_user=bool(pipeline.per_user),
+                    )
+                raise StepError(f"Unknown step type '{step_type}'")  # unreachable post-validation
+
             result: Any = None
-            last_err: Optional[Exception] = None
-            for attempt in range(max_attempts):
-                try:
-                    if step_type == "connector":
-                        result = await _execute_connector_step(
-                            step, step_input, user_id=user_id, user_token=user_token
-                        )
-                    elif step_type == "function":
-                        result = await _execute_function_step(
-                            step, step_input, user_id=user_id, run_id=run_id,
-                            depth=exec_depth, summary=summary,
-                        )
-                    elif step_type == "query":
-                        result = await _execute_query_step(step, step_input, user_id=user_id)
-                    elif step_type == "agent":
-                        result = await _execute_agent_step(
-                            step, step_input, user_id=user_id, user_token=user_token,
-                            run_id=run_id, agent_depth=agent_depth,
-                            pipeline_label=label, summary=summary,
-                        )
-                    elif step_type == "load":
-                        result = await _execute_load_step(
-                            step, context=context, user_id=user_id,
-                            per_user=bool(pipeline.per_user),
-                        )
-                    else:  # unreachable post-validation
-                        raise StepError(f"Unknown step type '{step_type}'")
-                    last_err = None
-                    break
-                except StepError as e:
-                    last_err = e
-                    if e.code == "budget_exceeded":
-                        break  # retrying can't help until the budget does
-                    if attempt < max_attempts - 1:
-                        delay = _backoff_delay(attempt, backoff)
-                        logger.warning(
-                            f"Pipeline {label} step '{name}' attempt {attempt + 1}/{max_attempts} "
-                            f"failed: {e}; retrying in {delay:.1f}s"
-                        )
-                        if delay > 0:
-                            await asyncio.sleep(delay)
+            last_err: Optional[StepError] = None
+            try:
+                result = await _with_retries(
+                    dispatch, max_attempts=max_attempts, backoff=backoff, describe=str,
+                    log_prefix=f"Pipeline {label} step '{name}'",
+                )
+            except StepError as e:
+                last_err = e
 
             summary["durationMs"] = round((time.monotonic() - step_t0) * 1000)
             if last_err is not None:

@@ -819,6 +819,17 @@ features:
   ## record untouched.
   builtinDatabase: true
 
+## Pipeline limits. forEach runs a connector or function step once per item
+## of a list. A pipeline whose forEach.maxItems or forEach.concurrency is over
+## these caps is refused when it is saved or applied; a step whose collected
+## output grows past maxOutputBytes fails (it is never truncated).
+pipelines:
+  forEach:
+    maxItems: 1000             # PIPELINE_FOREACH_MAX_ITEMS
+    defaultConcurrency: 5      # PIPELINE_FOREACH_DEFAULT_CONCURRENCY
+    maxConcurrency: 20         # PIPELINE_FOREACH_MAX_CONCURRENCY
+    maxOutputBytes: 10485760   # PIPELINE_FOREACH_MAX_OUTPUT_BYTES (10 MB)
+
 ## Access-token signing (OIDC-compatible verification).
 ## algorithm "RS256" signs access tokens with an RSA keypair and publishes the
 ## public key at /.well-known/jwks.json so external services can verify Sinas
