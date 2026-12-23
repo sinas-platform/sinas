@@ -159,6 +159,18 @@ class Settings(BaseSettings):
     k8s_sandbox_tolerations: str = "[]"  # JSON list of Toleration dicts
     k8s_sandbox_affinity: str = "{}"  # JSON k8s Affinity object (podAffinity/podAntiAffinity/nodeAffinity)
 
+    @field_validator(
+        "pipeline_foreach_max_items",
+        "pipeline_foreach_default_concurrency",
+        "pipeline_foreach_max_concurrency",
+        "pipeline_foreach_max_output_bytes",
+    )
+    @classmethod
+    def _foreach_limits_positive(cls, value: int, info: ValidationInfo) -> int:
+        if value < 1:
+            raise ValueError(f"{info.field_name.upper()} must be at least 1")
+        return value
+
     @field_validator("k8s_sandbox_node_selector", "k8s_sandbox_affinity")
     @classmethod
     def _validate_k8s_json_object(cls, v: str, info: ValidationInfo) -> str:

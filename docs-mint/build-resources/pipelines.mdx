@@ -164,7 +164,7 @@ a "get" for each id:
 | `maxItems` | Required. A list longer than this fails the step (see [Paging](#paging-a-backlog)). With `distinct`, the count after dropping repeats is what counts. |
 | `concurrency` | How many items run at once. |
 | `distinct` | Drop repeated items before running. Items are compared by value. |
-| `onItemError` | `fail`: the first item that still fails after its retries fails the step, and items still running are cancelled. `skip`: failed items are left out of the output and counted in the step summary. |
+| `onItemError` | `fail`: the first item that still fails after its retries fails the step, and no new items start. Connector calls still running are cancelled; function items still running are waited for, since a running function can't be stopped, so the step fails only once none of them is still changing data. `skip`: failed items are left out of the output and counted in the step summary. |
 
 **Per-item input.** The step's `input` (or `input.$`) is evaluated once per
 item, against the run context plus `item` (the current item) and `index` (its
@@ -295,7 +295,8 @@ saved or applied.
 
 A `forEach` step can take a while (items × latency ÷ concurrency). It runs
 within the run's time limit: `syncTimeoutSeconds` for sync and tool runs, and
-the worker's job timeout for queued runs.
+the worker's job timeout for queued runs. If the run times out, function items already
+running finish on their own, as a single function step's job does.
 
 ## Cursors and delivery semantics
 

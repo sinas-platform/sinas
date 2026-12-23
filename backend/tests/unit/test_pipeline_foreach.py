@@ -149,6 +149,31 @@ def test_item_and_index_only_inside_foreach(step):
     assert any("exist only inside a forEach step" in e for e in errors), errors
 
 
+@pytest.mark.parametrize("step", [
+    {"name": "x", "type": "connector", "connector": "ns/c", "operation": "op",
+     "cursor": {"param": "since", "path": "item.id"}},
+    {"name": "x", "type": "load", "connection": "c", "table": "t",
+     "primaryKey.$": "item.id", "items.$": "item"},
+])
+def test_cursor_path_and_load_items_cant_use_item(step):
+    errors = _errors(_list_step(), step)
+    assert any("exist only inside a forEach step" in e for e in errors), errors
+
+
+@pytest.mark.parametrize("name", [
+    "PIPELINE_FOREACH_MAX_ITEMS", "PIPELINE_FOREACH_DEFAULT_CONCURRENCY",
+    "PIPELINE_FOREACH_MAX_CONCURRENCY", "PIPELINE_FOREACH_MAX_OUTPUT_BYTES",
+])
+def test_foreach_settings_must_be_positive(monkeypatch, name):
+    from pydantic import ValidationError
+
+    from app.core.config import Settings
+
+    monkeypatch.setenv(name, "0")
+    with pytest.raises(ValidationError, match=f"{name} must be at least 1"):
+        Settings()
+
+
 def test_item_names_relative_to_list_elements_are_fine():
     # `item` inside a projection or filter is a field of each element, not the
     # forEach item.
@@ -563,6 +588,57 @@ async def test_fail_cancels_in_flight_items(db, test_user, runner_env, fake_conn
     # The 500-character body summary single steps carry is not here.
     assert BODY_SECRET not in outcome["error"]
     assert BODY_SECRET not in json.dumps(row.steps) and BODY_SECRET not in (row.error or "")
+
+
+async def test_zero_concurrency_at_run_time_fails_instead_of_skipping_work(
+    db, test_user, runner_env, fake_connector, monkeypatch
+):
+    fake_connector.handler = _list_handler(["a", "b"])
+    monkeypatch.setattr(settings, "pipeline_foreach_default_concurrency", 0)
+    outcome, _ = await _run(db, test_user, [_list_step(), _messages_step()])
+    assert outcome["status"] == "failed"
+    assert _summary(outcome)["errorCode"] == "bad_concurrency"
+    assert len(fake_connector.calls) == 1  # no item ran
+
+
+async def test_function_fail_waits_for_running_items_and_starts_no_more(
+    db, test_user, runner_env, monkeypatch
+):
+    """A running function job can't be stopped, so fail mode waits for the
+    items already running before reporting failure, and starts no new ones."""
+    from app.services import queue_service as qs
+
+    started: list[int] = []
+    finished: list[int] = []
+
+    async def enqueue_and_wait(**kw):
+        n = kw["input_data"]["n"]
+        started.append(n)
+        if n == 1:
+            await asyncio.sleep(0.01)
+            raise RuntimeError("boom")
+        await asyncio.sleep(0.05)
+        finished.append(n)
+        return n
+
+    monkeypatch.setattr(qs.queue_service, "enqueue_and_wait", enqueue_and_wait)
+    step = {
+        "name": "each", "type": "function", "function": "ns/f",
+        "forEach": {"items.$": "input.numbers", "maxItems": 10, "concurrency": 3},
+        "input": {"n.$": "item"},
+    }
+    pipeline = Pipeline(user_id=test_user.id, namespace="fe", name=f"d-{uuid.uuid4().hex[:6]}",
+                        steps=[step], concurrency="parallel")
+    db.add(pipeline)
+    await db.flush()
+    outcome = await pr.run_pipeline(
+        str(pipeline.id), {"numbers": [0, 1, 2, 3, 4]}, trigger_type="MANUAL", trigger_id="t",
+        user_id=str(test_user.id), user_token=USER_TOKEN, sync=True,
+    )
+    assert outcome["status"] == "failed"
+    assert "forEach item 1 of 5 failed: function_error" in outcome["error"]
+    assert sorted(started) == [0, 1, 2]       # 3 and 4 never started
+    assert sorted(finished) == [0, 2]         # the running ones were waited for
 
 
 async def test_single_connector_step_error_keeps_its_body_summary(db, test_user, runner_env, fake_connector):

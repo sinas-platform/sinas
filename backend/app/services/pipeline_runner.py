@@ -421,9 +421,16 @@ async def _execute_foreach_step(
 
     `run_item(step_input)` executes the step for one resolved input. Each item
     gets the step's `retry` separately. Returns the per-item results in input
-    order (skipped items left out), each with its `index`. The summary gets counts and error codes
-    only: item inputs, outputs and error messages are never recorded, since
-    they carry the content this step exists to keep out of Sinas.
+    order (skipped items left out), each with its `index`. The summary gets
+    counts and error codes only: item inputs, outputs and error messages are
+    never recorded, since they carry the content this step exists to keep
+    out of Sinas.
+
+    When an item stops the step (fail mode, or output overflow), no new items
+    start. Connector items still in flight are cancelled. Function items are
+    waited for instead: a queued function job can't be stopped once it runs,
+    so the step only reports failure once none of its functions are still
+    changing data.
     """
     cfg = step["forEach"]
     try:
@@ -460,6 +467,13 @@ async def _execute_foreach_step(
         cfg.get("concurrency") or settings.pipeline_foreach_default_concurrency,
         settings.pipeline_foreach_max_concurrency,
     )
+    if concurrency < 1:  # Settings refuses this; never "succeed" with no workers
+        raise StepError(
+            f"forEach concurrency resolved to {concurrency}; check "
+            "PIPELINE_FOREACH_DEFAULT_CONCURRENCY and PIPELINE_FOREACH_MAX_CONCURRENCY",
+            code="bad_concurrency",
+        )
+    drain_on_stop = step["type"] == "function"
     skip = cfg.get("onItemError", "fail") == "skip"
     retry_cfg = step.get("retry") or {}
     max_attempts = retry_cfg.get("maxAttempts", 1)
@@ -472,6 +486,7 @@ async def _execute_foreach_step(
     status_codes: dict[str, int] = {}
     output_bytes = 2  # the enclosing []
     next_index = 0
+    stop_error: Optional[StepError] = None
 
     def _record(err: StepError) -> None:
         code = err.code or "error"
@@ -525,25 +540,31 @@ async def _execute_foreach_step(
         results[index] = result
 
     async def _worker() -> None:
-        nonlocal next_index
-        while next_index < len(items):
+        nonlocal next_index, stop_error
+        while next_index < len(items) and stop_error is None:
             index = next_index
             next_index += 1
-            await _one(index)
+            try:
+                await _one(index)
+            except _ForEachStopError as e:
+                if stop_error is None:
+                    stop_error = e.error
+                if not drain_on_stop:
+                    raise  # the wait below cancels the other connector items
+                return  # function items: let the others finish, start no more
 
     workers = [asyncio.create_task(_worker()) for _ in range(min(concurrency, len(items)))]
     try:
         if workers:
             done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_EXCEPTION)
+            if stop_error is not None:
+                raise stop_error
             failed = [t for t in done if not t.cancelled() and t.exception() is not None]
             if failed:
-                exc = failed[0].exception()
-                if isinstance(exc, _ForEachStopError):
-                    raise exc.error
-                raise exc
+                raise failed[0].exception()
     finally:
-        # Cancel in-flight items: after the first failure (fail mode, or
-        # overflow), and when the run itself is cancelled (sync timeout).
+        # Cancel connector items still in flight after a stop, and any item
+        # when the run itself is cancelled (sync timeout).
         for task in workers:
             if not task.done():
                 task.cancel()

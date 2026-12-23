@@ -147,8 +147,14 @@ def _step_expressions(step: dict[str, Any]) -> list[str]:
     if isinstance(step.get("message.$"), str):
         exprs.append(step["message.$"])
     cursor = step.get("cursor")
-    if isinstance(cursor, dict) and isinstance(cursor.get("initial.$"), str):
-        exprs.append(cursor["initial.$"])
+    if isinstance(cursor, dict):
+        for key in ("initial.$", "path"):
+            if isinstance(cursor.get(key), str):
+                exprs.append(cursor[key])
+    # A load step's items.$ reads the run context; its primaryKey.$ is
+    # evaluated per loaded item, with `item` bound, so it isn't listed.
+    if step.get("type") == "load" and isinstance(step.get("items.$"), str):
+        exprs.append(step["items.$"])
     return exprs
 
 
@@ -251,11 +257,11 @@ def _validate_step(step: Any, index: int) -> list[str]:
                 f"{where}: a forEach step can't declare cursor; put the cursor on the "
                 "list step before it"
             )
-    elif step_type != "load":  # load's primaryKey.$ reads `item` by design
+    else:
         used = _item_names_used(_step_expressions(step))
         if used:
             errors.append(
-                f"{where}: input uses {sorted(used)}, which exist only inside a forEach step"
+                f"{where}: uses {sorted(used)}, which exist only inside a forEach step"
             )
 
     if "retry" in step:
