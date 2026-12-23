@@ -693,6 +693,7 @@ class SharedWorkerManager:
         db: AsyncSession,
         timeout: Optional[int] = None,
         user_custom_fields: Optional[dict[str, Any]] = None,
+        extra_context: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """
         Execute function in a worker container using round-robin load balancing.
@@ -761,6 +762,9 @@ class SharedWorkerManager:
                 "timeout": effective_timeout,
                 "input_data": input_data,
                 "context": {
+                    # Per-call keys (a pipeline step's connector_token): live
+                    # credentials, like `secrets` below; never logged.
+                    **(extra_context or {}),
                     "user_id": user_id,
                     "user_email": user_email,
                     "user_custom_fields": user_custom_fields or {},

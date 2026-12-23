@@ -735,6 +735,38 @@ class ConnectorService:
                 self._store_token_fields(row, payload)
                 return payload["access_token"]
 
+    async def get_user_access_token(
+        self, db: AsyncSession, connector: Connector, user_id: str
+    ) -> Optional[tuple[str, Optional[datetime]]]:
+        """A user's valid access token for an authorization-code connector, with
+        its expiry: `(access_token, expires_at)`, or None when the connector uses
+        another auth type or the user has no usable token (none stored, or
+        expired and the refresh failed). Refreshes on demand through the same
+        single-flight path connector requests use.
+
+        The caller holds a live bearer credential: it must never be logged or
+        persisted.
+        """
+        auth = connector.auth or {}
+        if auth.get("type") != "oauth2_authorization_code":
+            return None
+        token = await self._get_authorization_code_token(db, connector.id, auth, user_id)
+        if not token:
+            return None
+        # A refresh stores the new expiry through its own session: read the
+        # column fresh rather than from a row this session may hold.
+        expires_at = (
+            await db.execute(
+                select(ConnectorOAuthToken.expires_at).where(
+                    and_(
+                        ConnectorOAuthToken.connector_id == connector.id,
+                        ConnectorOAuthToken.user_id == user_id,
+                    )
+                )
+            )
+        ).scalar_one_or_none()
+        return token, expires_at
+
     def _render_path(self, path_template: str, parameters: dict[str, Any]) -> str:
         """Render Jinja2 path template with parameters."""
         if "{{" not in path_template:

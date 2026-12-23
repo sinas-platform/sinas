@@ -171,6 +171,7 @@ class InProcessTrustedExecutor:
         user_custom_fields: dict[str, Any] | None = None,
         db: AsyncSession,
         timeout: int,
+        extra_context: dict[str, Any] | None = None,
     ) -> ExecutionResult:
         from app.models.function import Function
 
@@ -188,6 +189,7 @@ class InProcessTrustedExecutor:
             )
 
         context = {
+            **(extra_context or {}),
             "user_id": user_id,
             "user_email": user_email,
             "user_custom_fields": user_custom_fields or {},

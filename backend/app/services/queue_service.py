@@ -33,6 +33,15 @@ DLQ_REQUEUE_LOCK_PREFIX = "sinas:queue:dlq:requeue:"
 JOB_TTL = 86400  # 24 hours
 
 
+class FunctionJobFailedError(Exception):
+    """A waited-for function job failed. `code`: the failure's
+    machine-readable reason, when it has one (e.g. `connector_auth`)."""
+
+    def __init__(self, message: str, code: Optional[str] = None):
+        super().__init__(message)
+        self.code = code
+
+
 class QueueService:
     """Service for enqueuing and tracking jobs."""
 
@@ -248,7 +257,9 @@ class QueueService:
                 if msg and msg["type"] == "message":
                     result_data = json.loads(msg["data"])
                     if result_data.get("status") == "failed":
-                        raise Exception(result_data.get("error", "Job failed"))
+                        raise FunctionJobFailedError(
+                            result_data.get("error", "Job failed"), result_data.get("code")
+                        )
                     if result_data.get("status") == "cancelled":
                         raise Exception("Job cancelled")
                     return result_data.get("result")
@@ -261,7 +272,7 @@ class QueueService:
                     result = await self.get_job_result(job_id)
                     return result
                 elif status and status.get("status") == "failed":
-                    raise Exception(status.get("error", "Job failed"))
+                    raise FunctionJobFailedError(status.get("error", "Job failed"), status.get("code"))
 
             raise TimeoutError(
                 f"Job {job_id} timed out after {timeout}s"

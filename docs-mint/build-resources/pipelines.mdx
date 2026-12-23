@@ -331,6 +331,37 @@ consecutive failures until they reconnect or update their secret.
 `load` steps in perUser pipelines write a `user_id` column and upsert on
 `(user_id, pk)`, since source IDs are only unique per account.
 
+### The user's token in function steps
+
+When `perUser.connector` uses `oauth2_authorization_code`, a `function` step
+whose function runs in the shared pool (`sharedPool: true`, which takes the
+`sinas.functions.shared_pool:all` permission to set) gets the run user's
+access token for that connector in its `context`:
+
+```python
+def handler(input_data, context):
+    token = context.get("connector_token")
+    # {"connector": "mail/mail-api",
+    #  "access_token": "...",
+    #  "expires_at": "2026-12-23T15:04:05+00:00"}   # or None when unknown
+```
+
+- It is the token of the user the run executes as, never another user's, and
+  only for the pipeline's own `perUser.connector`.
+- It is fetched right before the function runs, refreshed first if it has
+  expired. It is valid for at least another minute; a long-running function
+  should check `expires_at`.
+- It is not in the step's input, the run record, the execution record or the
+  queue job, and Sinas never logs it. What the function returns or raises is
+  stored as usual, so never return or raise the token.
+- With `forEach`, each item's function gets it the same way.
+- A user with no token that works (not connected, or expired and the refresh
+  failed) fails the step with `errorCode: connector_auth`, as a connector step
+  would, so the user counts toward `disableAfterFailures` and the pipeline
+  never runs a source function without its credential.
+- Pipelines that aren't perUser, perUser connectors with another auth type,
+  and sandboxed functions get no `connector_token`.
+
 ## Triggers and manual runs
 
 Pipelines don't embed trigger config. Instead:

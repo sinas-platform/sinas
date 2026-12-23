@@ -238,15 +238,21 @@ async def execute_function_job(ctx: dict, **kwargs: Any) -> Any:
             callback_url=callback_url,
         )
 
-    async def fail_job(error: str, *, dead_letter: bool, error_type: str) -> None:
-        """Terminal failure: final status, notify waiters, dead-letter."""
+    async def fail_job(
+        error: str, *, dead_letter: bool, error_type: str, code: Optional[str] = None
+    ) -> None:
+        """Terminal failure: final status, notify waiters, dead-letter.
+        `code`: the failure's machine-readable reason, if it has one, for
+        waiters that act on it (a pipeline step's errorCode)."""
         attempts = failed_attempts + 1
+        failed = {"status": "failed", "error": error}
+        if code:
+            failed["code"] = code
         await redis.set(
             f"{JOB_STATUS_PREFIX}{job_id}",
             json.dumps({
                 **base_fields,
-                "status": "failed",
-                "error": error,
+                **failed,
                 "attempts": attempts,
                 "dead_lettered": dead_letter,
             }),
@@ -254,7 +260,7 @@ async def execute_function_job(ctx: dict, **kwargs: Any) -> Any:
         )
         await redis.publish(
             f"{JOB_DONE_CHANNEL_PREFIX}{execution_id}",
-            json.dumps({"status": "failed", "error": error}),
+            json.dumps(failed),
         )
         await redis.delete(failures_key)
         if dead_letter:
@@ -422,6 +428,7 @@ async def execute_function_job(ctx: dict, **kwargs: Any) -> Any:
             str(e),
             dead_letter=dead_letter,
             error_type="infrastructure" if getattr(e, "transient", False) else "function",
+            code=getattr(e, "code", None),
         )
         completed = True
         # Final: arq only re-runs on Retry, so this is not retried.

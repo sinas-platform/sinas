@@ -211,7 +211,12 @@ class TrustedExecutor(Protocol):
         user_custom_fields: dict[str, Any] | None,
         db: AsyncSession,
         timeout: int,
-    ) -> ExecutionResult: ...
+        extra_context: dict[str, Any] | None = None,
+    ) -> ExecutionResult:
+        """`extra_context`: keys added to the function's `context` for this
+        call only (e.g. a perUser pipeline step's `connector_token`). It may
+        hold live credentials: never log or persist it."""
+        ...
 
     async def resume(
         self,
