@@ -7,7 +7,7 @@ here.
 """
 import ipaddress
 import json
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -16,11 +16,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_user_with_permissions, set_permission_used
 from app.core.database import get_db
+from app.core.config import normalize_origin, settings
+from app.core.encryption import encryption_service
 from app.core.oauth_state import (
-    BIND_COOKIE_NAME,
-    generate_browser_nonce,
-    generate_pkce_pair,
-    store_state,
+    START_TICKET_TTL_SECONDS,
+    begin_flow,
+    consume_pending_completion,
+    set_bind_cookie,
+    store_start_ticket,
 )
 from app.core.permissions import check_permission
 from app.models.connector import Connector
@@ -32,6 +35,9 @@ from app.schemas.connector import (
     ConnectorTestResponse,
     ConnectorUpdate,
     OAuthAuthorizeResponse,
+    OAuthCompleteRequest,
+    OAuthStartRequest,
+    OAuthStartResponse,
     OAuthStatusResponse,
     OpenAPIImportRequest,
     OpenAPIImportResponse,
@@ -391,6 +397,33 @@ async def import_openapi(
     )
 
 
+async def _oauth_connector(
+    request: Request, db: AsyncSession, current_user_data, namespace: str, name: str
+) -> Connector:
+    """The connector, if the caller may read it and it uses per-user OAuth."""
+    user_id, permissions = current_user_data
+    connector = await Connector.get_with_permissions(
+        db=db, user_id=user_id, permissions=permissions, action="read",
+        namespace=namespace, name=name,
+    )
+    set_permission_used(request, f"sinas.connectors/{namespace}/{name}.read")
+    if (connector.auth or {}).get("type") != "oauth2_authorization_code":
+        raise HTTPException(status_code=400, detail="Connector is not configured for OAuth authorization-code auth")
+    return connector
+
+
+async def _status(db: AsyncSession, connector: Connector, user_id) -> OAuthStatusResponse:
+    result = await db.execute(
+        select(ConnectorOAuthToken).where(
+            and_(ConnectorOAuthToken.connector_id == connector.id, ConnectorOAuthToken.user_id == user_id)
+        )
+    )
+    row = result.scalar_one_or_none()
+    if not row:
+        return OAuthStatusResponse(connected=False)
+    return OAuthStatusResponse(connected=True, expires_at=row.expires_at, scope=row.scope)
+
+
 @router.post("/{namespace}/{name}/oauth/authorize", response_model=OAuthAuthorizeResponse)
 async def begin_oauth_authorization(
     request: Request,
@@ -401,38 +434,109 @@ async def begin_oauth_authorization(
     current_user_data=Depends(get_current_user_with_permissions),
 ):
     """Begin the per-user OAuth authorization-code flow; returns the provider URL to open."""
-    user_id, permissions = current_user_data
-    connector = await Connector.get_with_permissions(
-        db=db, user_id=user_id, permissions=permissions, action="read",
-        namespace=namespace, name=name,
-    )
-    set_permission_used(request, f"sinas.connectors/{namespace}/{name}.read")
+    user_id, _ = current_user_data
+    connector = await _oauth_connector(request, db, current_user_data, namespace, name)
 
-    if (connector.auth or {}).get("type") != "oauth2_authorization_code":
-        raise HTTPException(status_code=400, detail="Connector is not configured for OAuth authorization-code auth")
-
-    verifier, challenge = generate_pkce_pair()
     # Bind this flow to the initiating browser: the nonce is stored with the state AND set
     # as an HttpOnly cookie here; the callback requires the two to match. This is what stops
     # an attacker minting a state and having a victim complete it under the attacker's account.
-    browser_nonce = generate_browser_nonce()
-    state = await store_state(
-        user_id=str(user_id), namespace=namespace, name=name,
-        code_verifier=verifier, browser_nonce=browser_nonce,
-    )
-    url = connector_service.build_authorize_url(connector.auth, state, challenge)
+    url, browser_nonce = await begin_flow(connector, user_id=str(user_id))
     if not url:
         raise HTTPException(status_code=400, detail="Connector OAuth config is incomplete (authorize_url/client_id)")
-    response.set_cookie(
-        key=BIND_COOKIE_NAME,
-        value=browser_nonce,
-        max_age=600,  # matches STATE_TTL_SECONDS
-        httponly=True,
-        secure=request.url.scheme == "https",
-        samesite="lax",  # sent on the provider's top-level GET redirect back to the callback
-        path="/",
-    )
+    set_bind_cookie(response, browser_nonce, secure=request.url.scheme == "https")
     return OAuthAuthorizeResponse(authorize_url=url)
+
+
+@router.post("/{namespace}/{name}/oauth/start", response_model=OAuthStartResponse)
+async def start_oauth_for_app(
+    request: Request,
+    namespace: str,
+    name: str,
+    body: OAuthStartRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    current_user_data=Depends(get_current_user_with_permissions),
+):
+    """Start the per-user OAuth flow for an app that calls Sinas server-side.
+
+    Returns a single-use, short-lived `start_url` on the Sinas host. The app's page opens
+    it in a popup; the person consents at the provider; the result page postMessages a
+    completion code to `origin` (and only there); the app's server then redeems it at
+    `oauth/complete` as the same user.
+    """
+    user_id, _ = current_user_data
+    connector = await _oauth_connector(request, db, current_user_data, namespace, name)
+    if not (connector.auth or {}).get("authorize_url") or not (connector.auth or {}).get("client_id"):
+        raise HTTPException(status_code=400, detail="Connector OAuth config is incomplete (authorize_url/client_id)")
+
+    if body and body.origin:
+        origin = normalize_origin(body.origin)
+    else:
+        origin = normalize_origin(settings.public_console_url, strip_path=True)
+    if origin is None:
+        raise HTTPException(status_code=422, detail="origin must be 'scheme://host[:port]'")
+    if origin not in settings.connector_oauth_allowed_origin_set:
+        raise HTTPException(
+            status_code=400,
+            detail="origin is not allowed for connector OAuth (see CONNECTOR_OAUTH_ALLOWED_ORIGINS)",
+        )
+
+    ticket = await store_start_ticket(
+        user_id=str(user_id), namespace=connector.namespace, name=connector.name, origin=origin
+    )
+    return OAuthStartResponse(
+        start_url=f"{settings.public_base_url}/auth/connectors/oauth/start?{urlencode({'ticket': ticket})}",
+        expires_in=START_TICKET_TTL_SECONDS,
+    )
+
+
+@router.post("/{namespace}/{name}/oauth/complete", response_model=OAuthStatusResponse)
+async def complete_oauth_for_app(
+    request: Request,
+    namespace: str,
+    name: str,
+    body: OAuthCompleteRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user_data=Depends(get_current_user_with_permissions),
+):
+    """Redeem the completion code of an app-started flow, making the user's token live.
+
+    The code is consumed on the first attempt whatever its outcome: a code presented by
+    the wrong user or for the wrong connector is burnt, not left for another try (the
+    person just starts again). Every refusal is the same 404, so a caller learns nothing
+    about codes that aren't theirs.
+    """
+    user_id, _ = current_user_data
+    connector = await _oauth_connector(request, db, current_user_data, namespace, name)
+
+    pending = await consume_pending_completion(body.completion_code)
+    if (
+        pending is None
+        or pending.get("user_id") != str(user_id)
+        or pending.get("connector_id") != str(connector.id)
+    ):
+        raise HTTPException(status_code=404, detail="Unknown or expired completion code")
+
+    try:
+        payload = json.loads(encryption_service.decrypt(pending["token"]))
+    except Exception:
+        # Encryption key rotated between callback and completion, or a corrupt entry.
+        raise HTTPException(status_code=404, detail="Unknown or expired completion code")
+
+    stored = await connector_service.store_authorization_code_tokens(
+        db, connector, str(user_id), payload,
+        expected_identity=tuple(pending.get("oauth_identity") or ()),
+    )
+    if not stored:
+        raise HTTPException(
+            status_code=409,
+            detail="The connector's OAuth configuration changed during sign-in; start again",
+        )
+    # Re-credentialing is the recovery point for perUser pipelines that
+    # skip-listed this user after consecutive failures.
+    from app.services.pipeline_runner import reset_user_failure_state
+
+    await reset_user_failure_state(db, str(user_id), connector_id=connector.id)
+    return await _status(db, connector, user_id)
 
 
 @router.get("/{namespace}/{name}/oauth/status", response_model=OAuthStatusResponse)
@@ -449,15 +553,7 @@ async def oauth_status(
         db=db, user_id=user_id, permissions=permissions, action="read",
         namespace=namespace, name=name,
     )
-    result = await db.execute(
-        select(ConnectorOAuthToken).where(
-            and_(ConnectorOAuthToken.connector_id == connector.id, ConnectorOAuthToken.user_id == user_id)
-        )
-    )
-    row = result.scalar_one_or_none()
-    if not row:
-        return OAuthStatusResponse(connected=False)
-    return OAuthStatusResponse(connected=True, expires_at=row.expires_at, scope=row.scope)
+    return await _status(db, connector, user_id)
 
 
 @router.delete("/{namespace}/{name}/oauth/token", status_code=status.HTTP_204_NO_CONTENT)
