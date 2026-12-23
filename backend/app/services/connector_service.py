@@ -563,18 +563,33 @@ class ConnectorService:
         self, db: AsyncSession, connector: Connector, user_id: str, code: str, code_verifier: str
     ) -> bool:
         """Exchange an authorization code for tokens and persist them for this user."""
+        payload = await self.fetch_authorization_code_tokens(
+            db, connector, user_id, code, code_verifier
+        )
+        if payload is None:
+            return False
+        return await self.store_authorization_code_tokens(
+            db, connector, user_id, payload, expected_identity=oauth_identity(connector.auth)
+        )
+
+    async def fetch_authorization_code_tokens(
+        self, db: AsyncSession, connector: Connector, user_id: str, code: str, code_verifier: str
+    ) -> Optional[dict[str, Any]]:
+        """Exchange an authorization code at the provider; return the normalized token
+        payload (or None on failure) WITHOUT storing it. Callers must treat the payload as
+        secret: never log it, and only hold it outside the process encrypted."""
         auth_config = connector.auth or {}
         token_url = auth_config.get("token_url")
         client_id = auth_config.get("client_id")
         secret_name = auth_config.get("secret")
         if not token_url or not client_id or not secret_name:
             logger.warning("oauth2_authorization_code requires token_url, client_id, and secret")
-            return False
+            return None
 
         client_secret = await self._resolve_secret_value(db, secret_name, user_id)
         if client_secret is None:
             logger.warning(f"OAuth client secret '{secret_name}' not found")
-            return False
+            return None
 
         payload = await self._post_token_request(
             token_url,
@@ -590,12 +605,25 @@ class ConnectorService:
             response_paths=auth_config.get("token_response_paths"),
         )
         if not payload or not payload.get("access_token"):
-            return False
+            return None
+        return payload
 
-        # The exchange took a network round trip. If the connector was repointed
-        # meanwhile (its applier drops every stored token when the OAuth identity
-        # changes), these tokens belong to the old provider: don't store them.
-        # Locking the connector row serialises with that edit either way.
+    async def store_authorization_code_tokens(
+        self,
+        db: AsyncSession,
+        connector: Connector,
+        user_id: str,
+        payload: dict[str, Any],
+        *,
+        expected_identity: tuple,
+    ) -> bool:
+        """Persist a token payload obtained by fetch_authorization_code_tokens.
+
+        `expected_identity` is oauth_identity() of the connector's auth when the code was
+        exchanged. If the connector was repointed since (its applier drops every stored
+        token when the OAuth identity changes), these tokens belong to the old provider:
+        don't store them. Locking the connector row serialises with that edit either way.
+        """
         from app.models.connector import Connector
 
         current = (
@@ -603,7 +631,7 @@ class ConnectorService:
                 select(Connector.auth).where(Connector.id == connector.id).with_for_update()
             )
         ).scalar_one_or_none()
-        if current is None or oauth_identity(current) != oauth_identity(auth_config):
+        if current is None or oauth_identity(current) != tuple(expected_identity):
             logger.warning(
                 f"Connector {connector.namespace}/{connector.name} changed during the OAuth "
                 f"exchange; discarding the tokens"
