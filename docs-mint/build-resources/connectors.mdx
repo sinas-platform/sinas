@@ -18,6 +18,8 @@ POST   /api/v1/connectors/parse-openapi                          # Parse OpenAPI
 POST   /api/v1/connectors/{namespace}/{name}/import-openapi      # Import operations from OpenAPI spec into connector
 POST   /api/v1/connectors/{namespace}/{name}/test/{operation}    # Test an operation
 POST   /api/v1/connectors/{namespace}/{name}/oauth/authorize     # Begin per-user OAuth flow (returns provider URL)
+POST   /api/v1/connectors/{namespace}/{name}/oauth/start         # Begin per-user OAuth flow for an external app (returns a start URL)
+POST   /api/v1/connectors/{namespace}/{name}/oauth/complete      # Finish an app-started flow with its completion code
 GET    /api/v1/connectors/{namespace}/{name}/oauth/status        # Current user's OAuth connection status
 DELETE /api/v1/connectors/{namespace}/{name}/oauth/token         # Disconnect (delete the user's stored token)
 ```
@@ -66,6 +68,67 @@ connectors:
 Register this **redirect URI** with the provider (must match exactly): `https://<your-domain>/auth/connectors/oauth/callback`
 
 If a user has not connected (or their authorization expired with no refresh token), operations fail with an explicit "reconnect" error rather than sending an unauthenticated request. The flow is bound to the initiating browser via an HttpOnly cookie; set `OAUTH_BIND_BROWSER_SESSION=false` only in split-origin local dev (console and API on different ports).
+
+### Connecting accounts from your own app
+
+`oauth/authorize` relies on a cookie set in the browser that calls it, so it only works for the console (or any page that calls Sinas from the browser on the same site). An app whose **server** talks to Sinas uses a short browser hop on the Sinas host instead. The person never leaves your app except for the provider's consent popup:
+
+1. **Your server** calls start, authenticated as the person (their Sinas access token), naming the origin of the page that will open the popup:
+
+   ```http
+   POST /api/v1/connectors/{namespace}/{name}/oauth/start
+   Authorization: Bearer <the person's access token>
+   Content-Type: application/json
+
+   {"origin": "https://app.example.com"}
+   ```
+
+   ```json
+   {"start_url": "https://<your-domain>/auth/connectors/oauth/start?ticket=…", "expires_in": 90}
+   ```
+
+   `origin` is `scheme://host[:port]` and must be listed in `CONNECTOR_OAUTH_ALLOWED_ORIGINS` (omit it to mean the console's origin). The same `read` permission on the connector as `oauth/authorize` applies. `start_url` is single use and valid for `expires_in` seconds, so request it when the person clicks **Connect**.
+
+2. **Your page** opens `start_url` in a popup and listens for the result:
+
+   ```js
+   const popup = window.open(startUrl, "connector-oauth", "width=600,height=760");
+   window.addEventListener("message", (event) => {
+     if (event.origin !== "https://<your-domain>") return;       // only trust the Sinas host
+     if (event.data?.type !== "connector-oauth") return;
+     if (event.data.status === "success") {
+       sendToYourServer(event.data.completion_code);              // step 3
+     } else {
+       showError();
+     }
+   });
+   ```
+
+   The popup goes to the Sinas host, which sets its browser-binding cookie and sends it on to the provider. After consent the provider returns to the Sinas callback, which exchanges the code and posts
+
+   ```json
+   {"type": "connector-oauth", "status": "success", "completion_code": "…"}
+   ```
+
+   to the opener with the origin from step 1 as the exact target origin, so the browser delivers it only to a page of that origin. On failure `status` is `"error"` and there is no `completion_code`. The popup then closes itself. Don't serve the opening page with `Cross-Origin-Opener-Policy: same-origin`: it cuts the popup off from its opener (`same-origin-allow-popups` is fine).
+
+3. **Your server** redeems the code, authenticated as the same person:
+
+   ```http
+   POST /api/v1/connectors/{namespace}/{name}/oauth/complete
+   Authorization: Bearer <the person's access token>
+   Content-Type: application/json
+
+   {"completion_code": "…"}
+   ```
+
+   ```json
+   {"connected": true, "expires_at": "2026-01-01T12:00:00Z", "scope": "read:user"}
+   ```
+
+   Only now is the person's token stored. Until then Sinas holds it encrypted for at most five minutes. The code is single use: any attempt consumes it, including one by another user or for another connector, and every refusal is the same `404`. Start again from step 1 if that happens. A `409` means the connector's OAuth settings changed during sign-in.
+
+Why the last step: a start URL alone would let someone mint one and trick another person into finishing it, linking the victim's provider account to the attacker's Sinas user. Here the victim's browser would only post the code to your app's origin, and Sinas only accepts it from the user who started the flow, so such a flow can't be completed.
 
 **Nonstandard token responses** (`tokenResponsePaths`) — some providers deviate from the standard OAuth token response. Slack nests the user token under `authed_user` and reports errors on HTTP 200 via `ok: false`. Optional dot-paths tell Sinas where to look; all fields are optional and defaults reproduce standard OAuth exactly, applied identically to the initial exchange and every refresh:
 
