@@ -434,6 +434,33 @@ class TestUninstallAndReinstall:
         await PackageService(db).uninstall(names["pkg"], actor_user_id=str(admin_user.id))
         assert (await _stored(db, overlay["id"])).status == "suspended"
 
+    async def test_a_suspended_overlay_stays_suspended_when_another_package_takes_the_name(
+        self, client, db, admin_user, names
+    ):
+        """Another (multi-instance) package installed under the install name
+        meanwhile leaves the suspension alone: reinstalling the first package
+        later doesn't apply the overlay unless someone resumes it."""
+        v1 = _package(names, "1.0.0", {"reviewer": {}, "writer": {}})
+        await _install(db, admin_user, v1)
+        overlay = await _overlay(client, admin_user, names, "reviewer", model={"set": "m"})
+        await _install(db, admin_user, _package(names, "2.0.0", {"writer": {}}), suspend_broken_overlays=True)
+        await PackageService(db).uninstall(names["pkg"], actor_user_id=str(admin_user.id))
+
+        other = yaml.safe_dump({
+            "apiVersion": "sinas.co/v1", "kind": "SinasPackage",
+            "package": {"name": f"other-{names['pkg']}", "version": "1.0.0", "multiInstance": True},
+            "spec": {"functions": [{"namespace": "${{ install.name }}", "name": "lookup", "code": CODE}]},
+        }, sort_keys=False)
+        result, _service = await _install(db, admin_user, other, instance=names["pkg"])
+        stored = await _stored(db, overlay["id"])
+        assert stored.status == "suspended", stored.status_reason
+        assert stored.status_reason.startswith(f"suspended by installing {names['pkg']} 2.0.0")
+        await PackageService(db).uninstall(names["pkg"], actor_user_id=str(admin_user.id))
+
+        await _install(db, admin_user, v1)
+        assert (await _stored(db, overlay["id"])).status == "suspended"
+        assert (await _agent(db, names["ns"])).model is None
+
     async def test_a_detached_target_is_dormant_until_adopted_back(self, client, db, admin_user, names):
         await _install(db, admin_user, _package(names, "1.0.0", {"reviewer": {}}))
         await _overlay(client, admin_user, names, "reviewer", model={"set": "m"})

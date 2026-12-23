@@ -414,16 +414,18 @@ async def _check_one(
     ctx: ApplyContext, row: Overlay, *, install_name: str, package_name: str, config: Any,
     previous: Optional[Package], removed: frozenset, adopt_unmanaged: bool, applier: ResourceApplier,
 ) -> OverlayCheck:
+    # Suspended first: an operator's decision outlasts whichever package is
+    # installed under the name meanwhile (record_checks leaves it as is).
+    if row.status == SUSPENDED:
+        return OverlayCheck(
+            row, SUSPENDED,
+            f"{row.status_reason or 'suspended'} (write the overlay again to resume it)",
+        )
     if row.target_package_name != package_name:
         return OverlayCheck(
             row, DORMANT,
             f"bound to package '{row.target_package_name}', but '{install_name}' is package "
             f"'{package_name}'",
-        )
-    if row.status == SUSPENDED:
-        return OverlayCheck(
-            row, SUSPENDED,
-            f"{row.status_reason or 'suspended'} (write the overlay again to resume it)",
         )
     target = await _find_unlocked(ctx, applier, row.target_key)
     entry = config_entry(config, row.target_kind, row.target_key)
