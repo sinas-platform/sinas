@@ -197,7 +197,7 @@ class ConfigApplyService:
                     self._pending_references[kind][f"{namespace}/{name}"] = False
         if "llmProviders" not in self.skip_resource_types:
             self._pending_references["llmProviders"] = {
-                item.name: True for item in config.spec.llmProviders
+                item.name: item.isActive is not False for item in config.spec.llmProviders
             }
         self._pending_references["secrets"] = {name: True for name in self.supplied_secrets}
         # Identity providers grant roles by name; roles apply first.
@@ -207,10 +207,14 @@ class ConfigApplyService:
             merged = self._pending_references.setdefault(kind, {})
             for key, active in keys.items():
                 merged.setdefault(key, active)
-        if getattr(config.spec, "overlays", None) and "overlays" not in self.skip_resource_types:
+        if (
+            getattr(config.spec, "overlays", None) or self.prune_missing
+        ) and "overlays" not in self.skip_resource_types:
             # Overlay writes re-derive package rows, never interleaved with a
             # package install: the packages lock comes before any row lock
-            # this apply takes (lock order: see lock_packages).
+            # this apply takes (lock order: see lock_packages). A prune may
+            # delete an overlay the config no longer declares, which writes
+            # its target too.
             from app.services.package_dependencies import lock_packages
 
             await lock_packages(self.db)

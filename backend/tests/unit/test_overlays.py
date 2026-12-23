@@ -95,8 +95,10 @@ def _config(spec: dict, name: str = "org") -> SinasConfig:
     )
 
 
-async def _apply(db: AsyncSession, user: User, spec: dict, *, dry_run=False):
-    svc = ConfigApplyService(db, "org", owner_user_id=str(user.id), auto_commit=False)
+async def _apply(db: AsyncSession, user: User, spec: dict, *, dry_run=False, prune=False):
+    svc = ConfigApplyService(
+        db, "org", owner_user_id=str(user.id), auto_commit=False, prune_missing=prune,
+    )
     return await svc.apply_config(_config(spec), dry_run=dry_run)
 
 
@@ -444,6 +446,36 @@ class TestStatuses:
         await _install(db, admin_user, names, version="1.0.1")
         assert (await _agent(db, names["ns"])).model is None
 
+    async def test_rebinding_to_another_package_name_takes_the_old_binding_back(
+        self, client, db, admin_user, names
+    ):
+        """A PUT changing only the declared package name makes the overlay
+        dormant: what it set on the agent goes back to the package's."""
+        await _install(db, admin_user, names)
+        h = auth_headers(admin_user)
+        r = await client.post("/api/v1/overlays", headers=h, json={
+            "target": {"package": names["pkg"], "key": f"{names['ns']}/reviewer"}, "model": {"set": "m"},
+        })
+        assert r.status_code == 201, r.text
+        overlay_id = r.json()["id"]
+        assert (await _agent(db, names["ns"])).model == "m"
+
+        r = await client.put(f"/api/v1/overlays/{overlay_id}", headers=h, json={
+            "target": {"package": names["pkg"], "packageName": "another-package", "key": f"{names['ns']}/reviewer"},
+            "model": {"set": "m"},
+        })
+        assert r.status_code == 200, r.text
+        assert r.json()["status"] == "dormant"
+        assert (await _agent(db, names["ns"])).model is None
+
+        # And back: it applies again.
+        r = await client.put(f"/api/v1/overlays/{overlay_id}", headers=h, json={
+            "target": {"package": names["pkg"], "packageName": names["pkg"], "key": f"{names['ns']}/reviewer"},
+            "model": {"set": "m"},
+        })
+        assert r.status_code == 200, r.text
+        assert (await _agent(db, names["ns"])).model == "m"
+
     async def test_dormant_once_detached(self, client, db, admin_user, names):
         await _install(db, admin_user, names)
         h = auth_headers(admin_user)
@@ -559,6 +591,54 @@ class TestConfigAndExport:
         # And re-applying it changes nothing.
         result = await _apply(db, admin_user, {"overlays": mine})
         assert result.summary.unchanged.get("overlays") == 1
+
+    async def test_a_pruned_overlay_is_deleted_and_its_agent_reset(self, db, admin_user, names):
+        """A config that no longer declares its overlay, applied with prune,
+        removes it, and the agent goes back to the package's."""
+        await _install(db, admin_user, names)
+        overlay = {
+            "target": {"package": names["pkg"], "key": f"{names['ns']}/reviewer"},
+            "systemPrompt": {"append": "Org rules."}, "model": {"set": "m"},
+        }
+        result = await _apply(db, admin_user, {"overlays": [overlay]})
+        assert result.success, result.errors
+        assert (await _agent(db, names["ns"])).model == "m"
+
+        preview = await _apply(db, admin_user, {"overlays": []}, prune=True, dry_run=True)
+        assert preview.success, preview.errors
+        assert preview.summary.deleted.get("overlays") == 1
+        assert await db.scalar(select(Overlay).where(Overlay.target_package == names["pkg"])) is not None
+
+        result = await _apply(db, admin_user, {"overlays": []}, prune=True)
+        assert result.success, result.errors
+        assert result.summary.deleted.get("overlays") == 1
+        assert await db.scalar(select(Overlay).where(Overlay.target_package == names["pkg"])) is None
+        agent = await _agent(db, names["ns"])
+        assert (agent.model, agent.system_prompt) == (None, "Review.")
+        assert agent.managed_by == f"pkg:{names['pkg']}"
+
+    async def test_a_preview_accepts_a_provider_the_same_config_creates(self, db, admin_user, names):
+        await _install(db, admin_user, names)
+        provider = f"prov-{names['org']}"
+
+        def spec(**provider_extra):
+            return {
+                "llmProviders": [{"name": provider, "type": "openai", "models": ["m"], **provider_extra}],
+                "overlays": [{
+                    "target": {"package": names["pkg"], "key": f"{names['ns']}/reviewer"},
+                    "llmProviderName": {"set": provider},
+                }],
+            }
+
+        result = await _apply(db, admin_user, spec(), dry_run=True)
+        assert result.success, result.errors
+        # One the same config switches off fails, as the apply would.
+        result = await _apply(db, admin_user, spec(isActive=False), dry_run=True)
+        assert not result.success
+        assert "switched off" in result.errors[0]
+        # And the apply itself.
+        result = await _apply(db, admin_user, spec())
+        assert result.success, result.errors
 
     async def test_a_config_preview_refuses_what_the_apply_would(self, db, admin_user, names):
         await _install(db, admin_user, names)

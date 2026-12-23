@@ -296,7 +296,9 @@ class OverlayApplier(ResourceApplier[OverlaySpec]):
     config_section = "overlays"
     spec_model = OverlaySpec
     model = Overlay
-    deleted_with_package = False
+    # deleted_with_package stays on: no package owns an overlay (packages
+    # never declare one), so an uninstall finds none to delete, while a
+    # config apply with prune removes one its file no longer declares.
     takes_package_lock = True
 
     def key_of(self, spec: OverlaySpec) -> str:
@@ -357,7 +359,9 @@ class OverlayApplier(ResourceApplier[OverlaySpec]):
         # packages lock before any row lock).
         await lock_packages(ctx.db)
         spec = await self._with_package_name(spec, ctx)
-        existing = kwargs.get("existing")
+        # The binding before this write: the row being edited (REST passes
+        # it, and it may be under another key), else the one under this key.
+        existing = kwargs.get("existing") or await self.find(ctx, spec.key)
         before = (existing.target_kind, existing.target_package, existing.target_key,
                   existing.target_package_name) if existing is not None else None
         before_id = existing.id if existing is not None else None
@@ -375,8 +379,12 @@ class OverlayApplier(ResourceApplier[OverlaySpec]):
                     ctx, spec.target.kind, spec.target.package, spec.target.key,
                     spec.target.package_name, layer, cause=f"overlay:{overlay_id or 'new'}",
                 )
-                if before is not None and before[:3] != (spec.target.kind, spec.target.package, spec.target.key):
-                    # Moved to another target: the old one goes back to the package's.
+                after = (spec.target.kind, spec.target.package, spec.target.key, spec.target.package_name)
+                if before is not None and before != after:
+                    # Bound elsewhere (another target, or the same one under
+                    # another declared package name): the old binding goes
+                    # back to the package's. One that isn't in force (dormant)
+                    # has nothing to take back.
                     await self.rederive(ctx, *before, None, cause=f"overlay:{before_id}")
                 if result.obj is not None and not ctx.dry_run:
                     await self.record_status(ctx, result.obj)
@@ -437,8 +445,14 @@ class OverlayApplier(ResourceApplier[OverlaySpec]):
 
 
 async def _check_provider_usable(ctx: ApplyContext, name: Optional[str]) -> None:
-    """Setting llmProviderName: the provider must exist and be switched on."""
+    """Setting llmProviderName: the provider must exist and be switched on.
+    A preview accepts one the same config declares (switched on), as the
+    real apply creates it first."""
     if not name:
+        return
+    if ctx.declared("llmProviders", name):
+        if not ctx.declared("llmProviders", name, active=True):
+            raise ApplierError(f"LLM provider '{name}' is switched off")
         return
     from app.models.llm_provider import LLMProvider
     from app.services.resources.base import ReferenceNotFound
