@@ -307,6 +307,33 @@ export function operationsFromDraft(draft: OverlayDraft): { operations: OverlayO
   return { operations, errors };
 }
 
+/** The fields the overlay still changes but the package now locks (an
+ * update locked them after the overlay was written), by config name. The
+ * server refuses a save that keeps them: remove them first (clearField). */
+export function lockedInUse(operations: OverlayOperations, locked: string[] | undefined): string[] {
+  if (!locked?.length) return [];
+  return OVERLAY_FIELDS.filter((f) => f.field in operations && locked.includes(f.name)).map((f) => f.name);
+}
+
+/** The draft without the organization's change to one field (canonical or
+ * config name): what the package says applies there again. */
+export function clearField(draft: OverlayDraft, name: string): OverlayDraft {
+  const f = overlayField(name);
+  if (!f) return draft;
+  switch (f.op) {
+    case 'list':
+      return { ...draft, lists: { ...draft.lists, [f.field]: { add: [], remove: [] } } };
+    case 'append':
+      return { ...draft, append: '' };
+    case 'set':
+      return { ...draft, sets: { ...draft.sets, [f.field]: { on: false, value: '' } } };
+    case 'remove':
+      return { ...draft, removeTools: [] };
+    case 'approvals':
+      return { ...draft, approvals: { askByDefault: false, rules: [] } };
+  }
+}
+
 /** The body for POST /overlays (with a target) or PUT /overlays/{id}
  * (without: the whole overlay is replaced, so every operation is sent). */
 export function overlayPayload(draft: OverlayDraft, operations: OverlayOperations, target?: OverlayTarget) {

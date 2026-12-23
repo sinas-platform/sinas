@@ -8,11 +8,14 @@ import {
   LIST_FIELDS,
   SET_FIELDS,
   allLocked,
+  clearField,
   draftFromOperations,
   entryText,
   layerRows,
+  lockedInUse,
   lockedReason,
   newAddEntry,
+  operationText,
   operationsFromDraft,
   overlayField,
   overlayPayload,
@@ -290,13 +293,24 @@ function OverlayEditor({ info, install, overlay, suggestions, connectorOperation
   ];
   const lockOf = (name: string) => lockedReason(name, info.locked, install);
   const update = (patch: Partial<OverlayDraft>) => setDraft((d) => ({ ...d, ...patch }));
+  // Changes to fields a package update locked since: shown, not editable,
+  // and removable one by one (the server refuses a save that keeps them).
+  const blocked = lockedInUse(operations, info.locked);
+  const lockedChange = (name: string) => {
+    const f = overlayField(name);
+    if (!f || !blocked.includes(name)) return {};
+    return {
+      inUse: operationText(f.field, operations[f.field]) ?? 'changed',
+      onRemove: () => setDraft((d) => clearField(d, name)),
+    };
+  };
 
   return (
     <form
       className="space-y-5 border-t border-line-soft pt-4"
       onSubmit={(e) => {
         e.preventDefault();
-        if (!invalid && !nothing) save.mutate();
+        if (!invalid && !nothing && blocked.length === 0) save.mutate();
       }}
     >
       {!info.owned_by_package && (
@@ -311,7 +325,7 @@ function OverlayEditor({ info, install, overlay, suggestions, connectorOperation
           const list = draft.lists[f.field];
           const open = baseEntries.length > 0 || list.add.length > 0 || list.remove.length > 0;
           return (
-            <FieldBlock key={f.field} name={f.name} label={f.label} lock={lockOf(f.name)} errors={fieldErrors(f.name)} collapsible open={open}>
+            <FieldBlock key={f.field} name={f.name} label={f.label} lock={lockOf(f.name)} {...lockedChange(f.name)} errors={fieldErrors(f.name)} collapsible open={open}>
               <ListEditor
                 field={f.field}
                 baseEntries={baseEntries}
@@ -326,7 +340,7 @@ function OverlayEditor({ info, install, overlay, suggestions, connectorOperation
       </Section>
 
       <Section title="Instructions">
-        <FieldBlock name="systemPrompt" label="Added after the package's instructions" lock={lockOf('systemPrompt')} errors={fieldErrors('systemPrompt')}>
+        <FieldBlock name="systemPrompt" label="Added after the package's instructions" lock={lockOf('systemPrompt')} {...lockedChange('systemPrompt')} errors={fieldErrors('systemPrompt')}>
           {base.system_prompt && (
             <details className="text-xs text-gray-500 mb-2">
               <summary className="cursor-pointer">The package's instructions</summary>
@@ -349,7 +363,7 @@ function OverlayEditor({ info, install, overlay, suggestions, connectorOperation
           const setOn = (on: boolean) => update({ sets: { ...draft.sets, [f.field]: { ...s, on } } });
           const setVal = (value: string) => update({ sets: { ...draft.sets, [f.field]: { ...s, value } } });
           return (
-            <FieldBlock key={f.field} name={f.name} label={f.label} lock={lockOf(f.name)} errors={fieldErrors(f.name)}>
+            <FieldBlock key={f.field} name={f.name} label={f.label} lock={lockOf(f.name)} {...lockedChange(f.name)} errors={fieldErrors(f.name)}>
               <div className="flex items-start gap-3">
                 <label className="flex items-center gap-2 text-sm text-gray-300 pt-2 whitespace-nowrap">
                   <input type="checkbox" checked={s.on} onChange={(e) => setOn(e.target.checked)} className="w-4 h-4 rounded border-line" />
@@ -375,7 +389,7 @@ function OverlayEditor({ info, install, overlay, suggestions, connectorOperation
                   ) : (
                     <input
                       type={f.field === 'model' ? 'text' : 'number'}
-                      step={f.field === 'temperature' ? '0.1' : '1'}
+                      step={f.field === 'temperature' ? 'any' : '1'}
                       value={s.value}
                       disabled={!s.on}
                       onChange={(e) => setVal(e.target.value)}
@@ -392,7 +406,7 @@ function OverlayEditor({ info, install, overlay, suggestions, connectorOperation
       </Section>
 
       <Section title="Platform tools" help="You can switch off platform tools the package turns on, not switch new ones on.">
-        <FieldBlock name="systemTools" label="Switch off" lock={lockOf('systemTools')} errors={fieldErrors('systemTools')}>
+        <FieldBlock name="systemTools" label="Switch off" lock={lockOf('systemTools')} {...lockedChange('systemTools')} errors={fieldErrors('systemTools')}>
           {(() => {
             const names: string[] = [
               ...new Set([
@@ -423,7 +437,7 @@ function OverlayEditor({ info, install, overlay, suggestions, connectorOperation
       </Section>
 
       <Section title="Approvals" help="Only stricter: your rules come before the package's and can only ask.">
-        <FieldBlock name="toolApprovals" label="Ask before tools run" lock={lockOf('toolApprovals')} errors={fieldErrors('toolApprovals')}>
+        <FieldBlock name="toolApprovals" label="Ask before tools run" lock={lockOf('toolApprovals')} {...lockedChange('toolApprovals')} errors={fieldErrors('toolApprovals')}>
           <label className="flex items-center gap-2 text-sm text-gray-300">
             <input
               type="checkbox"
@@ -482,13 +496,23 @@ function OverlayEditor({ info, install, overlay, suggestions, connectorOperation
       )}
 
       <div className="flex items-center justify-end gap-2">
-        {nothing && (
+        {blocked.length > 0 && (
+          <span className="text-xs text-yellow-400 mr-auto">
+            Package "{install}" no longer lets you change {blocked.map((n) => overlayField(n)?.label ?? n).join(', ')}.
+            Remove those changes to save the rest.
+          </span>
+        )}
+        {blocked.length === 0 && nothing && (
           <span className="text-xs text-gray-500 mr-auto">
             {overlay ? 'Nothing left to adapt: use Reset to package instead.' : 'Nothing adapted yet.'}
           </span>
         )}
         <button type="button" onClick={onCancel} className="btn btn-secondary text-sm">Cancel</button>
-        <button type="submit" disabled={save.isPending || invalid || nothing} className="btn btn-primary text-sm">
+        <button
+          type="submit"
+          disabled={save.isPending || invalid || nothing || blocked.length > 0}
+          className="btn btn-primary text-sm"
+        >
           {save.isPending ? 'Saving...' : 'Save adaptation'}
         </button>
       </div>
@@ -509,7 +533,8 @@ function Section({ title, help, children }: { title: string; help?: string; chil
 }
 
 /** One adaptable field: disabled with the reason when the package locks it,
- * with what was wrong with it underneath. */
+ * with what was wrong with it underneath. A change the overlay already makes
+ * to a field locked since (`inUse`) can still be removed (`onRemove`). */
 function FieldBlock({
   name,
   label,
@@ -517,6 +542,8 @@ function FieldBlock({
   errors,
   collapsible = false,
   open = true,
+  inUse,
+  onRemove,
   children,
 }: {
   name: string;
@@ -525,6 +552,8 @@ function FieldBlock({
   errors: string[];
   collapsible?: boolean;
   open?: boolean;
+  inUse?: string;
+  onRemove?: () => void;
   children: ReactNode;
 }) {
   const body = (
@@ -533,6 +562,22 @@ function FieldBlock({
         <p className="text-xs text-gray-500 flex items-center gap-1.5 mb-2">
           <Lock className="w-3 h-3" /> {lock}
         </p>
+      )}
+      {lock && inUse && (
+        <div className="flex items-start justify-between gap-3 p-2 mb-2 rounded bg-yellow-900/20 border border-yellow-900/30">
+          <p className="text-xs text-yellow-400 min-w-0 break-words">
+            Your organization's change here is no longer allowed: {inUse}
+          </p>
+          {onRemove && (
+            <button
+              type="button"
+              onClick={onRemove}
+              className="text-xs text-yellow-300 hover:text-yellow-200 underline whitespace-nowrap"
+            >
+              Remove this change
+            </button>
+          )}
+        </div>
       )}
       <fieldset disabled={!!lock} className={`border-0 p-0 m-0 min-w-0 ${lock ? 'opacity-50' : ''}`}>
         {children}
@@ -550,7 +595,7 @@ function FieldBlock({
   );
   if (collapsible) {
     return (
-      <details open={open || errors.length > 0} className="border border-line-soft rounded-lg" data-field={name}>
+      <details open={open || errors.length > 0 || !!inUse} className="border border-line-soft rounded-lg" data-field={name}>
         <summary className="cursor-pointer px-3 py-2 hover:bg-hover rounded-lg">{head}</summary>
         <div className="px-3 pb-3">{body}</div>
       </details>
