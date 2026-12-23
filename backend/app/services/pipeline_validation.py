@@ -9,7 +9,13 @@ targets fail at run time with a clear error, matching the rest of config apply.
 import re
 from typing import Any, Optional
 
-from app.services.pipeline_mapping import validate_expression, validate_template
+from app.core.config import settings
+from app.services.pipeline_mapping import (
+    root_fields,
+    template_expressions,
+    validate_expression,
+    validate_template,
+)
 
 STEP_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]*$")
 REF_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_-]*/[a-zA-Z_][a-zA-Z0-9_-]*$")
@@ -23,14 +29,20 @@ STEP_TYPES = ("connector", "function", "agent", "query", "load")
 # accept their `.$` expression variant.
 _COMMON_KEYS = {"name", "type", "input", "input.$", "retry"}
 _ALLOWED_KEYS: dict[str, set[str]] = {
-    "connector": _COMMON_KEYS | {"connector", "operation", "cursor", "allowStatuses", "paginate"},
-    "function": _COMMON_KEYS | {"function", "cursor"},
+    "connector": _COMMON_KEYS | {"connector", "operation", "cursor", "allowStatuses", "paginate", "forEach"},
+    "function": _COMMON_KEYS | {"function", "cursor", "forEach"},
     "agent": _COMMON_KEYS | {"agent", "message", "message.$"},
     "query": _COMMON_KEYS | {"query"},
     "load": {"name", "type", "retry", "connection", "table", "primaryKey.$", "items.$"},
 }
 
 _BACKOFFS = ("none", "linear", "exponential")
+
+FOREACH_STEP_TYPES = ("connector", "function")
+_FOREACH_KEYS = {"items.$", "maxItems", "concurrency", "distinct", "onItemError"}
+_ON_ITEM_ERROR = ("fail", "skip")
+# Names a forEach step adds to the context of its per-item input.
+_ITEM_NAMES = {"item", "index"}
 
 
 def _validate_retry(retry: Any, where: str) -> list[str]:
@@ -68,6 +80,91 @@ def _validate_cursor(cursor: Any, where: str) -> list[str]:
     return errors
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_foreach(cfg: Any, where: str) -> list[str]:
+    if not isinstance(cfg, dict):
+        return [f"{where}: forEach must be an object with 'items.$' and 'maxItems'"]
+    errors = []
+    if "forEach" in cfg:
+        errors.append(f"{where}: forEach can't be nested")
+    unknown = set(cfg) - _FOREACH_KEYS - {"forEach"}
+    if unknown:
+        errors.append(f"{where}: unknown forEach keys: {sorted(unknown)}")
+
+    items = cfg.get("items.$")
+    if not isinstance(items, str):
+        errors.append(f"{where}: forEach.items.$ is required (JMESPath expression for the list)")
+    else:
+        errors.extend(validate_expression(items, f"{where}.forEach.items.$"))
+        used = root_fields(items) & _ITEM_NAMES
+        if used:
+            errors.append(
+                f"{where}: forEach.items.$ can't use {sorted(used)}; they exist only "
+                "while each item's input is built"
+            )
+
+    cap = settings.pipeline_foreach_max_items
+    if "maxItems" not in cfg:
+        errors.append(f"{where}: forEach.maxItems is required (at most {cap})")
+    elif not _is_int(cfg["maxItems"]) or cfg["maxItems"] < 1:
+        errors.append(f"{where}: forEach.maxItems must be a positive integer")
+    elif cfg["maxItems"] > cap:
+        errors.append(
+            f"{where}: forEach.maxItems {cfg['maxItems']} is over the limit of {cap} "
+            "(PIPELINE_FOREACH_MAX_ITEMS)"
+        )
+
+    if "concurrency" in cfg:
+        conc_cap = settings.pipeline_foreach_max_concurrency
+        conc = cfg["concurrency"]
+        if not _is_int(conc) or conc < 1:
+            errors.append(f"{where}: forEach.concurrency must be a positive integer")
+        elif conc > conc_cap:
+            errors.append(
+                f"{where}: forEach.concurrency {conc} is over the limit of {conc_cap} "
+                "(PIPELINE_FOREACH_MAX_CONCURRENCY)"
+            )
+
+    if "distinct" in cfg and not isinstance(cfg["distinct"], bool):
+        errors.append(f"{where}: forEach.distinct must be true or false")
+
+    if cfg.get("onItemError", "fail") not in _ON_ITEM_ERROR:
+        errors.append(f"{where}: forEach.onItemError must be one of {_ON_ITEM_ERROR}")
+    return errors
+
+
+def _step_expressions(step: dict[str, Any]) -> list[str]:
+    """Expressions evaluated against the run context when the step's input
+    (or agent message) is built."""
+    exprs: list[str] = []
+    if isinstance(step.get("input.$"), str):
+        exprs.append(step["input.$"])
+    if isinstance(step.get("input"), dict):
+        exprs.extend(template_expressions(step["input"]))
+    if isinstance(step.get("message.$"), str):
+        exprs.append(step["message.$"])
+    cursor = step.get("cursor")
+    if isinstance(cursor, dict):
+        for key in ("initial.$", "path"):
+            if isinstance(cursor.get(key), str):
+                exprs.append(cursor[key])
+    # A load step's items.$ reads the run context; its primaryKey.$ is
+    # evaluated per loaded item, with `item` bound, so it isn't listed.
+    if step.get("type") == "load" and isinstance(step.get("items.$"), str):
+        exprs.append(step["items.$"])
+    return exprs
+
+
+def _item_names_used(exprs: list[str]) -> set[str]:
+    used: set[str] = set()
+    for expr in exprs:
+        used |= root_fields(expr) & _ITEM_NAMES
+    return used
+
+
 def _validate_step(step: Any, index: int) -> list[str]:
     where = f"steps[{index}]"
     if not isinstance(step, dict):
@@ -86,6 +183,14 @@ def _validate_step(step: Any, index: int) -> list[str]:
         return errors
 
     unknown = set(step) - _ALLOWED_KEYS[step_type]
+    if "forEach" in unknown:
+        unknown.discard("forEach")
+        errors.append(
+            f"{where}: forEach is only supported on {' and '.join(FOREACH_STEP_TYPES)} steps"
+        )
+    if "forEach.$" in unknown:
+        unknown.discard("forEach.$")
+        errors.append(f"{where}: use 'forEach: {{items.$: <expression>, maxItems: N}}', not 'forEach.$'")
     if unknown:
         errors.append(f"{where}: unknown keys for type '{step_type}': {sorted(unknown)}")
 
@@ -144,6 +249,20 @@ def _validate_step(step: Any, index: int) -> list[str]:
 
     if "cursor" in step:
         errors.extend(_validate_cursor(step["cursor"], where))
+
+    if step_type in FOREACH_STEP_TYPES and "forEach" in step:
+        errors.extend(_validate_foreach(step["forEach"], where))
+        if "cursor" in step:
+            errors.append(
+                f"{where}: a forEach step can't declare cursor; put the cursor on the "
+                "list step before it"
+            )
+    else:
+        used = _item_names_used(_step_expressions(step))
+        if used:
+            errors.append(
+                f"{where}: uses {sorted(used)}, which exist only inside a forEach step"
+            )
 
     if "retry" in step:
         errors.extend(_validate_retry(step["retry"], where))
@@ -217,5 +336,12 @@ def validate_pipeline_definition(
             errors.extend(validate_expression(output_mapping["output.$"], "output.$"))
         elif "output" in output_mapping:
             errors.extend(validate_template(output_mapping["output"], "output"))
+        if isinstance(output_mapping, dict):
+            exprs = template_expressions(output_mapping)
+            used = _item_names_used(exprs)
+            if used:
+                errors.append(
+                    f"output uses {sorted(used)}, which exist only inside a forEach step"
+                )
 
     return errors

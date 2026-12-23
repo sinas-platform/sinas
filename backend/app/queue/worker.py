@@ -157,12 +157,14 @@ async def execute_function_job(ctx: dict, **kwargs: Any) -> Any:
     # Read fields from initial status to preserve across updates
     enqueued_at = None
     trigger_type_val = None
+    initial_status = None
     raw = await redis.get(f"{JOB_STATUS_PREFIX}{job_id}")
     if raw:
         try:
             initial = json.loads(raw)
             enqueued_at = initial.get("enqueued_at")
             trigger_type_val = initial.get("trigger_type")
+            initial_status = initial.get("status")
         except (json.JSONDecodeError, TypeError):
             pass
 
@@ -176,9 +178,13 @@ async def execute_function_job(ctx: dict, **kwargs: Any) -> Any:
         "enqueued_at": enqueued_at,
     }
 
-    # A re-run (after a deferral or a failed attempt) of an execution that
-    # was cancelled in the meantime: drop it.
-    if job_try > 1 and await _execution_cancelled(execution_id):
+    # Cancelled before it started (queue_service.cancel_job marks the status
+    # key; e.g. a pipeline forEach that stopped waiting for this item), or a
+    # re-run (after a deferral or a failed attempt) of an execution that was
+    # cancelled in the meantime: drop it.
+    if initial_status == "cancelled" or (
+        job_try > 1 and await _execution_cancelled(execution_id)
+    ):
         logger.info(f"Function job {job_id} was cancelled while waiting; not re-running it")
         await redis.set(
             f"{JOB_STATUS_PREFIX}{job_id}",
