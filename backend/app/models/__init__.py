@@ -18,6 +18,7 @@ from .ratecard_cache import RatecardCache
 from .mcp_server import McpServer
 
 from .dependency import Dependency
+from .overlay import Overlay
 from .package import Package
 from .query import Query
 from .pending_approval import PendingToolApproval
@@ -59,6 +60,7 @@ __all__ = [
     "Function",
     "FunctionVersion",
     "Webhook",
+    "Overlay",
     "ChatWakeup",
     "McpTask",
     "PackageRepository",

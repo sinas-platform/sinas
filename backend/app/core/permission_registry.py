@@ -19,6 +19,9 @@ from typing import Any
 # package (POST /api/v1/packages/{install}/detach), after which it is a
 # manual resource the package no longer manages.
 #
+# `adapt` (agents): write the overlay that adapts a package's agent
+# (/api/v1/overlays). Checked on the target: sinas.agents/<ns>/<name>.adapt.
+#
 # Each entry describes a permission resource.
 #   resource  — the dotted resource identifier (after "sinas.")
 #   actions   — list of action verbs evaluated in the code
@@ -30,7 +33,7 @@ PERMISSION_REGISTRY: list[dict[str, Any]] = [
     {
         "resource": "agents",
         "description": "AI agents",
-        "actions": ["create", "read", "update", "delete", "chat", "detach"],
+        "actions": ["create", "read", "update", "delete", "chat", "detach", "adapt"],
         "namespaced": True,
     },
     {

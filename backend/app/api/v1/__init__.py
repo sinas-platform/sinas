@@ -21,6 +21,7 @@ from .endpoints import (
 
     messages,
     dependencies,
+    overlays,
     packages,
     pipelines,
     queries,
@@ -86,6 +87,7 @@ router.include_router(retention.router)
 
 # Package routes
 router.include_router(packages.router)
+router.include_router(overlays.router)
 
 # Configuration routes
 router.include_router(config.router, prefix="/config", tags=["config"])
