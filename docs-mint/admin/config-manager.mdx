@@ -34,9 +34,12 @@ spec:
   webhooks:            # HTTP triggers for functions
   schedules:           # Cron-based triggers
   databaseTriggers:    # CDC polling triggers
+  overlays:            # Your adaptations of packages' agents
 ```
 
 All sections are optional — include only what you need.
+
+`overlays` adapt agents a package installed without taking them away from the package: see [Adapting a package's resources](/admin/packages#adapting-a-packages-resources-overlays) for the fields and an example.
 
 **Key behaviors:**
 

@@ -46,6 +46,7 @@ spec:
 
 - Resources created by packages are tagged with `managed_by: "pkg:<name>"`
 - **Read-only**: a package's resources can't be edited or deleted directly (see [Package resources are read-only](#package-resources-are-read-only)); switching one off is allowed, and **Detach** turns one into a resource you manage by hand
+- **Adapt**: your organization can adapt a package's agent with an overlay (add tools, add instructions, choose the model, make it stricter) and keep getting the package's updates (see [Adapting a package's resources](#adapting-a-packages-resources-overlays))
 - **Uninstall**: Deletes all resources where `managed_by = "pkg:<name>"` + the package record
 - **Upgrade**: Re-installing an existing package updates its resources in place (idempotent apply)
 - **Excluded types**: Packages cannot include users, LLM providers, database connections or package repositories (these are environment-specific). A package can define roles but never assign them.
@@ -61,7 +62,7 @@ Agent 'support/triage' belongs to package 'support-desk'. Adapt it
 (POST /api/v1/packages/support-desk/detach) first.
 ```
 
-In the console, **Edit** and **Delete** are off on such a resource, with a note naming the package.
+In the console, **Edit** and **Delete** are off on such a resource, with a note naming the package. To change a package's agent for your organization while the package keeps updating it, [adapt it](#adapting-a-packages-resources-overlays).
 
 **Operator state stays yours.** A change that only touches operator state goes through, and the resource stays the package's: switching it on or off (`isActive`), making an agent the default (`isDefault`), a function's `sharedPool` and `requiresApproval`, a secret's value and description, a dependency's version. The package keeps your value on upgrade unless it declares the field itself. Deleting is not operator state: to stop using an agent of a package, switch it off.
 
@@ -99,6 +100,131 @@ To hand such resources back to the package, install (or update) it with **Take o
 - manages them from then on: an upgrade updates them, and **uninstalling the package deletes them**, except kinds a package never deletes (dependencies, secrets, LLM providers, database connections), which stay installed. The install dialog says which.
 
 A preview with `adoptUnmanaged: true` lists these resources as updates, each with a warning, and changes nothing. A resource that another package or a config manages is still skipped: the option only applies to resources nobody manages. The default roles are never taken over. Shared secrets are the exception: a package already fills in an existing secret (for its secret variables) and never deletes one. Only a secret you detached from a package needs `adoptUnmanaged` to be taken back.
+
+## Adapting a package's resources (overlays)
+
+A package's agent rarely fits an organization exactly: you want your own tools on it, a line of instructions, another model, or approval before it does something. Editing it would take it away from the package (see [Detaching](#detaching-a-resource-from-its-package)). An **overlay** adapts it instead.
+
+An overlay is your organization's own resource, separate from the package. It holds *changes*, not a copy: "add this function", "append these instructions", "use this model". Sinas layers them over the package's version and stores the result on the agent, which stays the package's. So:
+
+- the package keeps updating the agent: an upgrade changes what it ships, and your changes are layered over the new version;
+- chats, the API and export read the adapted agent like any agent; nothing is merged while a chat runs;
+- uninstalling the package still removes the agent (the overlay stays, see [Upgrades and uninstall](#upgrades-and-uninstall));
+- the change history shows both: the overlay's own revisions, and the agent's with cause `overlay:<id>` (an upgrade's have cause `package:<name>@<version>`).
+
+Overlays adapt **agents** for now. There is at most one overlay per agent; when several teams need changes, they edit the same one.
+
+### What an overlay can change
+
+| Agent field | What an overlay can do |
+|---|---|
+| `enabledFunctions`, `enabledConnectors`, `enabledQueries`, `enabledSkills`, `enabledPipelines`, `enabledAgents`, `enabledMcpServers`, `enabledStores`, `enabledCollections`, `enabledComponents` | `add` and `remove` entries. The result is the package's list, minus what you remove, plus what you add; entries the package adds later still arrive. An added connector can name a subset of its operations. |
+| `systemPrompt` | `append` text. It goes after the package's prompt, under an "Organization instructions" heading. Replacing the package's prompt is not possible. |
+| `llmProviderName`, `model`, `temperature`, `maxTokens`, `providerOverrides` | `set` a value. Yours wins, also when the package changes its own later. `set: null` goes back to the platform default. The provider must exist and be switched on. |
+| `systemTools` | `remove` only: switch off a platform tool the package turns on (code execution, for example). An overlay can't switch one on. |
+| `toolApprovals` | Stricter only, see below. |
+
+Everything else (name, namespace, hooks, input and output schemas, parameters, …) stays the package author's. An overlay that names another field is refused, and so is a result that wouldn't be a valid agent or refers to something that doesn't exist. Most added tools give chat users no right they didn't have: functions, queries, stores, collections, MCP servers and sub-agents still run with the permissions of the user chatting. Two kinds are the agent's grant instead (see [Agent execution & permissions](/platform/rbac) in Role-Based Access Control): a **connector** the overlay adds by its exact name can be used by everyone who can chat with the agent, without a permission of their own on the connector (limited to the operations the entry names), and an added **skill** is available to all of them too. Adding one is granting it, so give `adapt` accordingly.
+
+**Approvals only get stricter.** `toolApprovals.default` can only be set to `ask`. Your `rules` are placed before the package's and can only use `action: ask`. The first matching rule wins, so your `ask` always beats a package's `auto`, and an overlay can never make the agent ask less.
+
+### What the package lets you change (`adaptable`)
+
+Without anything said, every field in the table is adaptable, so existing packages need no change. A package author can lock fields per agent:
+
+```yaml
+agents:
+  - namespace: support
+    name: triage
+    adaptable: false                  # nothing in this agent can be adapted
+  - namespace: support
+    name: billing
+    adaptable:
+      locked: [model, llmProviderName, systemPrompt]
+```
+
+An overlay that changes a locked field is refused when you save it. In the console, locked fields are shown but switched off, with the reason. `adaptable` is only for resources a package ships: a config file or the agents API refuses it.
+
+### In the console
+
+On a package's agent, under the package note:
+
+- **Adapt** (or **Edit adaptation**) opens the editor: per tool list, tick what to remove from the package's entries and add your own; add instructions; set the model fields; switch platform tools off; ask before tools run. What the server refuses is shown next to the field.
+- **Layers** shows, per field, the package's value, your change, and the value in effect now.
+- **Reset to package** deletes the overlay: the agent is back to the package's version at once. The overlay can be restored from the change history.
+
+The overlay's status is shown next to the title.
+
+### Statuses
+
+Each overlay has a status, kept with its reason and the time it was checked. It is worked out again whenever it is read, except a `conflict` or `suspended` status, which stays until the overlay is written again (see each below):
+
+| Status | Meaning |
+|---|---|
+| `applied` | In effect. |
+| `redundant` | In effect, but some changes do nothing: an `add` of something the package now ships itself, a `remove` of something it no longer has. Harmless; tidy it when convenient. |
+| `conflict` | The package changed a field you `set` (found when previewing or installing an upgrade). Your value keeps winning; the preview names the field, the package's old and new value, and yours. It stays on the overlay until you change the overlay (in the console, with a `PUT`, or in a config apply) or a later upgrade finds no conflict, unless the overlay stops applying (it then shows `dormant` or `broken`). |
+| `broken` | It can't apply: the package no longer ships the agent, now locks a field you change, or something you add no longer exists (or the package's upgrade removes it), or the result wouldn't be a valid agent. Also shown between upgrades, for example when your organization deletes a function the overlay adds. |
+| `dormant` | Not in effect: the package isn't installed (under that install name, from that package), or the agent isn't the package's (it was detached). It applies again once it is. |
+| `suspended` | Not in effect: an upgrade suspended it because it was broken (see below). |
+
+### Upgrades and uninstall
+
+Every package preview and install checks each overlay on the install against the new version: the version installed now, the new one, and the overlay. The preview lists them under `overlays` (and per required package it installs first), each with its status and reason; the console's install dialog shows them under **Your organization's adaptations**. Conflicts and redundant changes are warnings.
+
+**A broken overlay stops the install.** The preview shows it as an error and the install is refused (`400`, naming the overlay), unless you choose to suspend it: tick **Install anyway and suspend the broken adaptations** in the install dialog, or pass `suspendBrokenOverlays: true` to `POST /api/v1/packages/install` (and to the preview, to see the result). A suspended overlay is kept and listed, with its reason, but not applied. It stays suspended across later upgrades until someone saves it again (through the console or a `PUT`), after which it applies once it can.
+
+**Uninstall** leaves the install's overlays in place, `dormant` (suspended ones stay suspended). Installing the same package again under the same install name applies them again, after the same check. To remove one for good, delete it.
+
+An overlay is bound to the package, not just to the agent's name: it records the install name and the declared package name, and only applies while the agent belongs to that install of that package. Another package that later installs an agent with the same name never picks it up. Detaching the agent makes its overlay dormant; taking the agent back with `adoptUnmanaged` makes it apply again.
+
+### Overlays in config files
+
+Overlays are a config section of their own, so they can live in git with the rest of your configuration. Packages can't ship overlays.
+
+```yaml
+apiVersion: sinas.co/v1
+kind: SinasConfig
+metadata:
+  name: support-adaptations
+spec:
+  overlays:
+    - target: {kind: agent, package: support-desk, name: support/triage}
+      description: Our tools and house rules for ticket triage
+      enabledFunctions:
+        add: [acme/lookup-contract]
+        remove: [support/escalate-external]
+      enabledConnectors:
+        add:
+          - connector: acme/github
+            operations: [get-issue, list-issue-comments, comment-on-issue]
+      systemPrompt:
+        append: "Answer in Dutch. Look up the customer's contract before promising anything."
+      model: {set: gpt-5.1}
+      llmProviderName: {set: eu-gateway}
+      systemTools: {remove: [codeExecution]}
+      toolApprovals:
+        default: ask
+        rules:
+          - match: "connector__acme__github__comment-on-issue"
+            action: ask
+```
+
+`target.package` is the install name; `target.name` (or `key`) is the agent's `namespace/name`. An overlay for a package that isn't installed yet is `dormant` and applies once it is, so the order of config apply and package install doesn't matter. A full export writes package agents with their effective values; a `managed_only` export (the one for git) writes the overlays and not the package's agents, so applying it to a fresh instance and installing the packages gives the same agents.
+
+### API and permission
+
+```
+GET    /api/v1/overlays                    # List (filter: ?kind=&package=&key=), each with its status now
+GET    /api/v1/overlays/target?package=&key=  # The package's values, the values in effect, locked fields, the overlay's id
+POST   /api/v1/overlays                    # Create: {target: {package, key}, <field>: <operation>, ...}
+GET    /api/v1/overlays/{id}               # One overlay, with its status
+GET    /api/v1/overlays/{id}/status        # Its status, worked out now
+PUT    /api/v1/overlays/{id}               # Replace its changes (the target can't change)
+DELETE /api/v1/overlays/{id}               # Reset to package
+```
+
+Request bodies use the config form above (camelCase, or the snake_case the responses use). Creating, changing and deleting an overlay needs `sinas.agents/<namespace>/<name>.adapt:all` on the agent it adapts, granted through a role. Admins have it through `sinas.*:all`; no other default role does. Reading one needs that or read access to the agent.
 
 ## Package repositories
 
@@ -338,6 +464,8 @@ DELETE /api/v1/packages/{name}        # Uninstall package
 GET    /api/v1/packages/{name}/export # Export original YAML
 POST   /api/v1/packages/{name}/detach # Detach one resource ({kind, key}) from the package
 ```
+
+Install and preview also take `suspendBrokenOverlays` (see [Upgrades and uninstall](#upgrades-and-uninstall)); their responses list the install's overlays under `overlays`.
 
 **Creating a package from existing resources:**
 
