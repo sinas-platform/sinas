@@ -391,6 +391,31 @@ class TestTargetLayers:
         assert r.status_code == 200
 
 
+    async def test_the_audit_log_records_the_permission_that_granted(
+        self, client, db, admin_user, names, monkeypatch
+    ):
+        from app.api.v1.endpoints import overlays as endpoint
+
+        await _install(db, admin_user, names)
+        ns = names["ns"]
+        recorded: list[tuple[str, bool]] = []
+        real = endpoint.set_permission_used
+
+        def record(request, perm, has_perm=True):
+            recorded.append((perm, has_perm))
+            return real(request, perm, has_perm=has_perm)
+
+        monkeypatch.setattr(endpoint, "set_permission_used", record)
+        params = {"package": names["pkg"], "key": f"{ns}/reviewer"}
+        reader = await _user_with(db, f"sinas.agents/{ns}/reviewer.read:all")
+        r = await client.get("/api/v1/overlays/target", params=params, headers=auth_headers(reader))
+        assert r.status_code == 200
+        assert recorded[-1] == (f"sinas.agents/{ns}/reviewer.read:all", True)
+        adapter = await _user_with(db, f"sinas.agents/{ns}/reviewer.adapt:all")
+        r = await client.get("/api/v1/overlays/target", params=params, headers=auth_headers(adapter))
+        assert recorded[-1] == (f"sinas.agents/{ns}/reviewer.adapt:all", True)
+
+
 # --------------------------------------------------------------- what an overlay can't do
 
 
