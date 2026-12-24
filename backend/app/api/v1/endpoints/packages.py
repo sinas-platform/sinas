@@ -75,7 +75,15 @@ async def install_package(
     db: AsyncSession = Depends(get_db),
     current_user_data: tuple = Depends(get_current_user_with_permissions),
 ):
-    """Install a package from YAML content."""
+    """Install a package from YAML content, or upgrade it in place.
+
+    The org's overlays on the package's resources are checked against the
+    new version (the three-way check: the installed version, the new one,
+    the overlay) and listed under `overlays` with their status. A broken
+    overlay refuses the install (400, naming it) unless
+    suspendBrokenOverlays is set: it is then suspended (kept, listed, not
+    applied until written again). Conflicts and redundant operations are
+    warnings; the overlay keeps applying."""
     user_id, permissions = current_user_data
 
     if not check_permission(permissions, "sinas.packages.install:all"):
@@ -96,19 +104,26 @@ async def install_package(
             adopt_unmanaged=body.adoptUnmanaged,
             dependency_variables=body.dependencyVariables,
             allow_breaking_dependents=body.allowBreakingDependents,
+            suspend_broken_overlays=body.suspendBrokenOverlays,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+    checks = service.overlay_checks
     installed_dependencies = service.installed_dependencies
     shown = await _with_status(db, [package] + [p for p, _ in installed_dependencies], PackageResponse)
     return PackageInstallResponse(
         package=shown[0].model_dump(mode="json"),
         apply=apply_result.model_dump(mode="json"),
         dependencies=[
-            {"package": shown_dep.model_dump(mode="json"), "apply": dep_result.model_dump(mode="json")}
-            for shown_dep, (_p, dep_result) in zip(shown[1:], installed_dependencies)
+            {
+                "package": shown_dep.model_dump(mode="json"),
+                "apply": dep_result.model_dump(mode="json"),
+                "overlays": [c.as_dict() for c in checks.get(dep.name, [])],
+            }
+            for shown_dep, (dep, dep_result) in zip(shown[1:], installed_dependencies)
         ],
+        overlays=[c.as_dict() for c in checks.get(package.name, [])],
     )
 
 
@@ -119,7 +134,13 @@ async def preview_package(
     db: AsyncSession = Depends(get_db),
     current_user_data: tuple = Depends(get_current_user_with_permissions),
 ):
-    """Preview a package install (dry run). Returns variable declarations if the package requires input."""
+    """Preview a package install (dry run). Returns variable declarations if the package requires input.
+
+    `overlays` lists the org's overlays on the package's resources, each
+    with its status against the new version: applied, redundant, conflict
+    (the package changed a field the overlay sets; the org's value keeps
+    winning), broken (an error, or with suspendBrokenOverlays a warning and
+    action "suspend"), dormant or suspended."""
     user_id, permissions = current_user_data
 
     if not check_permission(permissions, "sinas.packages.install:all"):
@@ -136,6 +157,7 @@ async def preview_package(
             dependency_variables=body.dependencyVariables,
             allow_breaking_dependents=body.allowBreakingDependents,
             repository=repository,
+            suspend_broken_overlays=body.suspendBrokenOverlays,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -245,7 +267,11 @@ async def uninstall_package(
     db: AsyncSession = Depends(get_db),
     current_user_data: tuple = Depends(get_current_user_with_permissions),
 ):
-    """Uninstall a package and delete all its managed resources."""
+    """Uninstall a package and delete all its managed resources.
+
+    The org's overlays on its resources stay, dormant (GET
+    /api/v1/overlays?package=<name> lists them): they apply again once the
+    same package is installed under this name."""
     user_id, permissions = current_user_data
 
     if not check_permission(permissions, "sinas.packages.delete:all"):

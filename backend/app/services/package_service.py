@@ -273,6 +273,22 @@ def _declared_resources_raw(yaml_content: str) -> dict[str, dict[str, bool]]:
     return out
 
 
+def _overlay_warnings(checks: list, *, installed: bool) -> list[str]:
+    """What an install (or its preview) says about the org's overlays on the
+    package: conflicts and redundant operations (they still apply), broken
+    ones it suspends, and ones suspended before (not applied)."""
+    from app.services.resources import overlays as ov
+
+    out = []
+    for check in checks:
+        if check.status in (ov.CONFLICT, ov.REDUNDANT, ov.SUSPENDED):
+            out.append(check.message())
+        elif check.status == ov.BROKEN and check.action == "suspend":
+            verb = "Suspended" if installed else "Would suspend"
+            out.append(f"{verb} (suspendBrokenOverlays): {check.message()}")
+    return out
+
+
 class PackageInUse(ValueError):
     """An uninstall refused: other installed packages require this one."""
 
@@ -335,6 +351,7 @@ class PackageService:
         adopt_unmanaged: bool = False,
         dependency_variables: Optional[dict[str, dict[str, Any]]] = None,
         allow_breaking_dependents: bool = False,
+        suspend_broken_overlays: bool = False,
     ) -> tuple[Package, ConfigApplyResponse]:
         """
         Install a package from YAML content, with the packages it requires
@@ -359,6 +376,10 @@ class PackageService:
                 install installs as dependencies, by their install name
             allow_breaking_dependents: upgrade even when an installed package
                 requiring this one doesn't accept the new version
+            suspend_broken_overlays: install even though it breaks overlays on
+                the package's resources; those are suspended (kept, listed,
+                not applied) instead of refusing the install. For every
+                package the install installs.
 
         The required packages that aren't installed are installed first, from
         the active package repositories, all in this one transaction: if any
@@ -371,6 +392,9 @@ class PackageService:
         from app.services import package_dependencies as deps
 
         self.installed_dependencies: list[tuple[Package, ConfigApplyResponse]] = []
+        # Each installed package's overlays as the install checked them, by
+        # install name (resources.overlays.OverlayCheck).
+        self.overlay_checks: dict[str, list] = {}
         dependency_variables = dependency_variables or {}
         # Installs and uninstalls one at a time: the plan below reads what is
         # installed, and must still be true at the commit.
@@ -424,6 +448,7 @@ class PackageService:
                     instance=entry.instance,
                     source=(entry.repository, entry.file_url),
                     as_dependency=True,
+                    suspend_broken_overlays=suspend_broken_overlays,
                 )
             except ValueError as e:
                 raise ValueError(
@@ -441,6 +466,7 @@ class PackageService:
             instance=instance,
             source=source,
             adopt_unmanaged=adopt_unmanaged,
+            suspend_broken_overlays=suspend_broken_overlays,
         )
         services.append(service)
         if breaks:
@@ -472,6 +498,7 @@ class PackageService:
         source: Optional[tuple[str, str]] = None,
         adopt_unmanaged: bool = False,
         as_dependency: bool = False,
+        suspend_broken_overlays: bool = False,
     ) -> tuple[Package, ConfigApplyResponse, ConfigApplyService]:
         """One package of an install: applied and recorded, not committed."""
         # The install name first: it may appear inside variable defaults too.
@@ -520,6 +547,28 @@ class PackageService:
                 "pick another instance name or uninstall it first"
             )
 
+        # The org's overlays on this install, checked against the new version
+        # (the three-way check): a broken one refuses the install unless the
+        # operator suspends it; one that doesn't apply is left out of it.
+        from app.services.resources import overlays as ov
+
+        overlay_checks = await ov.check_package_overlays(
+            self.db, install_name=pkg_name, package_name=declared_name, config=config,
+            previous=existing_package, skip_kinds=PACKAGE_SKIP_TYPES,
+            adopt_unmanaged=adopt_unmanaged, pending_references=_declared_resources(config),
+            lock=True,
+        )
+        broken = [c for c in overlay_checks if c.status == ov.BROKEN]
+        if broken and not suspend_broken_overlays:
+            raise ValueError(
+                f"Package not installed as '{pkg_name}': {declared_name} {config.package.version} "
+                f"breaks {len(broken)} overlay(s): {'; '.join(c.message() for c in broken)}. Change "
+                "or delete those overlays first, or install with suspendBrokenOverlays=true to "
+                "suspend them (they stay listed, and aren't applied until written again)."
+            )
+        for check in broken:
+            check.action = "suspend"
+
         # Apply config with package managed_by, skip environment-specific types, no auto-commit
         apply_service = ConfigApplyService(
             db=self.db,
@@ -533,6 +582,7 @@ class PackageService:
             adopt_unmanaged=adopt_unmanaged,
             cause=f"package:{pkg_name}@{config.package.version}",
             package_name=declared_name,
+            pending_overlays=ov.overlays_left_out(overlay_checks),
         )
 
         result = await apply_service.apply_config(config, dry_run=False)
@@ -557,6 +607,11 @@ class PackageService:
 
         # Add validation warnings to result
         result.warnings.extend(validation.warnings)
+        ov.record_checks(
+            overlay_checks, by=f"installing {declared_name} {config.package.version} as '{pkg_name}'"
+        )
+        result.warnings.extend(_overlay_warnings(overlay_checks, installed=True))
+        self.overlay_checks[pkg_name] = overlay_checks
         if broad:
             result.warnings.append(
                 "Accepted broad role permissions (operator consent): " + "; ".join(broad)
@@ -610,6 +665,7 @@ class PackageService:
         dependency_variables: Optional[dict[str, dict[str, Any]]] = None,
         allow_breaking_dependents: bool = False,
         repository: Optional[str] = None,
+        suspend_broken_overlays: bool = False,
     ) -> tuple[ConfigApplyResponse, list[dict], bool, dict[str, Any]]:
         """
         Preview a package install (dry run), with the packages it requires.
@@ -620,9 +676,14 @@ class PackageService:
         Returns:
             Tuple of (ConfigApplyResponse, variable_declarations, requires_input, install_info)
             where install_info is {"instance", "package_name", "multi_instance",
-            "dependencies", "breaks"}: the dependency plan (each entry to
-            install with its own variables and preview) and the installed
-            packages an upgrade would break.
+            "dependencies", "breaks", "overlays"}: the dependency plan (each
+            entry to install with its own variables, preview and overlays),
+            the installed packages an upgrade would break, and the org's
+            overlays on the package's resources, each with its status
+            against the new version (applied, redundant, conflict, broken,
+            dormant, suspended). A broken overlay is an
+            error, or with `suspend_broken_overlays` a warning (it would be
+            suspended).
         """
         from app.services import package_dependencies as deps
 
@@ -656,9 +717,10 @@ class PackageService:
         for entry in plan.entries:
             item = entry.as_dict()
             if entry.status == deps.INSTALL:
-                dep_result, dep_vars, dep_needs, _info, dep_config = await self._preview_one(
+                dep_result, dep_vars, dep_needs, dep_info, dep_config = await self._preview_one(
                     entry.yaml, user_id, variables=dependency_variables.get(entry.install_name),
                     instance=entry.instance, extra_pending=provided,
+                    suspend_broken_overlays=suspend_broken_overlays,
                 )
                 declared = (
                     _declared_resources(dep_config) if dep_config is not None
@@ -672,6 +734,7 @@ class PackageService:
                     "variables": dep_vars,
                     "requires_input": dep_needs,
                     "preview": dep_result.model_dump(mode="json"),
+                    "overlays": dep_info.get("overlays", []),
                 })
             elif entry.status == deps.INVALID and entry.yaml:
                 # Its variables may be what made it invalid (a value that
@@ -684,6 +747,7 @@ class PackageService:
         result, variable_declarations, requires_input, install_info, config = await self._preview_one(
             yaml_content, user_id, variables=variables, instance=instance,
             adopt_unmanaged=adopt_unmanaged, extra_pending=provided,
+            suspend_broken_overlays=suspend_broken_overlays,
         )
 
         version = config.package.version if config is not None else root_meta[1]
@@ -718,13 +782,17 @@ class PackageService:
         instance: Optional[str] = None,
         adopt_unmanaged: bool = False,
         extra_pending: Optional[dict[str, dict[str, bool]]] = None,
+        suspend_broken_overlays: bool = False,
     ) -> tuple[ConfigApplyResponse, list[dict], bool, dict[str, Any], Optional[SinasConfig]]:
         """One package's dry run. `extra_pending`: what the packages planned
         before it declare (see ConfigApplyService.extra_pending_references).
         The last element is the parsed package, or None when it didn't get
         that far (it needs values, or doesn't validate)."""
         install_name, yaml_content, declared_name, multi = resolve_install_name(yaml_content, instance)
-        install_info = {"instance": install_name, "package_name": declared_name, "multi_instance": multi}
+        install_info = {
+            "instance": install_name, "package_name": declared_name, "multi_instance": multi,
+            "overlays": [],
+        }
 
         # Parse first to extract variable declarations (before substitution)
         variable_declarations = self._extract_variable_declarations(yaml_content)
@@ -777,6 +845,26 @@ class PackageService:
         pkg_name = install_name or config.package.name
         managed_by = f"pkg:{pkg_name}"
 
+        # The org's overlays on this install, as the install would check them.
+        from app.services.resources import overlays as ov
+
+        installed = (
+            await self.db.execute(select(Package).where(Package.name == pkg_name))
+        ).scalar_one_or_none()
+        pending = _declared_resources(config)
+        for kind, keys in (extra_pending or {}).items():
+            pending.setdefault(kind, {}).update(keys)
+        overlay_checks = await ov.check_package_overlays(
+            self.db, install_name=pkg_name, package_name=config.package.name, config=config,
+            previous=installed, skip_kinds=PACKAGE_SKIP_TYPES, adopt_unmanaged=adopt_unmanaged,
+            pending_references=pending,
+        )
+        if suspend_broken_overlays:
+            for check in overlay_checks:
+                if check.status == ov.BROKEN:
+                    check.action = "suspend"
+        install_info["overlays"] = [c.as_dict() for c in overlay_checks]
+
         apply_service = ConfigApplyService(
             db=self.db,
             config_name=pkg_name,
@@ -794,9 +882,21 @@ class PackageService:
             adopt_unmanaged=adopt_unmanaged,
             extra_pending_references=extra_pending,
             package_name=config.package.name,
+            # A broken overlay is reported once (below), not again as the
+            # agent it would break.
+            pending_overlays=ov.overlays_left_out(overlay_checks),
         )
 
         result = await apply_service.apply_config(config, dry_run=True)
+        for check in overlay_checks:
+            if check.status == ov.BROKEN and check.action != "suspend":
+                result.errors.append(
+                    f"{check.message()}. Change or delete it first, or install with "
+                    "suspendBrokenOverlays=true to suspend it."
+                )
+        result.warnings.extend(_overlay_warnings(overlay_checks, installed=False))
+        if result.errors:
+            result.success = False
         if multi:
             conflicts = _instance_conflicts(apply_service.warnings)
             if conflicts:
@@ -826,7 +926,8 @@ class PackageService:
         """
         Uninstall a package: delete all resources with matching managed_by and the package record.
 
-        Returns dict with deleted counts per resource type.
+        Returns dict with deleted counts per resource type. The org's overlays
+        on the package's resources stay, dormant (self.dormant_overlays).
         """
         managed_by = f"pkg:{package_name}"
 
@@ -888,6 +989,12 @@ class PackageService:
         # Package-managed roles went with the appliers above, user and API-key
         # assignments with them — deliberate: an uninstalled package's
         # authority should not linger anywhere.
+
+        # The org's overlays on it stay, dormant: they apply again once the
+        # same package is installed under this name.
+        from app.services.resources.overlays import leave_dormant
+
+        self.dormant_overlays = await leave_dormant(self.db, package_name)
 
         # Delete package record
         await self.db.delete(package)

@@ -182,7 +182,7 @@ class TestPackageInstances:
         )
         assert info == {
             "instance": f"{pkg}-work", "package_name": pkg, "multi_instance": True,
-            "dependencies": [], "breaks": [],
+            "dependencies": [], "breaks": [], "overlays": [],
         }
         assert any(f"{pkg}-work" in c.resourceName for c in result.changes)
         assert await _connectors(db, f"{pkg}-work") == []  # dry run
