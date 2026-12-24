@@ -15,11 +15,13 @@ Key invariants:
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+import httpx
 import jsonschema
 from sqlalchemy import select, update
 
@@ -72,6 +74,106 @@ class StepError(Exception):
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# perUser failure policy
+#
+# Past perUser.disableAfterFailures consecutive failures a user is either
+# DISABLED (the last failure was their credential being rejected: skipped
+# until they re-credential) or BACKING OFF (anything else: skipped until
+# `retry_after`, then tried once; each further failure waits longer, the
+# first success clears it). Only a positively recognised credential rejection
+# disables: an unknown error backs off, since a wrong "auth" costs a user's
+# polling until someone notices, and a wrong "transient" costs one run every
+# few hours.
+# ---------------------------------------------------------------------------
+
+FAILURE_AUTH = "auth"
+FAILURE_TRANSIENT = "transient"
+# StepError.code of a connector step: the connector refused the request for
+# its credential (401/403, or no usable token); it answered another error
+# status; it could not be reached (connection, DNS, timeout).
+AUTH_FAILED_CODE = "auth_failed"
+UPSTREAM_STATUS_CODE = "upstream_status"
+UPSTREAM_UNREACHABLE_CODE = "upstream_unreachable"
+# Waits after the threshold-th, (threshold+1)-th, ... failure; the last repeats.
+USER_BACKOFF_SECONDS = (15 * 60, 60 * 60, 6 * 60 * 60)
+
+USER_STATE_OK = "ok"                    # no failures
+USER_STATE_FAILING = "failing"          # failures, below the threshold: still run
+USER_STATE_BACKING_OFF = "backing_off"  # skipped until retry_after
+USER_STATE_DISABLED = "disabled"        # skipped until they re-credential
+
+# A rate limit is never the credential, whatever status it came with (GitHub
+# answers some with a 403).
+_RATE_LIMIT_RE = re.compile(r"\b429\b|rate[ _-]?limit|too many requests|ratelimited", re.I)
+# Error text (a function step's message) that says the credential was
+# rejected. Deliberately narrow: an HTTP 401/403 named as a status, or the
+# well-known phrasings APIs answer a bad or revoked token with.
+_AUTH_TEXT_RE = re.compile(
+    r"\b(?:returned|status(?:[ _]?code)?|http(?:/\d(?:\.\d)?)?)\s*[:=]?\s*40[13]\b"
+    r"|\b401\s+unauthori[sz]ed\b|\b403\s+forbidden\b|\bunauthori[sz]ed\b"
+    r"|\binvalid[_ ]auth\b|\bnot[_ ]authed\b|\bbad credentials\b|\binvalid_grant\b"
+    r"|\binvalid[_ ](?:api[_ ]?key|access[_ ]token|token|credentials?)\b"
+    r"|\btoken[_ ](?:revoked|expired)\b|\baccount_inactive\b",
+    re.I,
+)
+
+
+def classify_failure(error: Optional[str], code: Optional[str] = None) -> str:
+    """FAILURE_AUTH when a failed run's error says the user's credential was
+    rejected, else FAILURE_TRANSIENT (network, timeouts, 5xx, rate limits,
+    and anything unrecognised).
+
+    `code`: the failing step's StepError.code. AUTH_FAILED_CODE is a
+    connector's refusal; any other code is structured and means something
+    else (an agent step's `provider_auth_failed` is the model provider's key,
+    which re-crediting the connector would not fix), so the text is only read
+    for a step without one, such as a function step.
+    """
+    text = error or ""
+    if _RATE_LIMIT_RE.search(text):
+        return FAILURE_TRANSIENT
+    if code:
+        return FAILURE_AUTH if code == AUTH_FAILED_CODE else FAILURE_TRANSIENT
+    return FAILURE_AUTH if _AUTH_TEXT_RE.search(text) else FAILURE_TRANSIENT
+
+
+def user_backoff_delay(failures: int, threshold: int) -> timedelta:
+    """The wait after the `failures`-th consecutive failure (>= threshold)."""
+    tier = max(0, failures - threshold)
+    return timedelta(seconds=USER_BACKOFF_SECONDS[min(tier, len(USER_BACKOFF_SECONDS) - 1)])
+
+
+def user_failure_state(cursor: Optional[PipelineCursor], threshold: Optional[int]) -> str:
+    """One user's fan-out state on a perUser pipeline (USER_STATE_*).
+
+    A row past the threshold with no recorded kind (written before failures
+    were classified) counts as backing off; with no retry time it is due now
+    (user_is_due), so it runs on the next fire.
+    """
+    failures = (cursor.consecutive_failures or 0) if cursor is not None else 0
+    if failures == 0:
+        return USER_STATE_OK
+    if not threshold or failures < threshold:
+        return USER_STATE_FAILING
+    if cursor.failure_kind == FAILURE_AUTH:
+        return USER_STATE_DISABLED
+    return USER_STATE_BACKING_OFF
+
+
+def user_is_due(
+    cursor: Optional[PipelineCursor], threshold: Optional[int], now: Optional[datetime] = None
+) -> bool:
+    """Whether a fire should run for this user now."""
+    state = user_failure_state(cursor, threshold)
+    if state == USER_STATE_DISABLED:
+        return False
+    if state == USER_STATE_BACKING_OFF:
+        retry_after = cursor.retry_after
+        return retry_after is None or retry_after <= (now or _now())
+    return True
 
 
 def _lock_key(pipeline: Pipeline, user_id: str) -> str:
@@ -136,16 +238,26 @@ async def _execute_connector_step(
                 user_id=user_id,
             )
         except ConnectorAuthError as e:
-            raise StepError(str(e))
+            raise StepError(str(e), code=AUTH_FAILED_CODE)
         except ValueError as e:
             raise StepError(str(e))
+        except httpx.HTTPError as e:
+            # Unreachable, timed out, connection dropped: a step failure (so
+            # the step's retry applies), not an internal error.
+            raise StepError(
+                f"Connector {namespace}/{name}/{operation} request failed: "
+                f"{type(e).__name__}: {e}",
+                code=UPSTREAM_UNREACHABLE_CODE,
+            )
 
     status_code = result.get("status_code", 0)
     allowed = step.get("allowStatuses") or []
     if not (200 <= status_code < 300) and status_code not in allowed:
+        body = _summarize(result.get("body"), 500)
+        refused = status_code in (401, 403) and not _RATE_LIMIT_RE.search(body)
         raise StepError(
-            f"Connector {namespace}/{name}/{operation} returned {status_code}: "
-            f"{_summarize(result.get('body'), 500)}"
+            f"Connector {namespace}/{name}/{operation} returned {status_code}: {body}",
+            code=AUTH_FAILED_CODE if refused else UPSTREAM_STATUS_CODE,
         )
     return {
         "statusCode": status_code,
@@ -421,8 +533,16 @@ async def _finalize_success(
                 db.add(row)
             if new_cursor is not None:
                 row.cursor_value = new_cursor
+            threshold = (pipeline.per_user or {}).get("disableAfterFailures")
+            if row.consecutive_failures and threshold and row.consecutive_failures >= threshold:
+                logger.info(
+                    f"Pipeline {pipeline.namespace}/{pipeline.name}: user {user_id} "
+                    f"recovered after {row.consecutive_failures} consecutive failures"
+                )
             row.consecutive_failures = 0
             row.last_error = None
+            row.failure_kind = None
+            row.retry_after = None
         else:
             values: dict[str, Any] = {"consecutive_failures": 0, "error_message": None}
             if new_cursor is not None:
@@ -431,8 +551,14 @@ async def _finalize_success(
         await db.commit()
 
 
-async def _finalize_failure(pipeline: Pipeline, user_id: str, error: str) -> None:
-    """Hold the cursor, bump failure counters, apply auto-disable/skip policy."""
+async def _finalize_failure(
+    pipeline: Pipeline, user_id: str, error: str, error_code: Optional[str] = None
+) -> None:
+    """Hold the cursor, bump failure counters, apply auto-disable/skip policy.
+
+    perUser: past the threshold the user backs off, or is disabled when the
+    failure was their credential being rejected (see "perUser failure policy").
+    """
     async with AsyncSessionLocal() as db:
         if pipeline.per_user:
             row = (
@@ -448,6 +574,27 @@ async def _finalize_failure(pipeline: Pipeline, user_id: str, error: str) -> Non
                 db.add(row)
             row.consecutive_failures = (row.consecutive_failures or 0) + 1
             row.last_error = error[:2000]
+            row.failure_kind = classify_failure(error, error_code)
+            row.retry_after = None
+            threshold = (pipeline.per_user or {}).get("disableAfterFailures")
+            if threshold and row.consecutive_failures >= threshold:
+                label = f"{pipeline.namespace}/{pipeline.name}"
+                if row.failure_kind == FAILURE_AUTH:
+                    logger.warning(
+                        f"Pipeline {label}: user {user_id} disabled after "
+                        f"{row.consecutive_failures} consecutive failures: the credential "
+                        f"was rejected ({error[:300]}). Runs resume when the user "
+                        "reconnects or updates their secret."
+                    )
+                else:
+                    delay = user_backoff_delay(row.consecutive_failures, threshold)
+                    row.retry_after = _now() + delay
+                    logger.warning(
+                        f"Pipeline {label}: user {user_id} backing off after "
+                        f"{row.consecutive_failures} consecutive failures ({error[:300]}); "
+                        f"next run after {row.retry_after.isoformat(timespec='seconds')} "
+                        f"(in {int(delay.total_seconds() // 60)} min)"
+                    )
         else:
             db_pipeline = (
                 await db.execute(select(Pipeline).where(Pipeline.id == pipeline.id))
@@ -505,10 +652,21 @@ async def reset_user_failure_state(
         await db.execute(
             update(PipelineCursor)
             .where(PipelineCursor.pipeline_id.in_(ids), PipelineCursor.user_id == user_id)
-            .values(consecutive_failures=0, last_error=None)
+            .values(consecutive_failures=0, last_error=None, failure_kind=None, retry_after=None)
         )
     except Exception:
         logger.exception("Failed to reset pipeline failure state on re-credential")
+
+
+async def reset_pipeline_user_state(db, pipeline: Pipeline, user_id: str) -> bool:
+    """Clear one user's failure state on a perUser pipeline (an admin's or the
+    user's own "try again now"). The cursor is kept. False: no state to clear."""
+    result = await db.execute(
+        update(PipelineCursor)
+        .where(PipelineCursor.pipeline_id == pipeline.id, PipelineCursor.user_id == user_id)
+        .values(consecutive_failures=0, last_error=None, failure_kind=None, retry_after=None)
+    )
+    return bool(result.rowcount)
 
 
 # ---------------------------------------------------------------------------
@@ -638,6 +796,7 @@ async def run_pipeline(
     step_summaries: list[dict[str, Any]] = []
     status = "failed"
     error: Optional[str] = None
+    error_code: Optional[str] = None
     output: Any = None
     new_cursor: Optional[str] = None
 
@@ -725,8 +884,8 @@ async def run_pipeline(
                     break
                 except StepError as e:
                     last_err = e
-                    if e.code == "budget_exceeded":
-                        break  # retrying can't help until the budget does
+                    if e.code in ("budget_exceeded", AUTH_FAILED_CODE):
+                        break  # retrying can't help until the budget / credential does
                     if attempt < max_attempts - 1:
                         delay = _backoff_delay(attempt, backoff)
                         logger.warning(
@@ -766,6 +925,7 @@ async def run_pipeline(
 
     except StepError as e:
         error = str(e)
+        error_code = e.code
         logger.error(f"Pipeline {label} run {run_id} failed: {error}")
     except asyncio.CancelledError:
         # Sync caller's wait_for timed out (or the job was cancelled).
@@ -792,6 +952,7 @@ async def run_pipeline(
         pipeline, user_id, run_id, status, error, output, step_summaries,
         new_cursor=new_cursor if status == "succeeded" else None,
         t0=t0, use_lock=use_lock, lock_key=lock_key, redis=redis,
+        error_code=error_code,
     )
 
     return {
@@ -818,6 +979,7 @@ async def _persist_outcome(
     use_lock: bool,
     lock_key: str,
     redis,
+    error_code: Optional[str] = None,
 ) -> int:
     """Finalize the run record, commit/hold cursor state, release the lock, and
     re-enqueue one coalesced fire if any arrived while we ran."""
@@ -826,7 +988,7 @@ async def _persist_outcome(
         if status == "succeeded":
             await _finalize_success(pipeline, user_id, new_cursor)
         else:
-            await _finalize_failure(pipeline, user_id, error or status)
+            await _finalize_failure(pipeline, user_id, error or status, error_code)
 
         async with AsyncSessionLocal() as db:
             await db.execute(
@@ -916,20 +1078,43 @@ async def enumerate_connected_users(db, pipeline: Pipeline) -> list[str]:
     else:
         return []
 
-    # Skip users past the per-user failure threshold (until they re-credential).
+    # Past the per-user failure threshold: skip users who are backing off
+    # (until retry_after) or disabled (until they re-credential).
     threshold = per_user.get("disableAfterFailures")
     if threshold and user_ids:
-        rows = await db.execute(
-            select(PipelineCursor.user_id).where(
-                PipelineCursor.pipeline_id == pipeline.id,
-                PipelineCursor.consecutive_failures >= threshold,
+        rows = (
+            await db.execute(
+                select(PipelineCursor).where(
+                    PipelineCursor.pipeline_id == pipeline.id,
+                    PipelineCursor.consecutive_failures >= threshold,
+                )
             )
-        )
-        skipped = {str(r[0]) for r in rows.all()}
+        ).scalars().all()
+        now = _now()
+        connected = set(user_ids)
+        disabled = {
+            str(r.user_id) for r in rows
+            if user_failure_state(r, threshold) == USER_STATE_DISABLED
+        } & connected
+        waiting = [
+            r for r in rows
+            if str(r.user_id) in connected and str(r.user_id) not in disabled
+            and not user_is_due(r, threshold, now)
+        ]
+        skipped = disabled | {str(r.user_id) for r in waiting}
         if skipped:
+            parts = []
+            if disabled:
+                parts.append(f"{len(disabled)} disabled (credential rejected; waiting for a re-credential)")
+            if waiting:
+                soonest = min(r.retry_after for r in waiting)
+                parts.append(
+                    f"{len(waiting)} backing off (next retry after "
+                    f"{soonest.isoformat(timespec='seconds')})"
+                )
             logger.info(
-                f"Pipeline {pipeline.namespace}/{pipeline.name}: skipping "
-                f"{len(skipped & set(user_ids))} user(s) past failure threshold"
+                f"Pipeline {pipeline.namespace}/{pipeline.name}: skipping user(s): "
+                + ", ".join(parts)
             )
             user_ids = [u for u in user_ids if u not in skipped]
 

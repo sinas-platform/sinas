@@ -155,8 +155,23 @@ connected user** — users with a stored OAuth token for the connector
 (`oauth2_authorization_code`), or a private Secret override for secret-based
 auth types. Each run executes as that user (their tokens, their permissions),
 with its own cursor and failure isolation: one user's revoked credential never
-blocks other users. With `disableAfterFailures: N`, a user is skipped after N
-consecutive failures until they reconnect or update their secret.
+blocks other users. With `disableAfterFailures: N`, a user is paused after N
+consecutive failed runs:
+
+- **Backing off** (most failures: the service unreachable, timeouts, DNS,
+  5xx, rate limits): the user is skipped for 15 minutes, then tried once. Each
+  further failure waits longer (1 hour, then every 6 hours), and the first
+  success clears it. A short outage, such as a laptop asleep, recovers by itself.
+- **Disabled** (the service refused the user's credential: a connector
+  answering 401/403 or having no usable token, or a step error that says so,
+  such as `invalid_auth` or `Bad credentials`): the user is skipped until they
+  reconnect or update their secret.
+
+`GET /pipelines/{ns}/{name}/users` lists each user's state (`ok`, `failing`,
+`backing_off` with `retry_after`, `disabled`) and last error. The console shows
+the users needing attention on the pipeline's page. `POST
+/pipelines/{ns}/{name}/users/{user_id}/reset` clears a user's failures so the
+next run includes them (your own with `run:own`, another user's with `run:all`).
 
 `load` steps in perUser pipelines write a `user_id` column and upsert on
 `(user_id, pk)`, since source IDs are only unique per account.
@@ -205,7 +220,8 @@ tool latency is acceptable.
 - The run record stores the input, per-step summaries (with linked execution or
   chat IDs), and the error — replayable via the API.
 - `disableAfterFailures: N` at the pipeline level deactivates a persistently
-  failing shared pipeline; the perUser variant skips only the affected user.
+  failing shared pipeline; the perUser variant pauses only the affected user
+  (backing off, or until they re-credential; see above).
 
 ## Permissions
 

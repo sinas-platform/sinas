@@ -1873,6 +1873,22 @@ export interface PipelineRun {
   duration_ms?: number | null;
 }
 
+// One user's run state on a perUser pipeline (GET /pipelines/{ns}/{name}/users).
+export interface PipelineUserState {
+  user_id: string;
+  user_email?: string | null;
+  // failing: failures below the threshold, still run; backing_off: skipped
+  // until retry_after; disabled: the credential was rejected, skipped until
+  // the user reconnects or updates their secret.
+  state: 'ok' | 'failing' | 'backing_off' | 'disabled';
+  consecutive_failures: number;
+  failure_kind?: 'auth' | 'transient' | null;
+  retry_after?: string | null;
+  last_error?: string | null;
+  cursor_value?: string | null;
+  updated_at?: string | null;
+}
+
 export interface PipelineRunOutcome {
   run_id: string;
   status: string;

@@ -12,7 +12,7 @@ import { JSONSchemaEditor } from '../components/JSONSchemaEditor';
 import { PipelineStepsEditor } from '../components/pipeline-steps/PipelineStepsEditor';
 import type { Step } from '../components/pipeline-steps/model';
 import { exampleInput, inputSchemaFields } from '../components/pipeline-steps/model';
-import type { PipelineRun, PipelineRunOutcome } from '../types';
+import type { PipelineRun, PipelineRunOutcome, PipelineUserState } from '../types';
 
 const codeEditorStyle = {
   fontSize: 13,
@@ -36,6 +36,56 @@ function statusIcon(status: string) {
     default:
       return <Clock className="w-4 h-4 text-gray-500" />;
   }
+}
+
+function userStateText(u: PipelineUserState, threshold?: number): string {
+  const runs = `${u.consecutive_failures} failed run${u.consecutive_failures === 1 ? '' : 's'} in a row`;
+  switch (u.state) {
+    case 'disabled':
+      return `Stopped after ${runs}: the service refused this user's credentials. Runs resume when they reconnect or update their secret.`;
+    case 'backing_off':
+      return u.retry_after && new Date(u.retry_after) > new Date()
+        ? `Paused after ${runs}. Tries again at ${new Date(u.retry_after).toLocaleString()}.`
+        : `Paused after ${runs}. Tries again on the next run.`;
+    default:
+      return threshold ? `${runs} (pauses at ${threshold}).` : `${runs}.`;
+  }
+}
+
+function UserStateRow({
+  user, threshold, onReset, resetting,
+}: {
+  user: PipelineUserState; threshold?: number; onReset: (userId: string) => void; resetting: boolean;
+}) {
+  const icon =
+    user.state === 'disabled' ? <XCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
+    : user.state === 'backing_off' ? <Clock className="w-4 h-4 text-yellow-400 flex-shrink-0" />
+    : <AlertCircle className="w-4 h-4 text-gray-400 flex-shrink-0" />;
+  return (
+    <div className="border border-line-soft rounded-lg px-3 py-2 flex items-start justify-between gap-3">
+      <div className="flex items-start gap-3 min-w-0">
+        <div className="pt-0.5">{icon}</div>
+        <div className="min-w-0 space-y-0.5">
+          <p className="text-sm text-gray-300 truncate">{user.user_email || user.user_id}</p>
+          <p className="text-xs text-gray-400">{userStateText(user, threshold)}</p>
+          {user.last_error && (
+            <p className="text-xs text-red-400 truncate" title={user.last_error}>{user.last_error}</p>
+          )}
+        </div>
+      </div>
+      {user.state !== 'failing' && (
+        <button
+          type="button"
+          onClick={() => onReset(user.user_id)}
+          disabled={resetting}
+          className="btn btn-secondary btn-sm text-xs flex-shrink-0"
+          title="Clear the failures so the next run includes this user"
+        >
+          Try again now
+        </button>
+      )}
+    </div>
+  );
 }
 
 function RunRow({ run, onReplay }: { run: PipelineRun; onReplay: (runId: string) => void }) {
@@ -296,6 +346,23 @@ export function PipelineEditor() {
     },
   });
 
+  const { data: userStates } = useQuery({
+    queryKey: ['pipelineUserStates', namespace, name],
+    queryFn: () => apiClient.listPipelineUserStates(namespace, name, true),
+    enabled: !isNew && !!pipeline?.per_user,
+    retry: false,
+    refetchInterval: 60000,
+  });
+
+  const resetUserMutation = useMutation({
+    mutationFn: (userId: string) => apiClient.resetPipelineUserState(namespace, name, userId),
+    onSuccess: () => {
+      showSuccess('The next run includes this user again');
+      queryClient.invalidateQueries({ queryKey: ['pipelineUserStates', namespace, name] });
+    },
+    onError: (err) => showError(getApiErrorMessage(err, 'Reset failed')),
+  });
+
   const replayMutation = useMutation({
     mutationFn: (runId: string) => apiClient.replayPipelineRun(runId),
     onSuccess: () => {
@@ -526,7 +593,7 @@ export function PipelineEditor() {
                 />
               </div>
               <div>
-                <label className="block text-sm text-gray-400 mb-1">Skip user after N failures</label>
+                <label className="block text-sm text-gray-400 mb-1">Pause user after N failed runs in a row</label>
                 <input
                   type="number"
                   min={1}
@@ -535,6 +602,10 @@ export function PipelineEditor() {
                   onChange={(e) => setFormData({ ...formData, per_user_disable_after: e.target.value })}
                   className="input w-full"
                 />
+                <p className="text-xs text-gray-500 mt-1">
+                  A paused user is tried again after 15 minutes, 1 hour, then every 6 hours, until a run
+                  succeeds. If the service refused their credentials, they stay paused until they reconnect.
+                </p>
               </div>
             </div>
           )}
@@ -662,6 +733,23 @@ export function PipelineEditor() {
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {!isNew && pipeline?.per_user && !!userStates?.length && (
+        <div className="space-y-2">
+          <h3 className="text-sm font-medium text-gray-300">Users needing attention</h3>
+          <div className="space-y-2">
+            {userStates.map((u) => (
+              <UserStateRow
+                key={u.user_id}
+                user={u}
+                threshold={pipeline.per_user?.disableAfterFailures}
+                onReset={(id) => resetUserMutation.mutate(id)}
+                resetting={resetUserMutation.isPending}
+              />
+            ))}
+          </div>
         </div>
       )}
 

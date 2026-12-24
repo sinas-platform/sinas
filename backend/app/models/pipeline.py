@@ -162,4 +162,10 @@ class PipelineCursor(Base):
     cursor_value: Mapped[Optional[str]] = mapped_column(Text)
     consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     last_error: Mapped[Optional[str]] = mapped_column(Text)
+    # The last failure's class: "auth" (the user's credential was rejected:
+    # past perUser.disableAfterFailures they wait for a re-credential) or
+    # "transient" (anything else: past the threshold they back off).
+    failure_kind: Mapped[Optional[str]] = mapped_column(String(16))
+    # Backing off: the user isn't fanned out to before this time.
+    retry_after: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[updated_at]

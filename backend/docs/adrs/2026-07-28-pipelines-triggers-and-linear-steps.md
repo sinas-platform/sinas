@@ -324,6 +324,13 @@ Per-user auth exists in two forms today, and both make a source per-user:
   *until they re-credential* — the OAuth callback storing a fresh token, or a
   create/update of their private Secret, resets the counter (the natural
   recovery points) — rather than deactivating the pipeline.
+  *Amended 2026-12-22:* skipping for good made a short outage (a laptop asleep,
+  a dropped network) a permanent stop. Past the threshold a user now backs
+  off (15 min, 1 h, then 6 h; cleared by the first success) unless the last
+  failure was their credential being rejected (connector 401/403 or no token,
+  or a step error recognisably saying so), which still waits for a
+  re-credential. `pipeline_cursors.failure_kind` / `retry_after` hold it;
+  `GET /pipelines/{ns}/{name}/users` shows it.
 - **Validation**: `perUser` requires an auth type with a user registry (the
   enumeration rules above); `none`/`sinas_token` is a validation error. Global
   cursor (`perUser` absent) remains correct for shared-credential sources (a

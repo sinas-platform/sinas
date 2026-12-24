@@ -136,3 +136,22 @@ class PipelineRunRecord(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class PipelineUserState(BaseModel):
+    """One user's run state on a perUser pipeline.
+
+    state: ok | failing (failures below perUser.disableAfterFailures, still
+    run) | backing_off (skipped until retry_after) | disabled (the credential
+    was rejected: skipped until the user reconnects or updates their secret).
+    """
+
+    user_id: uuid.UUID
+    user_email: Optional[str] = None
+    state: Literal["ok", "failing", "backing_off", "disabled"]
+    consecutive_failures: int
+    failure_kind: Optional[str] = None
+    retry_after: Optional[datetime] = None
+    last_error: Optional[str] = None
+    cursor_value: Optional[str] = None
+    updated_at: Optional[datetime] = None
