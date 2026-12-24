@@ -35,6 +35,7 @@ class DockerSharedTrustedExecutor:
         user_custom_fields: dict[str, Any] | None = None,
         db: AsyncSession,
         timeout: int,
+        extra_context: dict[str, Any] | None = None,
     ) -> ExecutionResult:
         # Lazy import so the Docker SDK is not imported by callers that
         # only need the abstraction.
@@ -54,6 +55,7 @@ class DockerSharedTrustedExecutor:
                 user_custom_fields=user_custom_fields,
                 db=db,
                 timeout=timeout,
+                extra_context=extra_context,
             )
         )
 
