@@ -169,6 +169,10 @@ class ApplyContext:
     # Package installs only: take over rows made or edited by hand (managed_by
     # NULL) instead of skipping them. The operator's explicit opt-in.
     adopt_unmanaged: bool = False
+    # The startup apply only (CONFIG_FILE + AUTO_APPLY_CONFIG): a secret's
+    # `valueFromEnv` is read from the process environment. Every other
+    # channel refuses it (app/core/secret_env.py).
+    allow_value_from_env: bool = False
     _actor_email: Optional[str] = field(default=None, repr=False)
 
     def declared(self, kind: str, key: str, *, active: bool = False) -> bool:
@@ -329,6 +333,12 @@ class ResourceApplier(Generic[TSpec]):
     deleted_with_package: ClassVar[bool] = True
 
     # ---- hooks -------------------------------------------------------------
+
+    def declared_from_config(self, declared: dict[str, Any], ctx: ApplyContext) -> dict[str, Any]:
+        """A config entry (its model_dump, unset fields left out) as the spec
+        it declares. Override for config-only fields the spec doesn't have
+        (a secret's valueFromEnv)."""
+        return declared
 
     def key_of(self, spec: TSpec) -> str:
         raise NotImplementedError

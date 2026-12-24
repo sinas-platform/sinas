@@ -159,6 +159,67 @@ existing install over: copy the current values into the new Secret
 **unchanged** (`kubectl get secret <release>-secrets -o jsonpath='{.data.encryption-key}' | base64 -d`):
 a different encryption key makes every stored credential unreadable.
 
+## Startup config
+
+`config:` takes a [SinasConfig](/admin/config-manager) document, as a map or a
+YAML string, applied each time Sinas starts. The chart renders it to a
+ConfigMap (`<release>-sinas-config`) and mounts it on the pod that runs the
+startup apply: the `scheduler` Deployment, or `backend` with `allInOne`. That
+pod gets `CONFIG_FILE` and `AUTO_APPLY_CONFIG=true` (an `extraEnv` entry of
+either name takes precedence), and a `checksum/sinas-config` annotation, so a
+changed document rolls it and is applied. Re-applying an unchanged document
+changes nothing.
+
+No secret value goes in it: values files and ConfigMaps aren't secret. A
+secret declares `valueFromEnv` instead, and `extraEnv` fills the variable
+from a Kubernetes Secret (every Sinas pod gets `extraEnv`; only the startup
+apply reads `valueFromEnv`):
+
+```yaml
+config:
+  apiVersion: sinas.co/v1
+  kind: SinasConfig
+  metadata: {name: platform}
+  spec:
+    secrets:
+      - name: GOOGLE_CLIENT_SECRET
+        valueFromEnv: GOOGLE_CLIENT_SECRET
+    identityProviders:
+      - name: google
+        displayName: Google
+        issuer: https://accounts.google.com
+        clientId: 1234567890-abc.apps.googleusercontent.com
+        clientSecret: GOOGLE_CLIENT_SECRET
+        allowedDomains: [example.com]
+        autoProvision: true
+        roleMappings:
+          - emailDomain: example.com
+            roles: [Users]
+extraEnv:
+  - name: GOOGLE_CLIENT_SECRET
+    valueFrom:
+      secretKeyRef: {name: google-oauth, key: client-secret}
+```
+
+`valueFromEnv` never reads one of Sinas's own settings (`DATABASE_*`,
+`SECRET_KEY`, `ENCRYPTION_KEY`, …), and an apply through the API refuses it
+([Secrets](/build-resources/secrets#values-from-the-environment-valuefromenv)).
+The full Google setup is on [Single Sign-On](/admin/sso#as-code-with-no-secret-in-the-file).
+
+`extraVolumes` / `extraVolumeMounts` add volumes to every Sinas backend pod
+(backend, queue workers, scheduler, cdc-worker), e.g. a CA bundle or a file a
+setting points at:
+
+```yaml
+extraVolumes:
+  - name: corp-ca
+    configMap: {name: corp-ca}
+extraVolumeMounts:
+  - name: corp-ca
+    mountPath: /etc/ssl/corp
+    readOnly: true
+```
+
 ## Code execution off
 
 `features.codeExecution: false` turns off all user-code execution (Functions
@@ -1119,6 +1180,9 @@ On upgrade:
 | `imagePullSecrets` | `[]` | Pre-created pull Secrets, attached to every pod and to sandbox pods |
 | `fileStorage.storageClass` / `accessMode` / `existingClaim` | — / `ReadWriteOnce` / — | Shared file storage; required in the split profile ([File storage](#file-storage)) |
 | `fileStorage.allowEphemeral` | `false` | Accept per-pod `emptyDir` file storage in the split profile (evaluation only) |
+| `config` | `{}` | SinasConfig document applied at startup ([Startup config](#startup-config)) |
+| `extraEnv` | `[]` | Extra environment variables for every Sinas pod (`value` or `valueFrom`) |
+| `extraVolumes` / `extraVolumeMounts` | `[]` | Extra volumes for every Sinas backend pod ([Startup config](#startup-config)) |
 | `secrets.existingSecret` | — | Read `SECRET_KEY` / `ENCRYPTION_KEY` from a pre-created Secret ([details](#secrets-from-an-existing-secret)) |
 | `postgres.external.host` / `tls.mode` | — / _(prefer)_ | External PostgreSQL and its TLS mode ([External PostgreSQL](#external-postgresql-cloud-sql-rds-azure-database)) |
 | `features.codeExecution` | `true` | `false`: no user code, no executor RBAC ([Code execution off](#code-execution-off)) |

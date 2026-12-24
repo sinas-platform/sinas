@@ -887,3 +887,53 @@ otel:
 ##   - name: FUNCTION_TIMEOUT
 ##     value: "120"
 extraEnv: []
+
+## Declarative config applied at startup (Docs: Getting Started > Kubernetes,
+## "Startup config"). A SinasConfig document, as a map or a YAML
+## string: rendered to a ConfigMap, mounted on the pod that runs the
+## startup apply (the scheduler; the backend under allInOne), which gets
+## CONFIG_FILE and AUTO_APPLY_CONFIG=true (an extraEnv entry of either name
+## takes precedence). A changed document rolls that pod; it is applied on
+## each start. Empty = no startup apply.
+##
+## Never put a secret's value here: declare `valueFromEnv` on the secret
+## and set that variable through extraEnv (valueFrom.secretKeyRef). Only
+## the startup apply reads valueFromEnv, and never one of Sinas's own
+## settings (DATABASE_*, SECRET_KEY, ENCRYPTION_KEY, ...). For example:
+##   config:
+##     apiVersion: sinas.co/v1
+##     kind: SinasConfig
+##     metadata: {name: platform}
+##     spec:
+##       secrets:
+##         - name: GOOGLE_CLIENT_SECRET
+##           valueFromEnv: GOOGLE_CLIENT_SECRET
+##       identityProviders:
+##         - name: google
+##           displayName: Google
+##           issuer: https://accounts.google.com
+##           clientId: 1234-abc.apps.googleusercontent.com
+##           clientSecret: GOOGLE_CLIENT_SECRET
+##           allowedDomains: [example.com]
+##           autoProvision: true
+##           roleMappings:
+##             - emailDomain: example.com
+##               roles: [Users]
+##   extraEnv:
+##     - name: GOOGLE_CLIENT_SECRET
+##       valueFrom:
+##         secretKeyRef: {name: google-oauth, key: client-secret}
+config: {}
+
+## Extra volumes and mounts for every sinas backend pod (backend, queue
+## workers, scheduler, cdc-worker), e.g. a CA bundle or a file a Settings
+## knob points at:
+##   extraVolumes:
+##     - name: corp-ca
+##       configMap: {name: corp-ca}
+##   extraVolumeMounts:
+##     - name: corp-ca
+##       mountPath: /etc/ssl/corp
+##       readOnly: true
+extraVolumes: []
+extraVolumeMounts: []

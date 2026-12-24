@@ -179,7 +179,7 @@ Register a web application with the redirect URI from the console and use its is
 
 - **Entra ID**: `https://login.microsoftonline.com/<tenant id>/v2.0`. Group claims hold group object ids; enable them under *Token configuration*. Entra doesn't send `email_verified`, so existing Sinas users can't be linked by email: create them through SSO, or link their identity by hand.
 - **Okta**: `https://<your org>.okta.com` (or an authorization server's issuer); add a `groups` claim to the ID token.
-- **Google**: `https://accounts.google.com`. No groups; use **Email domain is** rules.
+- **Google**: `https://accounts.google.com`. No groups; use **Email domain is** rules. A complete example, declared as code: [below](#as-code-with-no-secret-in-the-file).
 
 ## Where claims come from
 
@@ -204,6 +204,70 @@ DELETE /api/v1/identity-providers/{name}
 ```
 
 The login flow itself is public: `GET /auth/oidc/providers`, `POST /auth/oidc/discover`, `GET /auth/oidc/{name}/start`, `GET /auth/oidc/{name}/callback`, `POST /auth/oidc/exchange`.
+
+## As code, with no secret in the file
+
+A deployment can declare its sign-in in the config it applies at startup, with the client secret coming from the environment: the secret declares `valueFromEnv` instead of a value, and the provider names that secret. Neither the file nor git ever holds the value.
+
+Google sign-in for one Workspace domain (Google sends no groups claim, so roles go by email domain):
+
+```yaml
+apiVersion: sinas.co/v1
+kind: SinasConfig
+metadata:
+  name: platform
+spec:
+  secrets:
+    - name: GOOGLE_CLIENT_SECRET
+      valueFromEnv: GOOGLE_CLIENT_SECRET     # read from the backend's environment at startup
+      description: Google OAuth client secret
+  identityProviders:
+    - name: google
+      displayName: Google
+      issuer: https://accounts.google.com
+      clientId: 1234567890-abc.apps.googleusercontent.com
+      clientSecret: GOOGLE_CLIENT_SECRET     # the shared Secret above
+      allowedDomains: [example.com]          # only these addresses may sign in
+      autoProvision: true
+      defaultRole: Users
+      roleMappings:
+        - emailDomain: example.com
+          roles: [Users]
+```
+
+In Google Cloud: **APIs & Services → Credentials → Create credentials → OAuth client ID**, type *Web application*, with the redirect URI `https://<your sinas domain>/auth/oidc/google/callback`. Put the client secret in a Kubernetes Secret, then give the chart the document and the variable:
+
+```bash
+kubectl create secret generic google-oauth -n sinas --from-literal=client-secret='<client secret>'
+```
+
+```yaml
+# values.yaml
+config:                                    # the document above, as a map (or a YAML string)
+  apiVersion: sinas.co/v1
+  kind: SinasConfig
+  metadata: {name: platform}
+  spec:
+    secrets:
+      - name: GOOGLE_CLIENT_SECRET
+        valueFromEnv: GOOGLE_CLIENT_SECRET
+    identityProviders:
+      - name: google
+        # ... as above
+extraEnv:
+  - name: GOOGLE_CLIENT_SECRET
+    valueFrom:
+      secretKeyRef:
+        name: google-oauth
+        key: client-secret
+```
+
+The chart renders `config` to a ConfigMap and mounts it on the pod that runs the startup apply (the scheduler, or the one Sinas pod with `allInOne`), with `CONFIG_FILE` and `AUTO_APPLY_CONFIG=true`; a changed document restarts that pod. See [Startup config](/getting-started/kubernetes#startup-config). With Docker Compose, mount the file into the `scheduler` service (`sinas` in Sinas lite) and set `CONFIG_FILE`, `AUTO_APPLY_CONFIG=true` and the variable in its environment, e.g. in the `.env` the services read (kept out of git).
+
+- **Startup only.** Only the startup apply reads `valueFromEnv`. Applying the same file through the API, the console or the CLI fails validation; there, leave the secret's value out and set it in the console.
+- **Not Sinas's own settings.** `valueFromEnv` never reads a variable Sinas itself uses (`DATABASE_*`, `SECRET_KEY`, `ENCRYPTION_KEY`, `PLATFORM_API_KEY`, `SUPERADMIN_PASSWORD`, `REDIS_URL`, any backend setting): give the client secret its own variable. The full rule is on [Secrets](/build-resources/secrets#values-from-the-environment-valuefromenv).
+- **Rotating** the secret: update the Kubernetes Secret and restart the pod that applies the config. The new value shows as an update in Change History, as a stand-in, never the value; an unchanged one leaves everything unchanged.
+- A provider applied from config belongs to that config. Editing it in the console detaches it, and the next startup apply takes it back with the file's version: change the file instead.
 
 <Note>
 Signing out of the console ends the Sinas session, not the session at the identity provider: "Sign in with …" may then sign you straight back in. Provisioning and deprovisioning pushed by the provider (SCIM) and provider-initiated sign-in are not supported yet.
