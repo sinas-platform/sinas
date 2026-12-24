@@ -126,13 +126,14 @@ async def get_overlay_target(
     parts = key.split("/")
     if len(parts) != 2 or not all(parts):
         raise HTTPException(status_code=400, detail=f"key must be namespace/name, not '{key}'")
-    if not (
-        check_permission(permissions, adapt_permission(target_kind, key))
-        or check_permission(permissions, f"sinas.{target_kind}/{key}.read:all")
-    ):
-        set_permission_used(request, adapt_permission(target_kind, key), has_perm=False)
+    # The audit log records the permission that actually granted access.
+    adapt_perm = adapt_permission(target_kind, key)
+    read_perm = f"sinas.{target_kind}/{key}.read:all"
+    granted = next((p for p in (adapt_perm, read_perm) if check_permission(permissions, p)), None)
+    if granted is None:
+        set_permission_used(request, adapt_perm, has_perm=False)
         raise HTTPException(status_code=403, detail="Not authorized to read this resource's layers")
-    set_permission_used(request, adapt_permission(target_kind, key), has_perm=True)
+    set_permission_used(request, granted, has_perm=True)
 
     applier = applier_for(target_kind)
     ctx = ApplyContext(db=db, origin="api", dry_run=True)
