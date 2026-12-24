@@ -621,12 +621,12 @@ class TestConfigAndExport:
         await _install(db, admin_user, names)
         provider = f"prov-{names['org']}"
 
-        def spec(**provider_extra):
+        def spec(overlay_extra=None, **provider_extra):
             return {
                 "llmProviders": [{"name": provider, "type": "openai", "models": ["m"], **provider_extra}],
                 "overlays": [{
                     "target": {"package": names["pkg"], "key": f"{names['ns']}/reviewer"},
-                    "llmProviderName": {"set": provider},
+                    "llmProviderName": {"set": provider}, **(overlay_extra or {}),
                 }],
             }
 
@@ -639,6 +639,21 @@ class TestConfigAndExport:
         # And the apply itself.
         result = await _apply(db, admin_user, spec())
         assert result.success, result.errors
+
+        # Stored switched off, redeclared without isActive: it stays off
+        # (isActive is kept unless declared), so a changed overlay that
+        # selects it fails in the preview as in the apply.
+        result = await _apply(db, admin_user, {"llmProviders": [
+            {"name": provider, "type": "openai", "models": ["m"], "isActive": False}
+        ]})
+        assert result.success, result.errors
+        changed = spec({"model": {"set": "m"}})
+        preview = await _apply(db, admin_user, changed, dry_run=True)
+        assert not preview.success
+        assert "switched off" in preview.errors[0]
+        result = await _apply(db, admin_user, changed)
+        assert not result.success
+        assert "switched off" in result.errors[0]
 
     async def test_a_config_preview_refuses_what_the_apply_would(self, db, admin_user, names):
         await _install(db, admin_user, names)

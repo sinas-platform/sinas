@@ -196,9 +196,23 @@ class ConfigApplyService:
                 if f"{namespace}/{name}" not in explicit:
                     self._pending_references[kind][f"{namespace}/{name}"] = False
         if "llmProviders" not in self.skip_resource_types:
+            providers = config.spec.llmProviders
             self._pending_references["llmProviders"] = {
-                item.name: item.isActive is not False for item in config.spec.llmProviders
+                item.name: item.isActive is not False for item in providers
             }
+            # An omitted isActive keeps the stored one (keep_unless_declared),
+            # so a stored provider that is switched off stays off.
+            unset = [i.name for i in providers if i.isActive is None]
+            if unset:
+                from app.models.llm_provider import LLMProvider
+
+                disabled = (await self.db.execute(
+                    select(LLMProvider.name).where(
+                        LLMProvider.is_active.is_(False), LLMProvider.name.in_(unset)
+                    )
+                )).scalars().all()
+                for name in disabled:
+                    self._pending_references["llmProviders"][name] = False
         self._pending_references["secrets"] = {name: True for name in self.supplied_secrets}
         # Identity providers grant roles by name; roles apply first.
         if "roles" not in self.skip_resource_types:
