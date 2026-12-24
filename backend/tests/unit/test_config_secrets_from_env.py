@@ -219,7 +219,11 @@ class TestAllInOneStartup:
             async def close(self):
                 pass
 
+        async def builtin_database():
+            calls.append(("builtin_database", {}))
+
         monkeypatch.setattr(scheduler_service, "run", scheduler_run)
+        monkeypatch.setattr(scheduler_service, "_initialize_builtin_database", builtin_database)
         monkeypatch.setattr("app.cdc.service.run", cdc_run)
         monkeypatch.setattr(allinone, "create_worker", lambda *a, **k: _Worker())
         return allinone.AllInOneRuntime(), calls
@@ -230,7 +234,7 @@ class TestAllInOneStartup:
         with pytest.raises(RuntimeError, match="Config application failed"):
             await runtime.start()
         assert runtime._tasks == [] and runtime._workers == []
-        assert calls == []
+        assert calls == [("builtin_database", {})]
 
     async def test_applied_once_before_the_scheduler_starts(
         self, db, admin_user, monkeypatch, names, startup
@@ -242,9 +246,33 @@ class TestAllInOneStartup:
             row = await _secret(db, names["secret"])
             assert encryption_service.decrypt(row.encrypted_value) == VALUE
             await asyncio.gather(*runtime._tasks)
-            assert ("scheduler", {"apply_config": False}) in calls
+            assert ("scheduler", {"prepared": True}) in calls
+            # The built-in connection exists before the apply that may
+            # reference it, and is created once.
+            assert calls[0] == ("builtin_database", {})
+            assert calls.count(("builtin_database", {})) == 1
         finally:
             await runtime.stop()
+
+
+class TestStartupOrder:
+    async def test_the_builtin_database_exists_before_the_apply(self, monkeypatch):
+        """A config may use the built-in connection; on a fresh install it
+        exists only after _initialize_builtin_database, in every profile."""
+        from app.scheduler import service as scheduler_service
+
+        order: list[str] = []
+
+        async def builtin_database():
+            order.append("builtin_database")
+
+        async def apply():
+            order.append("apply")
+
+        monkeypatch.setattr(scheduler_service, "_initialize_builtin_database", builtin_database)
+        monkeypatch.setattr(scheduler_service, "apply_configured_startup_config", apply)
+        await scheduler_service.prepare_startup()
+        assert order == ["builtin_database", "apply"]
 
 
 # --------------------------------------------------------------- every other channel

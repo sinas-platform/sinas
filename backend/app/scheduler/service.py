@@ -297,15 +297,23 @@ async def apply_configured_startup_config() -> None:
             raise
 
 
-async def run(stop_event: asyncio.Event, *, apply_config: bool = True) -> None:
+async def prepare_startup() -> None:
+    """The built-in database, then the startup config apply. In that order:
+    a config may reference the built-in connection, which on a fresh install
+    exists only once _initialize_builtin_database has created it."""
+    await _initialize_builtin_database()
+    await apply_configured_startup_config()
+
+
+async def run(stop_event: asyncio.Event, *, prepared: bool = False) -> None:
     """Scheduler service body: startup, run until stop_event, graceful stop.
 
     Factored out of main() so the all-in-one profile can run it as a task
     inside the API process. Owns everything except signal handling and the
     shared Redis client's lifecycle (the caller closes that).
 
-    apply_config=False skips the startup config apply, for a caller that
-    already ran apply_configured_startup_config() itself.
+    prepared=True skips prepare_startup() (built-in database and startup
+    config apply), for a caller that already ran it itself.
     """
     # --- Redis ---
     redis = await get_redis()
@@ -319,12 +327,9 @@ async def run(stop_event: asyncio.Event, *, apply_config: bool = True) -> None:
 
     log_runtime_problems("scheduler")
 
-    # --- Declarative config apply ---
-    if apply_config:
-        await apply_configured_startup_config()
-
-    # --- Built-in database (sinas_data) ---
-    await _initialize_builtin_database()
+    # --- Built-in database (sinas_data), then the declarative config apply ---
+    if not prepared:
+        await prepare_startup()
 
     # --- Sandbox containers ---
     # Skipped entirely when code execution is off: no warm pool, no baked image

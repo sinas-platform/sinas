@@ -39,12 +39,12 @@ class AllInOneRuntime:
         )
         from app.scheduler import service as scheduler_service
 
-        # The startup config apply runs here, awaited, not inside the
-        # supervised scheduler task: a failure propagates out of the API's
-        # startup and the process exits before it serves a request, as the
-        # scheduler container does in the full profile. Inside the task the
-        # supervisor would only log it.
-        await scheduler_service.apply_configured_startup_config()
+        # The built-in database and the startup config apply run here,
+        # awaited, not inside the supervised scheduler task: a failure
+        # propagates out of the API's startup and the process exits before it
+        # serves a request, as the scheduler container does in the full
+        # profile. Inside the task the supervisor would only log it.
+        await scheduler_service.prepare_startup()
 
         # Scheduler first: it owns sandbox image pre-build and
         # pool creation. The tasks still start concurrently, but the pool
@@ -54,7 +54,7 @@ class AllInOneRuntime:
         self._tasks.append(
             asyncio.create_task(
                 self._supervise(
-                    "scheduler", scheduler_service.run(self._stop_event, apply_config=False)
+                    "scheduler", scheduler_service.run(self._stop_event, prepared=True)
                 )
             )
         )
