@@ -169,6 +169,9 @@ class ApplyContext:
     # Package installs only: take over rows made or edited by hand (managed_by
     # NULL) instead of skipping them. The operator's explicit opt-in.
     adopt_unmanaged: bool = False
+    # Why the change happened, beyond its channel (ConfigRevision.cause):
+    # "detach", "package:<install name>@<version>". None: the origin says it.
+    cause: Optional[str] = None
     _actor_email: Optional[str] = field(default=None, repr=False)
 
     def declared(self, kind: str, key: str, *, active: bool = False) -> bool:
@@ -224,10 +227,59 @@ class ReferenceNotFound(ApplierError):
     status_code = 404
 
 
+class PackageOwned(ApplierError):
+    """A direct write (REST, console, a restore) to a row a package owns.
+    Only operator state may change that way; anything else is the package's,
+    so it is adapted or explicitly detached first."""
+
+    status_code = 409
+
+
+def package_install_of(managed_by: Optional[str]) -> Optional[str]:
+    """The install name of the package that owns a row, or None."""
+    if managed_by and managed_by.startswith("pkg:"):
+        return managed_by[len("pkg:"):]
+    return None
+
+
+def package_owned_message(
+    label: str, key: str, install_name: str, action: Literal["update", "delete", "restore"],
+    *, can_switch_off: bool = False,
+) -> str:
+    """The 409 for a direct write to a package-owned row: one shape for
+    every kind, naming the package and the ways forward."""
+    detach = f"detach it from the package (POST /api/v1/packages/{install_name}/detach)"
+    head = f"{label} '{key}' belongs to package '{install_name}'."
+    if action == "delete":
+        ways = "uninstall the package, or " + detach
+        if can_switch_off:
+            ways = "Switch it off (isActive: false), " + ways
+        else:
+            ways = ways[0].upper() + ways[1:]
+        return f"{head} {ways} first."
+    if action == "restore":
+        return (
+            f"{head} Restoring a revision is a direct edit: adapt it (/api/v1/overlays) "
+            f"or {detach} first."
+        )
+    return f"{head} Adapt it (/api/v1/overlays) or {detach} first."
+
+
+def install_applier_error_handler(app: Any) -> None:
+    """Answer an ApplierError that reaches the API with its status_code and
+    message (`{"detail": ...}`), as the REST helpers do (rest.write)."""
+    from fastapi.responses import JSONResponse
+
+    async def _handler(request: Any, exc: ApplierError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
+
+    app.add_exception_handler(ApplierError, _handler)
+
+
 # --------------------------------------------------------------- ownership
 
 
-OwnershipDecision = Literal["write", "write_detach", "adopt", "skip"]
+OwnershipDecision = Literal["write", "write_detach", "adopt", "skip", "refuse"]
 
 
 def _same_source(row_managed_by: str, row_config_name: Optional[str], ctx: ApplyContext) -> bool:
@@ -252,8 +304,15 @@ def ownership_decision(
     | row managed_by | API write      | config apply    | package install | + adoptUnmanaged |
     |----------------|----------------|-----------------|-----------------|------------------|
     | NULL (manual)  | write          | adopt + stamp   | warn + skip     | adopt, reported  |
-    | same manager   | write + detach | write, re-stamp | write, re-stamp | write, re-stamp  |
-    | other manager  | write + detach | warn + skip     | warn + skip     | warn + skip      |
+    | config         | write + detach | (same/other config: write, re-stamp / warn + skip)  |
+    | pkg:<install>  | refuse         | warn + skip     | (same/other package: write, re-stamp / warn + skip) |
+
+    An API write to a package-owned row is refused ("refuse": 409), except
+    when it changes operator state only (the kind's keep_unless_declared
+    fields, e.g. isActive): `apply` lets that through without detaching.
+    Detaching is an explicit action of its own (ResourceApplier.detach,
+    POST /packages/{install}/detach). A config-managed row still detaches on
+    a manual edit: a config file is the operator's own declaration.
 
     A package never adopts a manual row on its own: once adopted,
     uninstalling the package (or an upgrade that drops it) deletes something
@@ -264,6 +323,8 @@ def ownership_decision(
     another package or config manages is never the flag's to take.
     """
     if ctx.origin == "api":
+        if package_install_of(row_managed_by):
+            return "refuse"
         return "write_detach" if row_managed_by else "write"
     if row_managed_by is None:
         if ctx.origin == "package":
@@ -480,13 +541,28 @@ class ResourceApplier(Generic[TSpec]):
 
         # ---- update ----------------------------------------------------------
         decision = self.ownership(row, ctx)
+        if decision == "refuse" and ctx.restored_from_id is not None:
+            # A restore is a direct edit, whatever it would change.
+            raise PackageOwned(
+                package_owned_message(
+                    self.label, self.key_of_row(row), package_install_of(row.managed_by) or "",
+                    "restore",
+                )
+            )
         if decision == "skip":
             reason = None
             if row.managed_by is None:
-                warning = (
-                    f"{self.label} '{new_key}' exists and was created or edited by "
-                    f"hand; '{ctx.managed_by}' leaves it as is"
-                )
+                detached = self._detached_from_this(row, ctx)
+                if detached is not None:
+                    warning = (
+                        f"{self.label} '{new_key}' was detached from this package"
+                        f"{detached}; '{ctx.managed_by}' leaves it as is"
+                    )
+                else:
+                    warning = (
+                        f"{self.label} '{new_key}' exists and was created or edited by "
+                        f"hand; '{ctx.managed_by}' leaves it as is"
+                    )
                 if self._adoptable(row, ctx):
                     warning += " (install with adoptUnmanaged to take it over)"
                     reason = "edited_by_hand"
@@ -501,9 +577,25 @@ class ResourceApplier(Generic[TSpec]):
                     f"{self.label} '{new_key}' exists but is managed by "
                     f"{manager}. Skipping."
                 )
+                if package_install_of(row.managed_by) and ctx.origin == "config":
+                    warning += (
+                        " Adapt it with an overlay, or detach it from the package"
+                        " to manage it here."
+                    )
             return ApplyResult("skipped", obj=row, warning=OwnershipSkip(warning), reason=reason)
 
         changes = diff_specs(self.history_spec(current), new_canonical)
+        if decision == "refuse":
+            # A package-owned row: operator state may change directly (the
+            # package keeps it unless it declares the field), nothing else.
+            if changes and not set(changes) <= set(self.operator_state_fields):
+                raise PackageOwned(
+                    package_owned_message(
+                        self.label, self.key_of_row(row),
+                        package_install_of(row.managed_by) or "", "update",
+                    )
+                )
+            decision = "write"  # and the row keeps its manager (_stamp: api)
         adopting = decision == "adopt"
 
         if not changes and not adopting:
@@ -563,6 +655,7 @@ class ResourceApplier(Generic[TSpec]):
         inspected (and later restored) after the row is gone."""
         from app.services.resources.history import record_revision
 
+        self.refuse_package_delete(row, ctx)
         if ctx.dry_run:
             return
         current = await self.current_spec(ctx, row)
@@ -575,6 +668,71 @@ class ResourceApplier(Generic[TSpec]):
         await ctx.db.flush()
         for effect in effects:
             ctx.effects.add(effect)
+
+    # ---- package ownership -------------------------------------------------
+
+    @property
+    def operator_state_fields(self) -> tuple[str, ...]:
+        """Fields a direct write may change on a package-owned row without
+        detaching it: the operator state a package keeps unless it declares
+        the field (keep_unless_declared)."""
+        return self.keep_unless_declared
+
+    def refuse_package_delete(self, row: Any, ctx: ApplyContext) -> None:
+        """A direct delete of a package-owned row is refused: uninstall the
+        package, or detach the row first."""
+        install = package_install_of(getattr(row, "managed_by", None))
+        if ctx.origin == "api" and install:
+            raise PackageOwned(
+                package_owned_message(
+                    self.label, self.key_of_row(row), install, "delete",
+                    can_switch_off="is_active" in self.operator_state_fields,
+                )
+            )
+
+    async def detach(self, row: Any, ctx: ApplyContext, *, package_name: Optional[str] = None) -> Any:
+        """Detach a package-owned row: it becomes a manual row with the values
+        it has, which the package no longer upgrades and an uninstall leaves.
+        `detached_from` records from which install, when and by whom; the
+        revision (cause "detach") shows managed_by going from pkg:… to none.
+        The row must be locked (found FOR UPDATE) by the caller."""
+        from datetime import datetime, timezone
+
+        from app.services.resources.history import record_revision
+
+        install = package_install_of(row.managed_by)
+        if install is None:
+            raise ApplierError(f"{self.label} '{self.key_of_row(row)}' doesn't belong to a package")
+        current = await self.current_spec(ctx, row)
+        state = self.history_spec(current)
+        before = row.managed_by
+        row.managed_by = None
+        row.config_name = None
+        row.config_checksum = None
+        row.detached_from = {
+            "install_name": install,
+            "package_name": package_name,
+            "detached_at": datetime.now(timezone.utc).isoformat(),
+            "detached_by": str(ctx.actor_user_id) if ctx.actor_user_id else None,
+            "detached_by_email": await ctx.actor_email(),
+        }
+        await ctx.db.flush()
+        return await record_revision(
+            ctx, self, row, "update", state, {"managed_by": {"from": before, "to": None}},
+            self.secret_values(current),
+        )
+
+    def _detached_from_this(self, row: Any, ctx: ApplyContext) -> Optional[str]:
+        """For a package apply meeting a manual row this package's install
+        was detached from: " by <who> on <date>" (possibly empty), else None."""
+        detached = getattr(row, "detached_from", None)
+        if not isinstance(detached, dict) or ctx.origin != "package":
+            return None
+        if f"pkg:{detached.get('install_name')}" != ctx.managed_by:
+            return None
+        who = detached.get("detached_by_email") or detached.get("detached_by")
+        when = (detached.get("detached_at") or "")[:10]
+        return (f" by {who}" if who else "") + (f" on {when}" if when else "")
 
     # ---- internals ---------------------------------------------------------
 
@@ -592,6 +750,8 @@ class ResourceApplier(Generic[TSpec]):
         row.managed_by = ctx.managed_by
         row.config_name = ctx.config_name
         row.config_checksum = spec.checksum()
+        if getattr(row, "detached_from", None) is not None:
+            row.detached_from = None  # managed again (adopted)
 
     def _needs_restamp(self, row: Any, spec: TSpec, ctx: ApplyContext) -> bool:
         return (

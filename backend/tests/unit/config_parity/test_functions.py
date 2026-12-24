@@ -230,11 +230,15 @@ class TestPackages:
         service = PackageService(db)
         _, first = await service.install(_package(pkg, "1.0.0", [keep, drop, edited]), str(admin_user.id))
         assert first.success, first.errors
-        # A hand edit detaches it from the package.
-        r = await client.put(
-            f"/api/v1/functions/{NS}/{edited}", json={"description": "ours"},
-            headers=auth_headers(admin_user),
+        # A hand edit is refused; detached, it's ours to edit.
+        h = auth_headers(admin_user)
+        r = await client.put(f"/api/v1/functions/{NS}/{edited}", json={"description": "ours"}, headers=h)
+        assert r.status_code == 409, r.text
+        r = await client.post(
+            f"/api/v1/packages/{pkg}/detach", json={"kind": "functions", "key": f"{NS}/{edited}"}, headers=h
         )
+        assert r.status_code == 200, r.text
+        r = await client.put(f"/api/v1/functions/{NS}/{edited}", json={"description": "ours"}, headers=h)
         assert r.status_code == 200, r.text
 
         _, second = await service.install(_package(pkg, "2.0.0", [keep]), str(admin_user.id))

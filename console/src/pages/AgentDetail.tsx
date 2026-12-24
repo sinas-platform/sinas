@@ -8,6 +8,8 @@ import { JSONSchemaEditor } from '../components/JSONSchemaEditor';
 import { ApiUsage } from '../components/ApiUsage';
 import { AccessSetting, JsonObjectSetting, NameListSetting, WildcardPatterns } from '../components/WildcardPatterns';
 import { isWildcardRef } from '../lib/wildcardRefs';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import { useAuth } from '../lib/auth-context';
 import {
   MAX_RETENTION_DAYS,
@@ -254,6 +256,8 @@ export function AgentDetail() {
     updateMutation.mutate(submitted);
   };
 
+  const owner = packageOf(agent);
+
   const handleDelete = () => {
     if (confirm('Are you sure you want to delete this assistant? This action cannot be undone.')) {
       deleteMutation.mutate();
@@ -294,13 +298,16 @@ export function AgentDetail() {
         </div>
         <button
           onClick={handleDelete}
-          disabled={deleteMutation.isPending}
+          disabled={deleteMutation.isPending || !!owner}
+          title={owner ? packageOwnedHint(owner) : undefined}
           className="btn btn-danger flex items-center"
         >
           <Trash2 className="w-4 h-4 mr-2" />
           Delete
         </button>
       </div>
+
+      <PackageOwnership row={agent} kind="agents" resourceKey={`${agent.namespace}/${agent.name}`} label="agent" />
 
       {agent && (
         <ApiUsage
@@ -374,7 +381,9 @@ for chunk in client.chats.stream(chat["id"], "Hello"):
       )}
 
       {/* Form */}
-      <form onSubmit={handleSubmit} className="space-y-6">
+      <form onSubmit={handleSubmit}>
+        {/* A package's agent is read-only here (detach it to edit). */}
+        <fieldset disabled={!!owner} className="space-y-6 border-0 p-0 m-0 min-w-0">
         <div className="card">
           <h2 className="text-lg font-semibold text-gray-100 mb-4">Basic Information</h2>
 
@@ -2599,6 +2608,7 @@ for chunk in client.chats.stream(chat["id"], "Hello"):
               : 'Failed to update agent. Please try again.'}
           </div>
         )}
+        </fieldset>
       </form>
 
     </div>

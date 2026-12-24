@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient } from '../lib/api';
 import { Plus, Trash2, Workflow, ChevronRight, AlertTriangle } from 'lucide-react';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
 import { Link } from 'react-router-dom';
 import type { Pipeline } from '../types';
 
@@ -121,8 +122,9 @@ export function Pipelines() {
                       e.stopPropagation();
                       handleDelete(pipeline);
                     }}
-                    className="p-1.5 text-gray-500 hover:text-red-400 transition-colors opacity-0 group-hover:opacity-100"
-                    title="Delete"
+                    className="p-1.5 text-gray-500 hover:text-red-400 transition-colors opacity-0 group-hover:opacity-100 disabled:opacity-40 disabled:cursor-not-allowed"
+                    disabled={!!packageOf(pipeline)}
+                    title={packageOf(pipeline) ? packageOwnedHint(packageOf(pipeline)!) : 'Delete'}
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>

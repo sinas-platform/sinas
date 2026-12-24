@@ -48,4 +48,8 @@ class ConfigRevision(Base):
     secret_state: Mapped[Optional[str]] = mapped_column(Text)
     managed_by: Mapped[Optional[str]] = mapped_column(Text)
     config_name: Mapped[Optional[str]] = mapped_column(Text)
+    # Why it changed, where the origin alone doesn't say: "detach" (a row
+    # detached from its package), "package:<install name>@<version>" (a
+    # package install, upgrade or uninstall). NULL for other writes.
+    cause: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[created_at]

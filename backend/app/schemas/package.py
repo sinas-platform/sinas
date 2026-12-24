@@ -170,3 +170,31 @@ class PackageInstallResponse(BaseModel):
     apply: dict[str, Any]
     # Required packages this install installed first: [{package, apply}].
     dependencies: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PackageDetachRequest(BaseModel):
+    """Detach one resource from the package that owns it."""
+
+    kind: str = Field(
+        ...,
+        description=(
+            "The resource kind, as change history names it (agents, functions, "
+            "databaseTriggers, ...) or as a config section does (mcpServers, ...)"
+        ),
+    )
+    key: str = Field(
+        ...,
+        description="The resource's key: namespace/name for namespaced kinds, else its name (a webhook: its path)",
+    )
+
+
+class PackageDetachResponse(BaseModel):
+    """What a detach did: the row is manual now, and `detached_from` says
+    from which install, when and by whom."""
+
+    kind: str
+    key: str
+    install_name: str
+    package_name: Optional[str] = None
+    detached_from: dict[str, Any]
+    revision_id: Optional[int] = None

@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated
 
-from sqlalchemy import DateTime, func
+from sqlalchemy import JSON, DateTime, func
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import DeclarativeBase, mapped_column
 from sqlalchemy.types import TypeDecorator
@@ -44,3 +44,12 @@ created_at = Annotated[datetime, mapped_column(DateTime(timezone=True), server_d
 updated_at = Annotated[
     datetime, mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 ]
+
+
+def detached_from_column():
+    """Set when a package-owned row was detached from its package (now a
+    manual row): {install_name, package_name, detached_at, detached_by,
+    detached_by_email}; `backfilled: true` when reconstructed from change
+    history. Cleared once a package or config manages the row again."""
+    return mapped_column("detached_from", JSON, nullable=True)
+

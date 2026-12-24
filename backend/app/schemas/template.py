@@ -50,6 +50,9 @@ class TemplateResponse(BaseModel):
     managed_by: Optional[str]
     config_name: Optional[str]
     config_checksum: Optional[str]
+    # Set when it was detached from a package: {install_name, package_name,
+    # detached_at, detached_by, detached_by_email}.
+    detached_from: Optional[dict[str, Any]] = None
 
     model_config = {"from_attributes": True}
 

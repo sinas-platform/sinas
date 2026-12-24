@@ -5,6 +5,8 @@ import { useAuth } from '../lib/auth-context';
 import { Users as UsersIcon, UserPlus, Edit2, Trash2, Shield, UserMinus, Plus, Lock, Search, AlertTriangle, ChevronLeft, ChevronRight, X, KeyRound, Copy, Check, Fingerprint, Link2 } from 'lucide-react';
 import { Permissions as PermissionsTab } from './Permissions';
 import type { AdminCreateResetLinkResponse } from '../types';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 
 type Tab = 'users' | 'roles' | 'permissions';
 
@@ -929,6 +931,7 @@ function RolesTab() {
                   </div>
                 </div>
                 <div className="flex items-center space-x-2">
+                  <PackageOwnership row={role} kind="roles" resourceKey={role.name} label="role" compact />
                   <button
                     onClick={() => setManagingRole(role)}
                     className="text-blue-600 hover:text-blue-400"
@@ -938,13 +941,19 @@ function RolesTab() {
                   </button>
                   {!isAdminRole(role) && (
                     <>
-                      <button onClick={() => { setEditingRole(role); setShowCreateModal(true); }} className="text-primary-600 hover:text-primary-700">
+                      <button
+                        onClick={() => { setEditingRole(role); setShowCreateModal(true); }}
+                        className="text-primary-600 hover:text-primary-700 disabled:opacity-40 disabled:cursor-not-allowed"
+                        disabled={!!packageOf(role)}
+                        title={packageOf(role) ? packageOwnedHint(packageOf(role)!) : 'Edit'}
+                      >
                         <Edit2 className="w-4 h-4" />
                       </button>
                       <button
                         onClick={() => confirm('Delete this role?') && deleteMutation.mutate(role.name)}
-                        className="text-red-600 hover:text-red-400"
-                        disabled={deleteMutation.isPending}
+                        className="text-red-600 hover:text-red-400 disabled:opacity-40 disabled:cursor-not-allowed"
+                        disabled={deleteMutation.isPending || !!packageOf(role)}
+                        title={packageOf(role) ? packageOwnedHint(packageOf(role)!) : 'Delete'}
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>

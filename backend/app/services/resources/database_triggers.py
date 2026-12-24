@@ -31,6 +31,9 @@ class DatabaseTriggerApplier(ResourceApplier[DatabaseTriggerSpec]):
     spec_model = DatabaseTriggerSpec
     model = DatabaseTrigger
     reference_fields = ("connection_name", "target_type", "target_namespace", "target_name")
+    # Paused or running is the operator's call: a config or package re-applied
+    # without isActive leaves it as is (and Pause/Resume works on a package's).
+    keep_unless_declared = ("is_active",)
 
     def key_of(self, spec: DatabaseTriggerSpec) -> str:
         return spec.name

@@ -1,7 +1,7 @@
 """Database trigger schemas for CDC."""
 import uuid
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator, validator
 
@@ -88,6 +88,10 @@ class DatabaseTriggerResponse(BaseModel):
     error_message: Optional[str]
     created_at: datetime
     updated_at: datetime
+    managed_by: Optional[str] = None
+    # Set when it was detached from a package: {install_name, package_name,
+    # detached_at, detached_by, detached_by_email}.
+    detached_from: Optional[dict[str, Any]] = None
 
     class Config:
         from_attributes = True

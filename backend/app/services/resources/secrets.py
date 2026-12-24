@@ -86,7 +86,13 @@ class SecretApplier(ResourceApplier[SecretSpec]):
         # could. Safe here, unlike other kinds: packages never delete secrets.
         # So adoptUnmanaged changes nothing for them, and a value is only
         # replaced when the package declares one (left out, the stored one stays).
-        if ctx.origin == "package" and row.managed_by is None:
+        # Except a secret someone detached on purpose: that's theirs now, and
+        # only adoptUnmanaged takes it back, as for every other kind.
+        if (
+            ctx.origin == "package"
+            and row.managed_by is None
+            and getattr(row, "detached_from", None) is None
+        ):
             return "write"
         return ownership_decision(row.managed_by, ctx, row.config_name)
 

@@ -957,17 +957,22 @@ class TestPackageUpgrade:
     async def test_a_hand_edited_schedule_survives_an_upgrade(
         self, client, db: AsyncSession, admin_user, published
     ):
-        """Editing a package schedule by hand detaches it from the package, so
-        an upgrade that no longer ships it leaves the edited copy alone."""
+        """A package schedule detached from the package (and then edited by
+        hand) is left alone by an upgrade that no longer ships it."""
         from app.services.package_service import PackageService
 
         pkg, ns, edited = f"pkg-{_uid()}", f"ns{_uid()}", f"edited-{_uid()}"
         service = PackageService(db)
         await service.install(_package_yaml(pkg, "1.0.0", ns, [edited]), str(admin_user.id))
-        await client.patch(
-            f"/api/v1/schedules/{edited}", json={"cron_expression": "0 7 * * *"},
-            headers=auth_headers(admin_user),
+        h = auth_headers(admin_user)
+        r = await client.patch(f"/api/v1/schedules/{edited}", json={"cron_expression": "0 7 * * *"}, headers=h)
+        assert r.status_code == 409, r.text  # a package's: refused
+        r = await client.post(
+            f"/api/v1/packages/{pkg}/detach", json={"kind": "schedules", "key": edited}, headers=h
         )
+        assert r.status_code == 200, r.text
+        r = await client.patch(f"/api/v1/schedules/{edited}", json={"cron_expression": "0 7 * * *"}, headers=h)
+        assert r.status_code == 200, r.text
 
         await service.install(_package_yaml(pkg, "2.0.0", ns, []), str(admin_user.id))
         row = await _row(db, edited)

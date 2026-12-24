@@ -281,6 +281,9 @@ async def delete_agent(
     # A soft delete: switched off (recorded), restorable with an update.
     ctx = rest.api_context(db, user_id)
     agent = await rest.locked(_applier, ctx, agent)
+    # Switching it off is operator state a PUT may change on a package's
+    # agent, but a delete is refused: uninstall the package or detach it.
+    _applier.refuse_package_delete(agent, ctx)
     current = _applier.spec_from_row(agent, await provider_name(db, agent.llm_provider_id))
     await rest.write(
         _applier, ctx, current.model_copy(update={"is_active": False}), existing=agent

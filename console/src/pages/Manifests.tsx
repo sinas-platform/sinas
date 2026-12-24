@@ -4,6 +4,8 @@ import { AppWindow, Plus, Trash2, Edit2, CheckCircle, XCircle, RefreshCw } from 
 import { useState, useEffect, useCallback } from 'react';
 import type { Manifest, ManifestCreate, ManifestUpdate, ManifestStatus, ManifestResourceRef, ManifestStoreDependency } from '../types';
 import { ErrorDisplay } from '../components/ErrorDisplay';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import { PermissionEditor } from '../components/PermissionEditor';
 
 const RESOURCE_TYPES = ['agents', 'functions', 'skills', 'templates', 'collections', 'components', 'stores'];
@@ -504,17 +506,20 @@ export function Manifests() {
                     </div>
                   </div>
                   <div className="flex items-center space-x-2 ml-4">
+                    <PackageOwnership row={m} kind="manifests" resourceKey={`${m.namespace}/${m.name}`} label="manifest" compact />
                     <button
                       onClick={() => openEditModal(m)}
                       className="btn btn-sm btn-secondary"
-                      title="Edit"
+                      disabled={!!packageOf(m)}
+                      title={packageOf(m) ? packageOwnedHint(packageOf(m)!) : 'Edit'}
                     >
                       <Edit2 className="w-4 h-4" />
                     </button>
                     <button
                       onClick={() => handleDelete(m)}
                       className="btn btn-sm btn-danger"
-                      title="Delete"
+                      disabled={!!packageOf(m)}
+                      title={packageOf(m) ? packageOwnedHint(packageOf(m)!) : 'Delete'}
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>

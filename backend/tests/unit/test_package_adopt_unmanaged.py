@@ -63,7 +63,8 @@ async def _revisions(db: AsyncSession, ns: str) -> list[ConfigRevision]:
 
 
 async def _hand_edited(db: AsyncSession, owner: User, pkg: str, ns: str) -> str:
-    """Install the package, then edit its agent by hand (which detaches it)."""
+    """Install the package, then edit its agent by hand, detached the way a
+    hand edit used to detach it (now refused: rows detached that way remain)."""
     source = PACKAGE_YAML.format(pkg=pkg, ns=ns, prompt="The package's prompt.")
     await PackageService(db).install(source, str(owner.id))
     agent = await _agent(db, ns)

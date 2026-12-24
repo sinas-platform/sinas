@@ -237,15 +237,18 @@ class TestRest:
         db.expunge_all()
         assert (await db.execute(select(State).where(State.store_id == store_id))).first() is None
 
-    async def test_an_edit_detaches_a_package_store(self, client, db: AsyncSession, admin_user):
+    async def test_an_edit_of_a_package_store_is_refused(self, client, db: AsyncSession, admin_user):
         s = f"s{_uid()}"
         db.add(Store(namespace=NS, name=s, user_id=admin_user.id, managed_by="pkg:x", config_name="x"))
         await db.flush()
         r = await client.put(
             f"/api/v1/stores/{NS}/{s}", json={"strict": True}, headers=auth_headers(admin_user)
         )
-        assert r.status_code == 200, r.text
-        assert (await _row(db, Store, s)).managed_by is None
+        assert r.status_code == 409, r.text
+        assert "belongs to package 'x'" in r.json()["detail"]
+        r = await client.delete(f"/api/v1/stores/{NS}/{s}", headers=auth_headers(admin_user))
+        assert r.status_code == 409, r.text
+        assert (await _row(db, Store, s)).managed_by == "pkg:x"
 
     async def test_collection_hooks_must_exist(self, client, db: AsyncSession, admin_user, fn):
         c = f"c{_uid()}"
@@ -405,8 +408,8 @@ class TestUpgradeAndRestore:
             assert await _actions(db, kind, keep) == ["create"]
 
     async def test_hand_edited_ones_survive_an_upgrade(self, client, db: AsyncSession, admin_user):
-        """Editing a package's store, collection or manifest by hand detaches
-        it, so an upgrade that no longer ships it leaves the edited copy."""
+        """A package's store, collection or manifest detached from it (then
+        edited by hand) is left by an upgrade that no longer ships it."""
         from app.services.package_service import PackageService
 
         pkg, name, h = f"pkg-{_uid()}", f"e{_uid()}", auth_headers(admin_user)
@@ -417,6 +420,10 @@ class TestUpgradeAndRestore:
             ("collections", {"max_file_size_mb": 7}),
             ("manifests", {"description": "ours"}),
         ):
+            r = await client.post(
+                f"/api/v1/packages/{pkg}/detach", json={"kind": path, "key": f"{NS}/{name}"}, headers=h
+            )
+            assert r.status_code == 200, r.text
             r = await client.put(f"/api/v1/{path}/{NS}/{name}", json=body, headers=h)
             assert r.status_code == 200, r.text
 

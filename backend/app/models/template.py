@@ -4,7 +4,7 @@ from typing import Any, Optional
 from sqlalchemy import JSON, Boolean, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from .base import Base, created_at, updated_at, uuid_pk
+from .base import Base, created_at, detached_from_column, updated_at, uuid_pk
 from .mixins import PermissionMixin
 
 
@@ -56,6 +56,7 @@ class Template(Base, PermissionMixin):
     managed_by: Mapped[Optional[str]] = mapped_column(Text)  # "config" if managed by YAML
     config_name: Mapped[Optional[str]] = mapped_column(Text)  # Config file name
     config_checksum: Mapped[Optional[str]] = mapped_column(Text)  # For change detection
+    detached_from = detached_from_column()
 
     # Relationships
     owner: Mapped[Optional["User"]] = relationship("User", foreign_keys=[user_id])

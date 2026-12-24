@@ -62,6 +62,10 @@ class ComponentResponse(BaseModel):
     render_token: Optional[str] = None
     created_at: datetime
     updated_at: datetime
+    managed_by: Optional[str] = None
+    # Set when it was detached from a package: {install_name, package_name,
+    # detached_at, detached_by, detached_by_email}.
+    detached_from: Optional[dict[str, Any]] = None
 
     class Config:
         from_attributes = True
@@ -87,6 +91,10 @@ class ComponentListResponse(BaseModel):
     render_token: Optional[str] = None
     created_at: datetime
     updated_at: datetime
+    # Ownership, as on ComponentResponse: the list knows which rows a
+    # package owns (and can't be edited or deleted directly).
+    managed_by: Optional[str] = None
+    detached_from: Optional[dict[str, Any]] = None
 
     class Config:
         from_attributes = True

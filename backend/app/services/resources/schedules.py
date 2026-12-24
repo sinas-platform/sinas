@@ -30,6 +30,9 @@ class ScheduleApplier(ResourceApplier[ScheduleSpec]):
     # check_new_references), which an earlier, disabled save didn't check.
     reference_fields = ("schedule_type", "target_namespace", "target_name", "is_active")
     _TARGET_FIELDS = ("schedule_type", "target_namespace", "target_name")
+    # Paused or running is the operator's call: a config or package re-applied
+    # without isActive leaves it as is (and Pause/Resume works on a package's).
+    keep_unless_declared = ("is_active",)
 
     _FIELDS = (
         "name", "schedule_type", "target_namespace", "target_name", "description",

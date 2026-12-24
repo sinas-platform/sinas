@@ -15,6 +15,10 @@ part of this registry.
 
 from typing import Any
 
+# `detach` (every kind a package can own): detach a resource from its
+# package (POST /api/v1/packages/{install}/detach), after which it is a
+# manual resource the package no longer manages.
+#
 # Each entry describes a permission resource.
 #   resource  — the dotted resource identifier (after "sinas.")
 #   actions   — list of action verbs evaluated in the code
@@ -26,48 +30,48 @@ PERMISSION_REGISTRY: list[dict[str, Any]] = [
     {
         "resource": "agents",
         "description": "AI agents",
-        "actions": ["create", "read", "update", "delete", "chat"],
+        "actions": ["create", "read", "update", "delete", "chat", "detach"],
         "namespaced": True,
     },
     {
         "resource": "functions",
         "description": "Executable functions",
-        "actions": ["create", "read", "update", "delete", "execute", "shared_pool"],
+        "actions": ["create", "read", "update", "delete", "execute", "shared_pool", "detach"],
         "namespaced": True,
     },
     {
         "resource": "skills",
         "description": "Reusable instruction modules",
-        "actions": ["create", "read", "update", "delete"],
+        "actions": ["create", "read", "update", "delete", "detach"],
         "namespaced": True,
     },
     {
         "resource": "manifests",
         "description": "Application manifests",
-        "actions": ["create", "read", "update", "delete"],
+        "actions": ["create", "read", "update", "delete", "detach"],
         "namespaced": True,
     },
     {
         "resource": "collections",
         "description": "File collections",
-        "actions": ["create", "read", "update", "delete", "upload", "download", "list", "delete_files"],
+        "actions": ["create", "read", "update", "delete", "upload", "download", "list", "delete_files", "detach"],
         "namespaced": True,
     },
     {
         "resource": "templates",
         "description": "Email/render templates",
-        "actions": ["create", "read", "update", "delete", "render", "send"],
+        "actions": ["create", "read", "update", "delete", "render", "send", "detach"],
         "namespaced": True,
     },
     {
         "resource": "webhooks",
         "description": "HTTP webhook triggers",
-        "actions": ["create", "read", "update", "delete"],
+        "actions": ["create", "read", "update", "delete", "detach"],
     },
     {
         "resource": "schedules",
         "description": "Cron-based scheduled jobs",
-        "actions": ["create", "read", "update", "delete"],
+        "actions": ["create", "read", "update", "delete", "detach"],
     },
     {
         "resource": "executions",
@@ -77,37 +81,37 @@ PERMISSION_REGISTRY: list[dict[str, Any]] = [
     {
         "resource": "components",
         "description": "UI components",
-        "actions": ["create", "read", "update", "delete"],
+        "actions": ["create", "read", "update", "delete", "detach"],
         "namespaced": True,
     },
     {
         "resource": "queries",
         "description": "Saved database queries",
-        "actions": ["create", "read", "update", "delete", "execute"],
+        "actions": ["create", "read", "update", "delete", "execute", "detach"],
         "namespaced": True,
     },
     {
         "resource": "stores",
         "description": "Data stores",
-        "actions": ["create", "read", "update", "delete", "write_state", "read_state"],
+        "actions": ["create", "read", "update", "delete", "write_state", "read_state", "detach"],
         "namespaced": True,
     },
     {
         "resource": "connectors",
         "description": "HTTP connectors",
-        "actions": ["create", "read", "update", "delete"],
+        "actions": ["create", "read", "update", "delete", "detach"],
         "namespaced": True,
     },
     {
         "resource": "mcp_servers",
         "description": "MCP (Model Context Protocol) servers",
-        "actions": ["create", "read", "update", "delete"],
+        "actions": ["create", "read", "update", "delete", "detach"],
         "namespaced": True,
     },
     {
         "resource": "secrets",
         "description": "Encrypted secrets",
-        "actions": ["create", "read", "update", "delete"],
+        "actions": ["create", "read", "update", "delete", "detach"],
     },
     # --- User / auth resources ---
     {
@@ -130,7 +134,7 @@ PERMISSION_REGISTRY: list[dict[str, Any]] = [
     {
         "resource": "roles",
         "description": "Role & permission management",
-        "actions": ["create", "read", "update", "delete", "manage_members", "manage_permissions"],
+        "actions": ["create", "read", "update", "delete", "manage_members", "manage_permissions", "detach"],
         "adminOnly": True,
     },
     {
@@ -147,12 +151,12 @@ PERMISSION_REGISTRY: list[dict[str, Any]] = [
     {
         "resource": "database_triggers",
         "description": "Database event triggers",
-        "actions": ["create", "read", "update", "delete"],
+        "actions": ["create", "read", "update", "delete", "detach"],
     },
     {
         "resource": "dependencies",
         "description": "Python dependency management",
-        "actions": ["install", "read", "delete"],
+        "actions": ["install", "read", "delete", "detach"],
         "adminOnly": True,
     },
     # --- Admin-only infrastructure ---

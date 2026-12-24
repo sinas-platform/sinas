@@ -2,6 +2,8 @@ import { useState, useEffect, useMemo, useRef } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient, API_BASE_URL } from '../lib/api';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import { ArrowLeft, Save, Trash2, ChevronDown, ChevronRight, Filter, Upload, Info, Play, Loader2 } from 'lucide-react';
 import CodeEditor from '@uiw/react-textarea-code-editor';
 import { JSONSchemaEditor } from '../components/JSONSchemaEditor';
@@ -314,6 +316,9 @@ export function FunctionEditor() {
   }
 
   // Code execution off: functions are view-only (the API refuses changes too).
+  // A package's function is read-only here (detach it to edit).
+  const owner = isNew ? null : packageOf(func);
+
   if (isNew && !codeExecutionEnabled) {
     return (
       <div className="space-y-4">
@@ -363,7 +368,8 @@ export function FunctionEditor() {
                 }
               }}
               className="btn btn-danger flex items-center"
-              disabled={deleteMutation.isPending}
+              disabled={deleteMutation.isPending || !!owner}
+              title={owner ? packageOwnedHint(owner) : undefined}
             >
               <Trash2 className="w-4 h-4 mr-2" />
               Delete
@@ -371,8 +377,8 @@ export function FunctionEditor() {
           )}
           <button
             onClick={handleSave}
-            disabled={saveMutation.isPending || !codeExecutionEnabled}
-            title={codeExecutionEnabled ? undefined : 'Code execution is disabled on this deployment (CODE_EXECUTION_ENABLED=false)'}
+            disabled={saveMutation.isPending || !codeExecutionEnabled || !!owner}
+            title={owner ? packageOwnedHint(owner) : codeExecutionEnabled ? undefined : 'Code execution is disabled on this deployment (CODE_EXECUTION_ENABLED=false)'}
             className="btn btn-primary flex items-center"
           >
             <Save className="w-4 h-4 mr-2" />
@@ -380,6 +386,10 @@ export function FunctionEditor() {
           </button>
         </div>
       </div>
+
+      {!isNew && func && (
+        <PackageOwnership row={func} kind="functions" resourceKey={`${func.namespace}/${func.name}`} label="function" />
+      )}
 
       {!isNew && formData.namespace && formData.name && (
         <ApiUsage
@@ -436,7 +446,7 @@ print(details["status"], details["output_data"])`,
       )}
 
       <form onSubmit={handleSave}>
-        <fieldset disabled={!codeExecutionEnabled} className="space-y-6 border-0 p-0 m-0 min-w-0">
+        <fieldset disabled={!codeExecutionEnabled || !!owner} className="space-y-6 border-0 p-0 m-0 min-w-0">
         {/* Basic Info */}
         <div className="card">
           <h2 className="text-lg font-semibold text-gray-100 mb-4">Basic Information</h2>

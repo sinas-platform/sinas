@@ -1092,6 +1092,13 @@ class APIClient {
     return response.data;
   }
 
+  /** Detach one resource from the package that owns it: it becomes a manual
+   * resource the package no longer upgrades and an uninstall leaves. */
+  async detachFromPackage(installName: string, kind: string, key: string): Promise<any> {
+    const response = await this.configClient.post(`/packages/${encodeURIComponent(installName)}/detach`, { kind, key });
+    return response.data;
+  }
+
   async uninstallPackage(name: string): Promise<any> {
     const response = await this.configClient.delete(`/packages/${name}`);
     return response.data;

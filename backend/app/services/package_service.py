@@ -124,21 +124,6 @@ def package_role_violations(config: SinasConfig) -> tuple[list[str], list[str], 
     return hard, broad, advisories
 
 
-def detach_if_package_managed(resource) -> bool:
-    """
-    If a resource is managed by a package, clear its managed_by to detach it.
-    Call this in update endpoints before modifying fields.
-
-    Returns True if the resource was detached, False otherwise.
-    """
-    if hasattr(resource, "managed_by") and resource.managed_by and resource.managed_by.startswith("pkg:"):
-        resource.managed_by = None
-        resource.config_name = None
-        resource.config_checksum = None
-        return True
-    return False
-
-
 _INSTALL_NAME_PATTERN = re.compile(r"\$\{\{\s*install\.name\s*\}\}")
 _INSTANCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
@@ -292,6 +277,40 @@ class PackageInUse(ValueError):
             f"Package '{name}' is required by {', '.join(repr(d) for d in dependents)}; "
             "uninstall those first"
         )
+
+
+class NotDetachable(ValueError):
+    """A detach refused: the row isn't this package's (anymore)."""
+
+
+# Kinds whose resources a package can own and whose key is namespace/name:
+# their detach permission names the resource (sinas.<kind>/<ns>/<name>.detach).
+# The others (roles, secrets, webhooks, ...) are checked flat
+# (sinas.<kind>.detach), as their other actions are.
+NAMESPACED_KINDS = {
+    "agents", "functions", "skills", "manifests", "collections", "templates",
+    "components", "queries", "stores", "connectors", "mcp_servers", "pipelines",
+}
+
+
+def detachable_applier(kind: str):
+    """The applier for a kind a package can own, by its kind or config
+    section name (mcpServers / mcp_servers), or None."""
+    from app.services.resources.registry import all_appliers
+
+    for applier in all_appliers():
+        if kind in (applier.kind, applier.config_section):
+            return None if applier.config_section in PACKAGE_SKIP_TYPES else applier
+    return None
+
+
+def detach_permission(applier, key: str) -> str:
+    """sinas.<kind>/<ns>/<name>.detach:all, or sinas.<kind>.detach:all for a
+    kind that isn't namespaced."""
+    resource = re.sub(r"(?<!^)(?=[A-Z])", "_", applier.kind).lower()  # databaseTriggers
+    if applier.kind in NAMESPACED_KINDS:
+        return f"sinas.{resource}/{key}.detach:all"
+    return f"sinas.{resource}.detach:all"
 
 
 class PackageService:
@@ -507,6 +526,7 @@ class PackageService:
             # An upgrade removes what the new version no longer ships.
             prune_missing=True,
             adopt_unmanaged=adopt_unmanaged,
+            cause=f"package:{pkg_name}@{config.package.version}",
         )
 
         result = await apply_service.apply_config(config, dry_run=False)
@@ -837,13 +857,14 @@ class PackageService:
             actor_user_id=actor_user_id,
             managed_by=managed_by,
             config_name=package_name,
+            cause=f"package:{package_name}@{package.version}",
         )
         for applier in all_appliers():
             if not applier.deleted_with_package:
                 continue
             # Locked, and the ownership filter re-checked on the locked row: a
-            # concurrent manual edit detaches a row (managed_by = NULL), and
-            # must not be deleted after its save succeeded.
+            # concurrent detach makes a row manual (managed_by = NULL), and it
+            # must not be deleted after the detach succeeded.
             rows = (
                 await self.db.execute(
                     select(applier.model)
@@ -867,6 +888,50 @@ class PackageService:
         await applier_ctx.effects.flush()
 
         return deleted_counts
+
+    async def detach(self, install_name: str, applier, key: str, actor_user_id: str):
+        """Detach one resource from the package installed as `install_name`:
+        it becomes a manual row the package no longer upgrades and an
+        uninstall leaves (ResourceApplier.detach). Returns (row, revision).
+
+        Serialized with installs and uninstalls (the package lock, taken
+        before the row lock, as an install takes them), so a detach never
+        interleaves with a plan or an uninstall of the same package."""
+        from app.services import package_dependencies as deps
+        from app.services.resources import ApplyContext
+
+        await deps.lock_packages(self.db)
+        managed_by = f"pkg:{install_name}"
+        # Found as the package would find it (a name unique per owner only,
+        # like a database trigger's, resolves to the package's own row).
+        find_ctx = ApplyContext(
+            db=self.db, origin="package", managed_by=managed_by, config_name=install_name,
+            owner_user_id=actor_user_id,
+        )
+        row = await applier.find(find_ctx, key)
+        if row is None:
+            raise LookupError(f"{applier.label} '{key}' not found")
+        if row.managed_by != managed_by:
+            detached = getattr(row, "detached_from", None) or {}
+            if row.managed_by is None and detached.get("install_name") == install_name:
+                raise NotDetachable(
+                    f"{applier.label} '{key}' is already detached from package '{install_name}'"
+                )
+            raise NotDetachable(f"{applier.label} '{key}' doesn't belong to package '{install_name}'")
+
+        package = (
+            await self.db.execute(select(Package).where(Package.name == install_name))
+        ).scalar_one_or_none()
+        ctx = ApplyContext(
+            db=self.db, origin="api", actor_user_id=actor_user_id,
+            owner_user_id=actor_user_id, cause="detach",
+        )
+        revision = await applier.detach(
+            row, ctx, package_name=(package.package_name or package.name) if package else None
+        )
+        await self.db.commit()
+        await ctx.effects.flush()
+        return row, revision
 
     async def list_packages(self) -> list[Package]:
         """List all installed packages."""

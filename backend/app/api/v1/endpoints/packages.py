@@ -10,6 +10,8 @@ from app.core.database import get_db
 from app.core.permissions import check_permission
 from app.schemas.package import (
     PackageCreateRequest,
+    PackageDetachRequest,
+    PackageDetachResponse,
     PackageInstallRequest,
     PackageInstallResponse,
     PackageListResponse,
@@ -263,6 +265,59 @@ async def uninstall_package(
         raise HTTPException(status_code=404, detail=str(e))
 
     return None
+
+
+@router.post("/{install_name}/detach", response_model=PackageDetachResponse)
+async def detach_resource(
+    request: Request,
+    install_name: str,
+    body: PackageDetachRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user_data: tuple = Depends(get_current_user_with_permissions),
+):
+    """Detach one resource from the package installed as `install_name`.
+
+    A package's resources can't be edited or deleted directly (409). Detached,
+    the resource is a manual one with the values it has: the package no
+    longer upgrades it, and uninstalling the package leaves it. Recorded in
+    change history (cause "detach"); `adoptUnmanaged` on a later install takes
+    it back. Needs sinas.<kind>/<namespace>/<name>.detach:all (for kinds
+    without a namespace: sinas.<kind>.detach:all)."""
+    from app.services.package_service import (
+        NotDetachable,
+        detach_permission,
+        detachable_applier,
+    )
+
+    user_id, permissions = current_user_data
+    applier = detachable_applier(body.kind)
+    if applier is None:
+        raise HTTPException(
+            status_code=400, detail=f"Resources of kind '{body.kind}' can't belong to a package"
+        )
+    perm = detach_permission(applier, body.key)
+    if not check_permission(permissions, perm):
+        set_permission_used(request, perm, has_perm=False)
+        raise HTTPException(
+            status_code=403, detail=f"Not authorized to detach this resource (needs {perm})"
+        )
+    set_permission_used(request, perm, has_perm=True)
+
+    service = PackageService(db)
+    try:
+        row, revision = await service.detach(install_name, applier, body.key, str(user_id))
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except NotDetachable as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    return PackageDetachResponse(
+        kind=applier.kind,
+        key=applier.key_of_row(row),
+        install_name=install_name,
+        package_name=row.detached_from.get("package_name"),
+        detached_from=row.detached_from,
+        revision_id=revision.id if revision is not None else None,
+    )
 
 
 @router.get("/{name}/export")

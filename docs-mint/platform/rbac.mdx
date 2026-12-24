@@ -30,7 +30,7 @@ Users are assigned to **roles**, and roles define **permissions**. A user's effe
 | **Service** | Top-level namespace | `sinas`, or a custom prefix like `titan`, `acme` |
 | **Resource** | Resource type | `agents`, `functions`, `states`, `users` |
 | **Path** | Optional namespace/name path | `/marketing/send_email`, `/*` |
-| **Action** | What operation is allowed | `create`, `read`, `update`, `delete`, `execute`, `chat` |
+| **Action** | What operation is allowed | `create`, `read`, `update`, `delete`, `execute`, `chat`, `detach` |
 | **Scope** | Ownership scope | `:own` (user's resources), `:all` (all resources) |
 
 ## Permission Matching Rules
@@ -53,7 +53,10 @@ Users are assigned to **roles**, and roles define **permissions**. A user's effe
 sinas.agents/support/ticket-bot.chat:own        # Chat with specific agent
 sinas.functions/*/send_email.execute:own         # Execute send_email in any namespace
 sinas.states/api_keys.read:all                   # Read all shared states in api_keys namespace
+sinas.agents/support/*.detach:all                # Detach support's agents from their package
 ```
+
+`detach` (every kind a package can install) allows detaching a resource from the package that installed it, after which it is managed by hand (see [Packages](/admin/packages#detaching-a-resource-from-its-package)). It is checked on the resource's path for namespaced kinds and flat otherwise (`sinas.secrets.detach:all`). Admins have it through `sinas.*:all`.
 
 **Non-namespaced resource permissions** use simple dot notation:
 

@@ -4,6 +4,8 @@ import { FileText, Plus, Trash2, Edit2, Eye, Code2 } from 'lucide-react';
 import { useState } from 'react';
 import type { Template, TemplateCreate, TemplateUpdate } from '../types';
 import { ErrorDisplay } from '../components/ErrorDisplay';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import { JSONSchemaEditor } from '../components/JSONSchemaEditor';
 
 export function Templates() {
@@ -183,6 +185,7 @@ export function Templates() {
                   </div>
                 </div>
                 <div className="flex items-center gap-2 ml-4">
+                  <PackageOwnership row={template} kind="templates" resourceKey={`${template.namespace}/${template.name}`} label="template" compact />
                   <button
                     onClick={() => openPreviewModal(template)}
                     className="btn btn-secondary btn-sm flex items-center"
@@ -192,6 +195,8 @@ export function Templates() {
                   <button
                     onClick={() => openEditModal(template)}
                     className="btn btn-secondary btn-sm flex items-center"
+                    disabled={!!packageOf(template)}
+                    title={packageOf(template) ? packageOwnedHint(packageOf(template)!) : 'Edit'}
                   >
                     <Edit2 className="w-4 h-4" />
                   </button>
@@ -202,7 +207,8 @@ export function Templates() {
                       }
                     }}
                     className="btn btn-danger btn-sm"
-                    disabled={deleteMutation.isPending}
+                    disabled={deleteMutation.isPending || !!packageOf(template)}
+                    title={packageOf(template) ? packageOwnedHint(packageOf(template)!) : 'Delete'}
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>

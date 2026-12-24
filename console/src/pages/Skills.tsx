@@ -4,6 +4,8 @@ import { Lightbulb, Plus, Trash2, Edit2, Eye } from 'lucide-react';
 import { useState } from 'react';
 import type { Skill, SkillCreate, SkillUpdate } from '../types';
 import { ErrorDisplay } from '../components/ErrorDisplay';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 
 export function Skills() {
   const queryClient = useQueryClient();
@@ -154,6 +156,7 @@ export function Skills() {
                   </div>
                 </div>
                 <div className="flex items-center space-x-2 ml-4">
+                  <PackageOwnership row={skill} kind="skills" resourceKey={`${skill.namespace}/${skill.name}`} label="skill" compact />
                   <button
                     onClick={() => openViewModal(skill)}
                     className="btn btn-sm btn-secondary"
@@ -164,14 +167,16 @@ export function Skills() {
                   <button
                     onClick={() => openEditModal(skill)}
                     className="btn btn-sm btn-secondary"
-                    title="Edit"
+                    disabled={!!packageOf(skill)}
+                    title={packageOf(skill) ? packageOwnedHint(packageOf(skill)!) : 'Edit'}
                   >
                     <Edit2 className="w-4 h-4" />
                   </button>
                   <button
                     onClick={() => handleDelete(skill)}
                     className="btn btn-sm btn-danger"
-                    title="Delete"
+                    disabled={!!packageOf(skill)}
+                    title={packageOf(skill) ? packageOwnedHint(packageOf(skill)!) : 'Delete'}
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>

@@ -3,6 +3,8 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Save, ExternalLink, Settings2, Share2, X } from 'lucide-react';
 import { ShareDialog } from '../components/ShareDialog';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import { apiClient, COMPONENT_SANDBOX, getComponentRenderUrl } from '../lib/api';
 import { useFrameTheme } from '../components/chat/frameTheme';
 import type { ComponentUpdate, EnabledStoreConfig } from '../types';
@@ -127,7 +129,7 @@ export function ComponentEditor() {
     const handler = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === 's') {
         e.preventDefault();
-        if (dirty) handleSave();
+        if (dirty && !packageOf(component)) handleSave();
       }
     };
     window.addEventListener('keydown', handler);
@@ -213,7 +215,8 @@ export function ComponentEditor() {
           </a>
           <button
             onClick={handleSave}
-            disabled={!dirty || updateMutation.isPending}
+            disabled={!dirty || updateMutation.isPending || !!packageOf(component)}
+            title={packageOf(component) ? packageOwnedHint(packageOf(component)!) : undefined}
             className="flex items-center gap-1 px-3 py-1.5 text-sm bg-primary-600 text-white rounded-lg hover:bg-primary-700 disabled:opacity-50 transition-colors"
           >
             <Save className="w-4 h-4" />
@@ -221,6 +224,11 @@ export function ComponentEditor() {
           </button>
         </div>
       </div>
+
+      <PackageOwnership
+        row={component} kind="components" resourceKey={`${component.namespace}/${component.name}`}
+        label="component" className="mx-6 mt-3"
+      />
 
       {/* Main content */}
       <div className="flex-1 flex overflow-hidden">

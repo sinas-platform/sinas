@@ -22,6 +22,8 @@ class ConfigRevisionResponse(BaseModel):
     config_name: Optional[str]
     owner_user_id: Optional[uuid.UUID] = None
     restored_from_id: Optional[int] = None
+    # "detach", "package:<install name>@<version>", or None (see the model).
+    cause: Optional[str] = None
     # Names of the fields this change touched — always present, always small.
     changed_fields: list[str] = []
     # The field-level values (`{field: {from, to}}`) and the full spec after

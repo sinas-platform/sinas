@@ -5,7 +5,7 @@ from typing import Optional
 from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from .base import Base, uuid_pk
+from .base import Base, detached_from_column, uuid_pk
 
 
 class Dependency(Base):
@@ -32,6 +32,7 @@ class Dependency(Base):
     managed_by: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     config_name: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     config_checksum: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    detached_from = detached_from_column()
 
     # Relationship
     installed_by_user: Mapped[Optional["User"]] = relationship("User", foreign_keys=[installed_by])

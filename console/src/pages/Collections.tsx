@@ -5,6 +5,8 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { Collection, CollectionCreate, CollectionUpdate } from '../types';
 import { ErrorDisplay } from '../components/ErrorDisplay';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import { JSONSchemaEditor } from '../components/JSONSchemaEditor';
 
 export function Collections() {
@@ -202,17 +204,20 @@ export function Collections() {
                   >
                     <FolderOpen className="w-4 h-4" />
                   </Link>
+                  <PackageOwnership row={collection} kind="collections" resourceKey={`${collection.namespace}/${collection.name}`} label="collection" compact />
                   <button
                     onClick={() => openEditModal(collection)}
                     className="btn btn-sm btn-secondary"
-                    title="Edit"
+                    disabled={!!packageOf(collection)}
+                    title={packageOf(collection) ? packageOwnedHint(packageOf(collection)!) : 'Edit'}
                   >
                     <Edit2 className="w-4 h-4" />
                   </button>
                   <button
                     onClick={() => handleDelete(collection)}
                     className="btn btn-sm btn-danger"
-                    title="Delete"
+                    disabled={!!packageOf(collection)}
+                    title={packageOf(collection) ? packageOwnedHint(packageOf(collection)!) : 'Delete'}
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>

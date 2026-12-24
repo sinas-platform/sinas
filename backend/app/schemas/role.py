@@ -1,7 +1,7 @@
 """Role schemas."""
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
@@ -34,6 +34,9 @@ class RoleResponse(BaseModel):
     managed_by: Optional[str] = None
     created_at: datetime
     updated_at: datetime
+    # Set when it was detached from a package: {install_name, package_name,
+    # detached_at, detached_by, detached_by_email}.
+    detached_from: Optional[dict[str, Any]] = None
 
     class Config:
         from_attributes = True

@@ -39,7 +39,11 @@ const ACTION_STYLE: Record<string, string> = {
 };
 
 function who(revision: ConfigRevision): string {
-  if (revision.origin === 'package') return `package ${revision.managed_by?.replace(/^pkg:/, '') ?? ''}`;
+  if (revision.origin === 'package') {
+    const version = revision.cause?.startsWith('package:') ? revision.cause.split('@')[1] : undefined;
+    return `package ${revision.managed_by?.replace(/^pkg:/, '') ?? ''}${version ? ` ${version}` : ''}`;
+  }
+  if (revision.cause === 'detach') return `${revision.actor_email ?? 'unknown'} (detached from package)`;
   if (revision.origin === 'config') {
     const source = revision.config_name ? `config "${revision.config_name}"` : 'config';
     return revision.actor_email ? `${source} (${revision.actor_email})` : source;

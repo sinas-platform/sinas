@@ -3,6 +3,8 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient, getApiErrorMessage, API_BASE_URL } from '../lib/api';
 import { useToast } from '../lib/toast-context';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import {
   Save, ArrowLeft, Plus, Trash2, Play, X, ChevronDown, ChevronRight,
   Upload, AlertCircle, Globe, FileText,
@@ -360,12 +362,21 @@ export function ConnectorEditor() {
             <Upload className="w-4 h-4 mr-2" />
             Import OpenAPI
           </button>
-          <button onClick={handleSave} disabled={saveMutation.isPending} className="btn btn-primary flex items-center">
+          <button
+            onClick={handleSave}
+            disabled={saveMutation.isPending || !!packageOf(connector)}
+            title={packageOf(connector) ? packageOwnedHint(packageOf(connector)!) : undefined}
+            className="btn btn-primary flex items-center"
+          >
             <Save className="w-4 h-4 mr-2" />
             {saveMutation.isPending ? 'Saving...' : 'Save'}
           </button>
         </div>
       </div>
+
+      {!isNew && connector && (
+        <PackageOwnership row={connector} kind="connectors" resourceKey={`${connector.namespace}/${connector.name}`} label="connector" />
+      )}
 
       {saveMutation.isError && (
         <div className="p-3 bg-red-900/20 border border-red-800 rounded-lg">

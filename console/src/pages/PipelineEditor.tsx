@@ -3,6 +3,8 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiClient, getApiErrorMessage } from '../lib/api';
 import { useToast } from '../lib/toast-context';
+import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
+import { PackageOwnership } from '../components/packages/PackageOwnership';
 import {
   Save, ArrowLeft, Play, RotateCcw, ChevronDown, ChevronRight, AlertCircle,
   CheckCircle2, XCircle, Clock, Loader2,
@@ -305,6 +307,8 @@ export function PipelineEditor() {
     onError: (err) => showError(getApiErrorMessage(err, 'Replay failed')),
   });
 
+  const owner = isNew ? null : packageOf(pipeline);
+
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     setSaveError(null);
@@ -338,11 +342,20 @@ export function PipelineEditor() {
             <span className="px-2 py-0.5 text-xs font-medium rounded bg-red-900/30 text-red-400">Inactive</span>
           )}
         </div>
-        <button onClick={handleSave} disabled={saveMutation.isPending} className="btn btn-primary flex items-center">
+        <button
+          onClick={handleSave}
+          disabled={saveMutation.isPending || !!owner}
+          title={owner ? packageOwnedHint(owner) : undefined}
+          className="btn btn-primary flex items-center"
+        >
           <Save className="w-4 h-4 mr-2" />
           {saveMutation.isPending ? 'Saving…' : 'Save'}
         </button>
       </div>
+
+      {!isNew && pipeline && (
+        <PackageOwnership row={pipeline} kind="pipelines" resourceKey={`${pipeline.namespace}/${pipeline.name}`} label="pipeline" />
+      )}
 
       {saveError && (
         <div className="card border-red-900/50 bg-red-950/20 flex items-start gap-2 text-sm text-red-300">
@@ -357,7 +370,9 @@ export function PipelineEditor() {
         </div>
       )}
 
-      <form onSubmit={handleSave} className="space-y-6">
+      <form onSubmit={handleSave}>
+        {/* A package's pipeline is read-only here (detach it to edit). */}
+        <fieldset disabled={!!owner} className="space-y-6 border-0 p-0 m-0 min-w-0">
         <div className="card space-y-4">
           <div className="grid grid-cols-2 gap-4">
             <div>
@@ -582,6 +597,7 @@ export function PipelineEditor() {
             style={{ ...codeEditorStyle, minHeight: 60 }}
           />
         </div>
+        </fieldset>
       </form>
 
       {!isNew && (
