@@ -21,7 +21,7 @@ LLM providers connect Sinas to language model APIs.
 |---|---|
 | `name` | Unique provider name |
 | `provider_type` | `openai`, `anthropic`, `mistral`, or `ollama` |
-| `api_key` | API key (encrypted at rest, never returned in API responses) |
+| `api_key` | API key (encrypted at rest, never returned in API responses). In a startup config, `apiKeyFromEnv` reads it from an environment variable instead (below) |
 | `api_endpoint` | Custom endpoint URL (required for Ollama, useful for proxies) |
 | `default_model` | Model used when agents don't specify one |
 | `config` | Additional settings (e.g., `max_tokens`, `organization_id`, `extra_params`) |
@@ -30,6 +30,21 @@ LLM providers connect Sinas to language model APIs.
 | `model_aliases` | Model name as called → the ratecard model it is priced as (e.g. an Azure deployment name → `gpt-4o`) |
 | `discount` | Multiplier (0–1) on deployment-ratecard prices, for negotiated rates |
 | `pricing_provider` | The LiteLLM provider family models are priced as (`pricingProvider` in YAML), for an OpenAI-compatible API of another provider. Unset: the provider type's own |
+
+**Key from the environment (`apiKeyFromEnv`):**
+
+A config applied at startup (`CONFIG_FILE` with `AUTO_APPLY_CONFIG=true`) can take a provider's key from an environment variable of the backend, so the file never holds it:
+
+```yaml
+llmProviders:
+  - name: openai
+    type: openai
+    apiKeyFromEnv: OPENAI_API_KEY   # read at startup; set either apiKey or apiKeyFromEnv
+    models: [gpt-4o, gpt-4o-mini]
+    defaultModel: gpt-4o
+```
+
+The rules are those of a secret's [`valueFromEnv`](/build-resources/secrets#values-from-the-environment-valuefromenv): only the startup apply reads it (an apply through the API, the console or the CLI refuses it, dry runs included); never one of Sinas's own settings (`DATABASE_*`, `SECRET_KEY`, `ENCRYPTION_KEY`, …); an unset or empty variable stops the boot with an error naming the provider and the variable, never the key. The key is stored encrypted like any other and appears in no apply output, log or change history. Each boot applies it again: the same key changes nothing, a rotated one is an update. A provider of the same name made in the console is taken over by the config, key included. On Kubernetes, set the variable through `extraEnv` with `valueFrom.secretKeyRef` ([Startup config](/getting-started/kubernetes#startup-config)); a complete one-file setup is in [Config Manager](/admin/config-manager#auto-apply-on-startup).
 
 **OpenAI-compatible providers:**
 

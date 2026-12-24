@@ -923,6 +923,18 @@ extraEnv: []
 ##     - name: GOOGLE_CLIENT_SECRET
 ##       valueFrom:
 ##         secretKeyRef: {name: google-oauth, key: client-secret}
+## An LLM provider's key works the same way: `apiKeyFromEnv: OPENAI_API_KEY`
+## on the provider instead of `apiKey`.
+##
+## Or keep the whole document out of the values: `config.existingSecret`
+## names a Secret you manage that holds it under `config.existingSecretKey`
+## (default config.yaml). Mounted at the same path, with the same env; no
+## ConfigMap and no checksum, so restart the scheduler (backend under
+## allInOne) after changing the Secret. Set either an inline document or
+## existingSecret, not both (the render fails):
+##   config:
+##     existingSecret: sinas-config
+##     existingSecretKey: config.yaml
 config: {}
 
 ## Extra volumes and mounts for every sinas backend pod (backend, queue

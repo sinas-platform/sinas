@@ -291,6 +291,22 @@ jobs:
           # a YAML string works as well as a map
           helm template ci charts/sinas "${B[@]}" \
             --set-string 'config=kind: SinasConfig' | grep -q 'checksum/sinas-config'
+          # config.existingSecret: the document from a Secret, same path
+          S=(--set config.existingSecret=sinas-config --set config.existingSecretKey=boot.yaml)
+          helm lint charts/sinas "${B[@]}" "${S[@]}"
+          helm template ci charts/sinas "${B[@]}" "${S[@]}" > /tmp/cfg-secret.yaml
+          helm template ci charts/sinas -f charts/sinas/values-lite.yaml "${B[@]}" "${S[@]}" > /tmp/cfg-secret-lite.yaml
+          python $C config-existing-secret /tmp/cfg-secret.yaml /tmp/cfg.yaml
+          python $C config-existing-secret /tmp/cfg-secret-lite.yaml /tmp/cfg-lite.yaml
+          # the default key is config.yaml
+          helm template ci charts/sinas "${B[@]}" --set config.existingSecret=sinas-config \
+            | grep -A4 'secretName: sinas-config$' | grep -q 'key: config.yaml$'
+          # both an inline document and existingSecret, or a key without a
+          # Secret: the render fails, saying so
+          ! helm template ci charts/sinas "${B[@]}" "${V[@]}" "${S[@]}" > /dev/null 2> /tmp/cfg-both.err || exit 1
+          grep -q 'set either an inline SinasConfig document or config.existingSecret, not both' /tmp/cfg-both.err
+          ! helm template ci charts/sinas "${B[@]}" --set config.existingSecretKey=boot.yaml > /dev/null 2> /tmp/cfg-key.err || exit 1
+          grep -q 'config.existingSecretKey is set without config.existingSecret' /tmp/cfg-key.err
 
       - name: helm template (app secrets from an existing Secret)
         run: |

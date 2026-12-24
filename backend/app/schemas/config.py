@@ -90,6 +90,11 @@ class LLMProviderConfig(ConfigModel):
     name: str
     type: str  # openai, azure, ollama, anthropic, etc.
     apiKey: Optional[str] = None
+    # The key from this environment variable of the backend process, read
+    # when the startup apply (CONFIG_FILE + AUTO_APPLY_CONFIG) runs; every
+    # other apply refuses it. Same rules as a secret's valueFromEnv
+    # (app/core/secret_env.py).
+    apiKeyFromEnv: Optional[str] = None
     endpoint: Optional[str] = None
     models: list[str] = Field(default_factory=list)
     defaultModel: Optional[str] = None
@@ -110,6 +115,16 @@ class LLMProviderConfig(ConfigModel):
     modelAliases: Optional[dict[str, str]] = None
     discount: Optional[float] = None
     pricingProvider: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _one_key_source(self) -> "LLMProviderConfig":
+        if self.apiKeyFromEnv is not None:
+            if self.apiKey is not None:
+                raise ValueError("set either apiKey or apiKeyFromEnv, not both")
+            from app.core.secret_env import check_env_name
+
+            check_env_name(self.apiKeyFromEnv, "apiKeyFromEnv")
+        return self
 
 
 class DatabaseAnnotationConfig(ConfigModel):

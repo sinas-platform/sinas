@@ -1,7 +1,9 @@
-{{- if include "sinas.configOn" . }}
+{{- /* Checked on every render: config is inline or existingSecret, not both. */}}
+{{- $_ := include "sinas.configExistingSecret" . }}
+{{- if include "sinas.configInline" . }}
 ## Declarative config (`config:`), applied at startup by the {{ include "sinas.configWorkload" . }}
 ## (CONFIG_FILE + AUTO_APPLY_CONFIG). Holds no secret values: secrets use
-## valueFromEnv, filled from extraEnv.
+## valueFromEnv (LLM provider keys apiKeyFromEnv), filled from extraEnv.
 apiVersion: v1
 kind: ConfigMap
 metadata:
