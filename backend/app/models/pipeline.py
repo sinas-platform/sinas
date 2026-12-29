@@ -162,10 +162,17 @@ class PipelineCursor(Base):
     cursor_value: Mapped[Optional[str]] = mapped_column(Text)
     consecutive_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     last_error: Mapped[Optional[str]] = mapped_column(Text)
-    # The last failure's class: "auth" (the user's credential was rejected:
-    # past perUser.disableAfterFailures they wait for a re-credential) or
-    # "transient" (anything else: past the threshold they back off).
+    # The last failure's class: "auth" (the credential was refused), "config"
+    # (the setup is wrong) or "transient" (anything else). See
+    # pipeline_runner's "perUser failure policy".
     failure_kind: Mapped[Optional[str]] = mapped_column(String(16))
-    # Backing off: the user isn't fanned out to before this time.
+    # Auth/config failures since the last success: what
+    # perUser.disableAfterFailures counts (transient ones never count).
+    permanent_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # Backing off after a transient failure: scheduled fires skip the user
+    # until this time.
     retry_after: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    # When the current run of failures began, and when it disabled the user.
+    failing_since: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    disabled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[updated_at]

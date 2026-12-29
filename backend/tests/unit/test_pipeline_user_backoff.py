@@ -1,14 +1,16 @@
-"""perUser failure policy: back off on transient failures, disable on auth.
+"""perUser failure policy: transient failures back off, auth/config ones count.
 
-`perUser.disableAfterFailures` used to skip a user for good after N
-consecutive failures, until they re-credentialed. A short outage (a laptop
-asleep, the network gone for a while) then stopped polling for that user
-permanently. Now, past the threshold:
+`perUser.disableAfterFailures` used to skip a user for good after N failures
+in a row, whatever they were, until they re-credentialed. A short outage (a
+laptop asleep, the network gone for ten minutes) then stopped polling for
+that user permanently. Now each failed run is classed:
 
-- a failure that is the user's credential being rejected (401/403, a revoked
-  or missing token) still disables the user until they re-credential;
-- anything else backs off (15 min, 1 h, then 6 h) and clears on the first
-  success.
+- auth (the credential was refused) and config (the setup is wrong) count
+  toward the threshold; reaching it disables the user until they
+  re-credential, the pipeline changes (config), or someone resets them;
+- transient (connection errors, timeouts, DNS, 429, 5xx, anything
+  unrecognised) never counts: the user's scheduled runs back off 1, 2, 4 ...
+  minutes, at most an hour, and the first success clears it.
 
 These tests drive real runs (run_pipeline with a connector step whose HTTP
 call is faked) and the fan-out (enumerate_connected_users), with the clock
@@ -28,15 +30,23 @@ from app.models import Pipeline
 from app.models.connector import Connector
 from app.models.pipeline import PipelineCursor, PipelineRun
 from app.models.secret import Secret
+from app.models.user import Role, RolePermission, UserRole
 from app.services import pipeline_runner as pr
+from app.services.connector_service import (
+    AUTH_UNAVAILABLE,
+    ConnectorAuthError,
+    TokenEndpointUnavailable,
+    connector_service,
+)
 from tests.conftest import auth_headers
 
 THRESHOLD = 3
-# What a function step's error looked like when the network was down.
-INCIDENT_ERROR = (
+# What the function steps' errors looked like when the network was down.
+INCIDENT_ERRORS = [
     "Step 'directory': Function acme/directory failed: "
-    "Function execution failed: users.list: ConnectionError"
-)
+    "Function execution failed: users.list: ConnectionError",
+    "Step 'poll': Function acme/poll failed: Function execution failed: auth.test: ConnectionError",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -47,12 +57,12 @@ INCIDENT_ERROR = (
 @pytest.mark.parametrize(
     "error,code",
     [
-        (INCIDENT_ERROR, None),
-        ("Step 'poll': Function acme/poll failed: notifications: ConnectionError", None),
+        *[(e, None) for e in INCIDENT_ERRORS],
         ("Function acme/x failed: ReadTimeout: timed out", None),
         ("Function acme/x failed: [Errno 8] nodename nor servname provided, or not known", None),
         ("Function acme/x failed: HTTP 503 Service Unavailable", None),
         ("Function acme/x failed: 429 Too Many Requests", None),
+        ("Function acme/x failed: KeyError: 'items'", None),  # unrecognised: transient
         ("Run timed out after 120s while executing step 'fetch'", None),
         ("Internal pipeline error: connection refused", None),
         ("Connector a/b/list returned 502: bad gateway", pr.UPSTREAM_STATUS_CODE),
@@ -60,10 +70,12 @@ INCIDENT_ERROR = (
          pr.UPSTREAM_UNREACHABLE_CODE),
         # A rate limit that came as a 403 is not the credential.
         ("Connector a/b/list returned 403: API rate limit exceeded", pr.AUTH_FAILED_CODE),
-        # The model provider's key: re-crediting the connector would not fix it.
-        ("Agent a/b failed: provider_auth_failed: unauthorized", "provider_auth_failed"),
+        ("Agent a/b failed: rate_limited", "rate_limited"),
+        ("Agent a/b failed: provider_unavailable", "provider_unavailable"),
         # Mentions of 401/403 that aren't a status.
         ("Function acme/x failed: item 4031 not found", None),
+        # A function saying so outright, even in auth-sounding words.
+        ("Function acme/x failed: [sinas:transient] upstream said unauthorized while degraded", None),
     ],
 )
 def test_transient_failures(error, code):
@@ -82,18 +94,31 @@ def test_transient_failures(error, code):
         ("Function acme/x failed: token_revoked", None),
         ("Function acme/x failed: Unauthorized", None),
         ("Function acme/x failed: invalid_grant: refresh token expired", None),
+        ("Function acme/x failed: [sinas:auth] the account was disconnected", None),
     ],
 )
 def test_auth_failures(error, code):
     assert pr.classify_failure(error, code) == pr.FAILURE_AUTH
 
 
-def test_backoff_schedule_grows_then_caps():
-    delays = [pr.user_backoff_delay(n, THRESHOLD) for n in range(THRESHOLD, THRESHOLD + 5)]
-    assert delays == [
-        timedelta(minutes=15), timedelta(hours=1), timedelta(hours=6),
-        timedelta(hours=6), timedelta(hours=6),
-    ]
+@pytest.mark.parametrize(
+    "error,code",
+    [
+        ("Connector 't/x' not found or inactive", pr.CONFIG_ERROR_CODE),
+        ("Step 'fetch': input mapping failed: bad path", pr.CONFIG_ERROR_CODE),
+        ("Agent a/b failed: provider_not_configured", "provider_not_configured"),
+        # The model provider's key: a setup problem, not the user's credential.
+        ("Agent a/b failed: provider_auth_failed: unauthorized", "provider_auth_failed"),
+        ("Function acme/x failed: [sinas:config] no channel configured", None),
+    ],
+)
+def test_config_failures(error, code):
+    assert pr.classify_failure(error, code) == pr.FAILURE_CONFIG
+
+
+def test_transient_backoff_doubles_up_to_an_hour():
+    delays = [pr.transient_backoff_delay(n) for n in range(1, 10)]
+    assert delays == [timedelta(minutes=m) for m in (1, 2, 4, 8, 16, 32, 60, 60, 60)]
 
 
 # ---------------------------------------------------------------------------
@@ -132,14 +157,15 @@ def runner_db(db: AsyncSession, monkeypatch):
 
 
 @pytest.fixture
-async def setup(runner_db: AsyncSession, test_user):
-    """A perUser pipeline over a bearer connector; test_user holds the
-    private secret, so the fan-out enumerates them."""
+async def setup(runner_db: AsyncSession, test_user, admin_user):
+    """A perUser pipeline an admin owns, over a bearer connector; test_user
+    holds the private secret, so the fan-out enumerates them, and has the
+    default member access to pipelines (read:own, run:own)."""
     db = runner_db
     suffix = uuid.uuid4().hex[:8]
     secret_name = f"tok-{suffix}"
     connector = Connector(
-        user_id=test_user.id, namespace="t", name=f"api-{suffix}",
+        user_id=admin_user.id, namespace="t", name=f"api-{suffix}",
         base_url="https://api.example.invalid",
         auth={"type": "bearer", "secret": secret_name},
         operations=[{"name": "list", "method": "GET", "path": "/items"}],
@@ -150,16 +176,22 @@ async def setup(runner_db: AsyncSession, test_user):
         encrypted_value=encryption_service.encrypt("user-token"),
     ))
     pipeline = Pipeline(
-        user_id=test_user.id, namespace="t", name=f"poll-{suffix}",
+        user_id=admin_user.id, namespace="t", name=f"poll-{suffix}",
         concurrency="parallel",
         per_user={"connector": f"t/{connector.name}", "disableAfterFailures": THRESHOLD},
         steps=[{"name": "fetch", "type": "connector",
                 "connector": f"t/{connector.name}", "operation": "list"}],
     )
     db.add(pipeline)
+    member = Role(name=f"member-{suffix}", description="pipeline member")
+    db.add(member)
     await db.flush()
-    return {"pipeline": pipeline, "user": test_user, "secret_name": secret_name,
-            "pipeline_id": pipeline.id}
+    for key in ("sinas.pipelines/*/*.read:own", "sinas.pipelines/*/*.run:own"):
+        db.add(RolePermission(role_id=member.id, permission_key=key, permission_value=True))
+    db.add(UserRole(role_id=member.id, user_id=test_user.id, active=True))
+    await db.flush()
+    return {"pipeline": pipeline, "user": test_user, "admin": admin_user,
+            "secret_name": secret_name, "pipeline_id": pipeline.id}
 
 
 class _FakeConnector:
@@ -171,17 +203,19 @@ class _FakeConnector:
     async def __call__(self, **kwargs):
         if self.outcome == "down":
             raise httpx.ConnectError("All connection attempts failed")
+        if self.outcome == "token_endpoint_down":
+            raise ConnectorAuthError("token endpoint down", kind=AUTH_UNAVAILABLE)
         if self.outcome == "unauthorized":
             return {"status_code": 401, "body": {"error": "invalid_token"}, "elapsed_ms": 1}
         if self.outcome == "rate_limited":
             return {"status_code": 403, "body": {"message": "API rate limit exceeded"}, "elapsed_ms": 1}
+        if self.outcome == "no_operation":
+            raise ValueError("Operation 'list' not found on connector")
         return {"status_code": 200, "body": {"items": []}, "elapsed_ms": 1}
 
 
 @pytest.fixture
 def api(monkeypatch):
-    from app.services.connector_service import connector_service
-
     fake = _FakeConnector()
     monkeypatch.setattr(connector_service, "execute_operation", fake)
     return fake
@@ -203,91 +237,146 @@ async def _cursor(db, setup) -> PipelineCursor:
     return row
 
 
-async def _fanned_out(db, setup) -> bool:
+async def _fanned_out(db, setup, *, scheduled: bool = True) -> bool:
     pipeline = (await db.execute(
         select(Pipeline).where(Pipeline.id == setup["pipeline_id"])
     )).scalar_one()
-    return str(setup["user"].id) in await pr.enumerate_connected_users(db, pipeline)
+    users = await pr.enumerate_connected_users(db, pipeline, honor_backoff=scheduled)
+    return str(setup["user"].id) in users
+
+
+def _state(row, now=None) -> str:
+    return pr.user_failure_state(row, THRESHOLD, now)
 
 
 async def test_transient_burst_backs_off_and_recovers_by_itself(runner_db, setup, api, clock):
+    """The 26 Dec case: ten minutes of connection errors on a minute poll."""
     db = runner_db
-    for _ in range(THRESHOLD):
+    waits = []
+    for _ in range(10):
         assert await _fanned_out(db, setup)
         outcome = await _run(setup)
         assert outcome["status"] == "failed"
-        # A connection error is a step failure now, with a code, not an internal error.
+        # A connection error is a step failure, with a code, not an internal error.
         assert "request failed: ConnectError" in outcome["error"]
         assert outcome["steps"][0]["errorCode"] == pr.UPSTREAM_UNREACHABLE_CODE
+        row = await _cursor(db, setup)
+        waits.append(row.retry_after - clock.now)
+        assert _state(row, clock.now) == pr.USER_STATE_BACKING_OFF
+        # Not due before the wait is over; due right after.
+        clock.advance(seconds=waits[-1].total_seconds() - 1)
+        assert not await _fanned_out(db, setup)
+        clock.advance(seconds=2)
 
+    assert waits == [timedelta(minutes=m) for m in (1, 2, 4, 8, 16, 32, 60, 60, 60, 60)]
     row = await _cursor(db, setup)
-    assert row.consecutive_failures == THRESHOLD
+    assert row.consecutive_failures == 10
+    assert row.permanent_failures == 0  # well past the threshold of 3, and never disabled
     assert row.failure_kind == pr.FAILURE_TRANSIENT
-    assert row.retry_after == clock.now + timedelta(minutes=15)
-    assert pr.user_failure_state(row, THRESHOLD) == pr.USER_STATE_BACKING_OFF
-
-    # Skipped while backing off, due once the wait is over.
-    clock.advance(minutes=14)
-    assert not await _fanned_out(db, setup)
-    clock.advance(minutes=2)
-    assert await _fanned_out(db, setup)
-
-    # Still down: the next wait is longer.
-    await _run(setup)
-    row = await _cursor(db, setup)
-    assert row.retry_after == clock.now + timedelta(hours=1)
-    clock.advance(minutes=59)
-    assert not await _fanned_out(db, setup)
-    clock.advance(minutes=2)
-    assert await _fanned_out(db, setup)
+    assert row.disabled_at is None and row.failing_since is not None
 
     # The network is back: the first success clears everything.
     api.outcome = "ok"
     assert (await _run(setup))["status"] == "succeeded"
     row = await _cursor(db, setup)
-    assert (row.consecutive_failures, row.failure_kind, row.retry_after, row.last_error) == (
-        0, None, None, None
-    )
-    assert pr.user_failure_state(row, THRESHOLD) == pr.USER_STATE_OK
+    assert (
+        row.consecutive_failures, row.permanent_failures, row.failure_kind,
+        row.retry_after, row.last_error, row.failing_since,
+    ) == (0, 0, None, None, None, None)
+    assert _state(row) == pr.USER_STATE_OK
     assert await _fanned_out(db, setup)
+
+
+async def test_event_fires_run_while_backing_off(runner_db, setup, api, clock):
+    """Only a scheduled poll waits out the backoff; a webhook or manual
+    fan-out carries an event, so it still runs for the user."""
+    db = runner_db
+    await _run(setup)
+    assert not await _fanned_out(db, setup, scheduled=True)
+    assert await _fanned_out(db, setup, scheduled=False)
 
 
 async def test_auth_failure_stays_disabled_until_recredential(runner_db, setup, api, clock):
     db = runner_db
     api.outcome = "unauthorized"
     for _ in range(THRESHOLD):
+        assert await _fanned_out(db, setup)  # below the threshold: still runs, no backoff
         outcome = await _run(setup)
         assert outcome["steps"][0]["errorCode"] == pr.AUTH_FAILED_CODE
 
     row = await _cursor(db, setup)
     assert row.failure_kind == pr.FAILURE_AUTH
+    assert row.permanent_failures == THRESHOLD
     assert row.retry_after is None
-    assert pr.user_failure_state(row, THRESHOLD) == pr.USER_STATE_DISABLED
+    assert row.disabled_at == clock.now
+    assert _state(row) == pr.USER_STATE_DISABLED
 
-    # No amount of waiting brings a rejected credential back.
+    # No amount of waiting, and no event, brings a refused credential back.
     for hours in (1, 7, 48):
         clock.advance(hours=hours)
         assert not await _fanned_out(db, setup)
+        assert not await _fanned_out(db, setup, scheduled=False)
 
     # The user re-saves their secret: the re-credential hook clears the state.
     await pr.reset_user_failure_state(db, str(setup["user"].id), secret_name=setup["secret_name"])
     row = await _cursor(db, setup)
-    assert (row.consecutive_failures, row.failure_kind, row.retry_after) == (0, None, None)
+    assert (row.consecutive_failures, row.permanent_failures, row.disabled_at) == (0, 0, None)
     assert await _fanned_out(db, setup)
 
 
-async def test_auth_failure_during_backoff_disables(runner_db, setup, api, clock):
-    """Backing off from an outage, then the retry finds the token revoked."""
+async def test_transient_failures_between_auth_failures_dont_count(runner_db, setup, api, clock):
     db = runner_db
-    for _ in range(THRESHOLD):
+    api.outcome = "unauthorized"
+    await _run(setup)
+    api.outcome = "down"
+    for _ in range(5):
         await _run(setup)
-    clock.advance(minutes=16)
+        clock.advance(hours=1)
     api.outcome = "unauthorized"
     await _run(setup)
     row = await _cursor(db, setup)
-    assert pr.user_failure_state(row, THRESHOLD) == pr.USER_STATE_DISABLED
-    clock.advance(hours=24)
-    assert not await _fanned_out(db, setup)
+    assert (row.consecutive_failures, row.permanent_failures) == (7, 2)
+    assert _state(row) == pr.USER_STATE_FAILING
+    assert await _fanned_out(db, setup)
+
+
+async def test_config_failure_disables_until_the_pipeline_changes(runner_db, setup, api, clock):
+    db = runner_db
+    api.outcome = "no_operation"
+    for _ in range(THRESHOLD):
+        outcome = await _run(setup)
+        assert outcome["steps"][0]["errorCode"] == pr.CONFIG_ERROR_CODE
+    row = await _cursor(db, setup)
+    assert (row.failure_kind, _state(row)) == (pr.FAILURE_CONFIG, pr.USER_STATE_DISABLED)
+
+    # Someone fixes the pipeline: config-stopped users run again.
+    await pr.reset_config_failures(db, setup["pipeline_id"])
+    row = await _cursor(db, setup)
+    assert _state(row) == pr.USER_STATE_OK
+    assert await _fanned_out(db, setup)
+
+
+async def test_auth_disabled_users_survive_a_pipeline_change(runner_db, setup, api, clock):
+    db = runner_db
+    api.outcome = "unauthorized"
+    for _ in range(THRESHOLD):
+        await _run(setup)
+    await pr.reset_config_failures(db, setup["pipeline_id"])
+    assert _state(await _cursor(db, setup)) == pr.USER_STATE_DISABLED
+
+
+async def test_token_endpoint_outage_backs_off(runner_db, setup, api, clock):
+    """An OAuth refresh that can't reach the token endpoint is an outage,
+    not a refused credential (Greptile P1)."""
+    db = runner_db
+    api.outcome = "token_endpoint_down"
+    for _ in range(THRESHOLD + 2):
+        outcome = await _run(setup)
+        assert outcome["steps"][0]["errorCode"] == pr.UPSTREAM_UNREACHABLE_CODE
+        clock.advance(hours=1)
+    row = await _cursor(db, setup)
+    assert (row.failure_kind, row.permanent_failures) == (pr.FAILURE_TRANSIENT, 0)
+    assert _state(row) != pr.USER_STATE_DISABLED
 
 
 async def test_rate_limit_403_backs_off(runner_db, setup, api, clock):
@@ -295,69 +384,176 @@ async def test_rate_limit_403_backs_off(runner_db, setup, api, clock):
     credential refusal: it keeps the step's retries and backs off."""
     db = runner_db
     api.outcome = "rate_limited"
-    for _ in range(THRESHOLD):
-        outcome = await _run(setup)
-        assert outcome["steps"][0]["errorCode"] == pr.UPSTREAM_STATUS_CODE
+    outcome = await _run(setup)
+    assert outcome["steps"][0]["errorCode"] == pr.UPSTREAM_STATUS_CODE
     row = await _cursor(db, setup)
-    assert pr.user_failure_state(row, THRESHOLD) == pr.USER_STATE_BACKING_OFF
+    assert _state(row) == pr.USER_STATE_BACKING_OFF
 
 
-async def test_failures_below_threshold_still_run(runner_db, setup, api, clock):
-    db = runner_db
-    for _ in range(THRESHOLD - 1):
-        await _run(setup)
-    row = await _cursor(db, setup)
-    assert pr.user_failure_state(row, THRESHOLD) == pr.USER_STATE_FAILING
-    assert row.retry_after is None
-    assert await _fanned_out(db, setup)
-
-
-async def test_user_skipped_under_the_old_rule_runs_again(runner_db, setup, clock):
-    """A row written before failures were classified (no kind, no retry
-    time), past the threshold: due on the next fire, not stuck."""
+async def test_user_stopped_under_the_old_rule_runs_again(runner_db, setup, clock):
+    """A row written before failures were classed (no permanent count),
+    past the threshold: due on the next fire, not stuck."""
     db = runner_db
     db.add(PipelineCursor(
         pipeline_id=setup["pipeline_id"], user_id=setup["user"].id,
-        consecutive_failures=10, last_error=INCIDENT_ERROR,
+        consecutive_failures=10, last_error=INCIDENT_ERRORS[1],
     ))
     await db.flush()
     assert await _fanned_out(db, setup)
 
 
-async def test_api_lists_state_and_resets(runner_db, setup, api, clock, client, admin_user):
-    db = runner_db
-    api.outcome = "unauthorized"
-    for _ in range(THRESHOLD):
-        await _run(setup)
-    p = setup["pipeline"]
-    base = f"/pipelines/{p.namespace}/{p.name}/users"
-
-    resp = await client.get(base, params={"failing": "true"}, headers=auth_headers(admin_user))
-    assert resp.status_code == 200, resp.text
-    (state,) = resp.json()
-    assert state["user_id"] == str(setup["user"].id)
-    assert state["user_email"] == setup["user"].email
-    assert state["state"] == "disabled"
-    assert state["consecutive_failures"] == THRESHOLD
-    assert "returned 401" in state["last_error"]
-
-    resp = await client.post(f"{base}/{setup['user'].id}/reset", headers=auth_headers(admin_user))
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["state"] == "ok"
-    assert await _fanned_out(db, setup)
-
-    resp = await client.post(f"{base}/{uuid.uuid4()}/reset", headers=auth_headers(admin_user))
-    assert resp.status_code == 404
-
-
 async def test_run_records_keep_the_failure(runner_db, setup, api, clock):
-    """The run history shows each failed run with its error (the console's
-    Recent runs), alongside the per-user state."""
     db = runner_db
     for _ in range(THRESHOLD):
         await _run(setup)
+        clock.advance(hours=1)
     runs = (await db.execute(select(PipelineRun).where(
         PipelineRun.pipeline_id == setup["pipeline_id"]
     ))).scalars().all()
     assert len(runs) == THRESHOLD
     assert all(r.status == "failed" and "ConnectError" in r.error for r in runs)
+
+
+# ---------------------------------------------------------------------------
+# Token requests: an unavailable endpoint is told apart from a refusal
+# ---------------------------------------------------------------------------
+
+
+class _TokenClient:
+    def __init__(self, outcome):
+        self.outcome = outcome
+
+    async def post(self, *a, **kw):
+        if self.outcome == "down":
+            raise httpx.ConnectError("no route to host")
+        return httpx.Response(self.outcome, json={"error": "invalid_grant"})
+
+
+@pytest.mark.parametrize("outcome", ["down", 503, 429])
+async def test_token_request_unavailable_raises(monkeypatch, outcome):
+    monkeypatch.setattr(connector_service, "_get_client", lambda: _TokenClient(outcome))
+    with pytest.raises(TokenEndpointUnavailable):
+        await connector_service._post_token_request(
+            "https://idp.example.invalid/token", {"grant_type": "refresh_token"},
+            "cid", "secret", "body", raise_unavailable=True,
+        )
+    # Callers that don't ask (the OAuth callback's code exchange) still get None.
+    assert await connector_service._post_token_request(
+        "https://idp.example.invalid/token", {}, "cid", "secret", "body",
+    ) is None
+
+
+async def test_token_request_refusal_is_not_unavailable(monkeypatch):
+    monkeypatch.setattr(connector_service, "_get_client", lambda: _TokenClient(400))
+    assert await connector_service._post_token_request(
+        "https://idp.example.invalid/token", {}, "cid", "secret", "body", raise_unavailable=True,
+    ) is None
+
+
+async def test_resolve_auth_reports_an_unavailable_token_endpoint(db, monkeypatch):
+    async def down(*a, **kw):
+        raise TokenEndpointUnavailable("HTTP 503")
+
+    monkeypatch.setattr(connector_service, "_get_authorization_code_token", down)
+    with pytest.raises(ConnectorAuthError) as exc:
+        await connector_service._resolve_auth(
+            db, {"type": "oauth2_authorization_code"}, None,
+            user_id=str(uuid.uuid4()), connector_id=uuid.uuid4(),
+        )
+    assert exc.value.kind == AUTH_UNAVAILABLE
+
+
+# ---------------------------------------------------------------------------
+# API
+# ---------------------------------------------------------------------------
+
+
+async def test_admin_lists_and_resets(runner_db, setup, api, clock, client):
+    db = runner_db
+    api.outcome = "unauthorized"
+    for _ in range(THRESHOLD):
+        await _run(setup)
+    p, admin = setup["pipeline"], setup["admin"]
+    base = f"/pipelines/{p.namespace}/{p.name}/users"
+
+    resp = await client.get(base, params={"failing": "true"}, headers=auth_headers(admin))
+    assert resp.status_code == 200, resp.text
+    (state,) = resp.json()
+    assert state["user_id"] == str(setup["user"].id)
+    assert state["user_email"] == setup["user"].email
+    assert state["state"] == "disabled"
+    assert state["error_class"] == "auth"
+    assert (state["consecutive_failures"], state["permanent_failures"]) == (THRESHOLD, THRESHOLD)
+    assert state["disable_after_failures"] == THRESHOLD
+    assert state["disabled_at"] and state["failing_since"]
+    assert "returned 401" in state["last_error"]
+
+    resp = await client.post(f"{base}/{setup['user'].id}/reset", headers=auth_headers(admin))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["state"] == "ok"
+    assert await _fanned_out(db, setup)
+
+    resp = await client.post(f"{base}/{uuid.uuid4()}/reset", headers=auth_headers(admin))
+    assert resp.status_code == 404
+
+
+async def test_member_reads_own_state_on_an_admin_pipeline(runner_db, setup, api, clock, client):
+    """read:own on a pipeline someone else owns: the caller's own row, not a
+    403 (Greptile P1). This is what a service shows its user."""
+    db = runner_db
+    p, user = setup["pipeline"], setup["user"]
+    base = f"/pipelines/{p.namespace}/{p.name}/users"
+
+    resp = await client.get(f"{base}/me", headers=auth_headers(user))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["state"] == "ok" and resp.json()["consecutive_failures"] == 0
+
+    api.outcome = "unauthorized"
+    for _ in range(THRESHOLD):
+        await _run(setup)
+    resp = await client.get(f"{base}/me", headers=auth_headers(user))
+    assert resp.status_code == 200, resp.text
+    me = resp.json()
+    assert (me["state"], me["error_class"]) == ("disabled", "auth")
+    assert me["disabled_at"]
+
+    # Another user's failing row exists too; read:own lists only mine.
+    db.add(PipelineCursor(pipeline_id=p.id, user_id=setup["admin"].id, consecutive_failures=1))
+    await db.flush()
+    resp = await client.get(base, headers=auth_headers(user))
+    assert resp.status_code == 200, resp.text
+    assert [s["user_id"] for s in resp.json()] == [str(user.id)]
+
+    # run:own: may reset themselves, not someone else.
+    resp = await client.post(f"{base}/{setup['admin'].id}/reset", headers=auth_headers(user))
+    assert resp.status_code == 403
+    resp = await client.post(f"{base}/{user.id}/reset", headers=auth_headers(user))
+    assert resp.status_code == 200 and resp.json()["state"] == "ok"
+
+
+async def test_reset_hides_another_users_data_without_read_all(
+    runner_db, setup, api, clock, client
+):
+    """run:all without read:all may reset another user but not read their
+    email, cursor or error text (Greptile P2)."""
+    db = runner_db
+    p, user = setup["pipeline"], setup["user"]
+    operator = setup["admin"].__class__(email=f"op-{uuid.uuid4().hex[:6]}@example.com")
+    db.add(operator)
+    role = Role(name=f"op-{uuid.uuid4().hex[:6]}", description="operator")
+    db.add(role)
+    await db.flush()
+    db.add(RolePermission(role_id=role.id, permission_key="sinas.pipelines/*/*.run:all",
+                          permission_value=True))
+    db.add(UserRole(role_id=role.id, user_id=operator.id, active=True))
+    db.add(PipelineCursor(pipeline_id=p.id, user_id=user.id, consecutive_failures=2,
+                          cursor_value="secret-ish", last_error="boom"))
+    await db.flush()
+
+    resp = await client.post(
+        f"/pipelines/{p.namespace}/{p.name}/users/{user.id}/reset", headers=auth_headers(operator)
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["state"] == "ok"
+    assert (body["user_email"], body["cursor_value"], body["last_error"]) == (None, None, None)

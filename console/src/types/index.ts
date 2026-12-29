@@ -1877,12 +1877,16 @@ export interface PipelineRun {
 export interface PipelineUserState {
   user_id: string;
   user_email?: string | null;
-  // failing: failures below the threshold, still run; backing_off: skipped
-  // until retry_after; disabled: the credential was rejected, skipped until
-  // the user reconnects or updates their secret.
+  // failing: failed runs, but still runs; backing_off: transient failures,
+  // scheduled runs wait until retry_after; disabled: auth/config failures
+  // reached the threshold, no runs until reconnect / setup fix / reset.
   state: 'ok' | 'failing' | 'backing_off' | 'disabled';
+  error_class?: 'auth' | 'config' | 'transient' | null;
   consecutive_failures: number;
-  failure_kind?: 'auth' | 'transient' | null;
+  permanent_failures: number;
+  disable_after_failures?: number | null;
+  failing_since?: string | null;
+  disabled_at?: string | null;
   retry_after?: string | null;
   last_error?: string | null;
   cursor_value?: string | null;

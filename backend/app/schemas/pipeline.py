@@ -141,16 +141,30 @@ class PipelineRunRecord(BaseModel):
 class PipelineUserState(BaseModel):
     """One user's run state on a perUser pipeline.
 
-    state: ok | failing (failures below perUser.disableAfterFailures, still
-    run) | backing_off (skipped until retry_after) | disabled (the credential
-    was rejected: skipped until the user reconnects or updates their secret).
+    state:
+    - ok: no failures;
+    - failing: failed runs, but the user still runs (auth/config failures
+      below perUser.disableAfterFailures, or a transient backoff that is over);
+    - backing_off: transient failures (network, timeouts, 429, 5xx):
+      scheduled runs wait until retry_after; the first success clears it;
+    - disabled: auth/config failures reached the threshold: no runs until
+      the user reconnects or updates their secret (auth), the pipeline is
+      changed (config), or the user is reset.
+
+    error_class: the last failure's class, auth | config | transient.
+    consecutive_failures counts every failed run since the last success;
+    permanent_failures only the auth/config ones (what the threshold counts).
     """
 
     user_id: uuid.UUID
     user_email: Optional[str] = None
     state: Literal["ok", "failing", "backing_off", "disabled"]
-    consecutive_failures: int
-    failure_kind: Optional[str] = None
+    error_class: Optional[Literal["auth", "config", "transient"]] = None
+    consecutive_failures: int = 0
+    permanent_failures: int = 0
+    disable_after_failures: Optional[int] = None
+    failing_since: Optional[datetime] = None
+    disabled_at: Optional[datetime] = None
     retry_after: Optional[datetime] = None
     last_error: Optional[str] = None
     cursor_value: Optional[str] = None

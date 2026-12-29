@@ -155,23 +155,60 @@ connected user** — users with a stored OAuth token for the connector
 (`oauth2_authorization_code`), or a private Secret override for secret-based
 auth types. Each run executes as that user (their tokens, their permissions),
 with its own cursor and failure isolation: one user's revoked credential never
-blocks other users. With `disableAfterFailures: N`, a user is paused after N
-consecutive failed runs:
+blocks other users. Each failed run is classed by why it failed:
 
-- **Backing off** (most failures: the service unreachable, timeouts, DNS,
-  5xx, rate limits): the user is skipped for 15 minutes, then tried once. Each
-  further failure waits longer (1 hour, then every 6 hours), and the first
-  success clears it. A short outage, such as a laptop asleep, recovers by itself.
-- **Disabled** (the service refused the user's credential: a connector
-  answering 401/403 or having no usable token, or a step error that says so,
-  such as `invalid_auth` or `Bad credentials`): the user is skipped until they
-  reconnect or update their secret.
+- **Transient** — the service unreachable, connection errors, timeouts, DNS,
+  rate limits (429), 5xx, or anything not recognised as one of the two below.
+  These never stop a user. Their scheduled runs back off instead: 1 minute
+  after the first failure, then 2, 4, 8 … up to an hour between runs, and the
+  first success clears it. A short outage, such as a laptop asleep, recovers by
+  itself. Webhook, CDC and manual runs still run during a backoff, so their
+  events aren't lost.
+- **Auth** — the service refused the user's credential: a connector answering
+  401/403 (not a rate limit) or having no usable token, or a step error that
+  says so (`HTTP 401`, `invalid_auth`, `Bad credentials`, `token_revoked`,
+  `invalid_grant`, …). A token endpoint that is down or busy is transient.
+- **Config** — the setup is wrong: a missing connector, operation, query,
+  agent or secret, a bad input mapping, or an agent whose model provider isn't
+  set up.
 
-`GET /pipelines/{ns}/{name}/users` lists each user's state (`ok`, `failing`,
-`backing_off` with `retry_after`, `disabled`) and last error. The console shows
-the users needing attention on the pipeline's page. `POST
-/pipelines/{ns}/{name}/users/{user_id}/reset` clears a user's failures so the
-next run includes them (your own with `run:own`, another user's with `run:all`).
+With `disableAfterFailures: N`, a user is stopped after N auth or config
+failures since their last success; transient ones don't count. A stopped user
+runs again when they reconnect or update their secret, when the pipeline is
+changed (for a config failure), or when they are reset.
+
+A function step can say which kind its failure is by putting a marker in its
+error message: `[sinas:auth]`, `[sinas:config]` or `[sinas:transient]`, for
+example `raise RuntimeError("[sinas:auth] the account was disconnected")`.
+Without a marker the runner reads the error text as above.
+
+Each user's state is readable over the API:
+
+- `GET /pipelines/{ns}/{name}/users/me` — the caller's own state (`read:own`),
+  for a service to show its user, e.g. "Stopped since 26 Dec · Reconnect".
+- `GET /pipelines/{ns}/{name}/users?failing=true` — every user with failures
+  (`read:all`; with `read:own`, only the caller).
+- `POST /pipelines/{ns}/{name}/users/{user_id}/reset` — clear a user's failures
+  so the next run includes them (your own with `run:own`, another user's with
+  `run:all`).
+
+```jsonc
+{
+  "user_id": "…", "user_email": "ana@example.com",
+  "state": "disabled",              // ok | failing | backing_off | disabled
+  "error_class": "auth",            // auth | config | transient (last failure)
+  "consecutive_failures": 12,       // failed runs since the last success
+  "permanent_failures": 10,         // auth/config ones: what the threshold counts
+  "disable_after_failures": 10,
+  "failing_since": "2026-12-26T13:06:00Z",
+  "disabled_at": "2026-12-26T13:15:00Z",
+  "retry_after": null,              // backing_off: next scheduled run not before
+  "last_error": "Step 'poll': … invalid_auth",
+  "cursor_value": "…", "updated_at": "…"
+}
+```
+
+The console lists the users needing attention on the pipeline's page.
 
 `load` steps in perUser pipelines write a `user_id` column and upsert on
 `(user_id, pk)`, since source IDs are only unique per account.
@@ -220,8 +257,8 @@ tool latency is acceptable.
 - The run record stores the input, per-step summaries (with linked execution or
   chat IDs), and the error — replayable via the API.
 - `disableAfterFailures: N` at the pipeline level deactivates a persistently
-  failing shared pipeline; the perUser variant pauses only the affected user
-  (backing off, or until they re-credential; see above).
+  failing shared pipeline; the perUser variant stops only the affected user,
+  and only for auth or config failures (see above).
 
 ## Permissions
 
