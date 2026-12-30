@@ -152,3 +152,137 @@ test('a mode-switch stash follows renames, survives reorders, and dies with its 
   // Deleting another step leaves this one's stash alone.
   assert.equal(m.stashFate('fetch', 'fetch', ['fetch'], true), 'keep');
 });
+
+// --- forEach (run a connector/function step once per item) ---
+
+const MAIL = {
+  name: 'messages',
+  type: 'connector',
+  connector: 'mail/mail-api',
+  operation: 'get-message',
+  forEach: {
+    'items.$': 'steps.history.output.body.history[].messagesAdded[].message.id',
+    maxItems: 200,
+    concurrency: 5,
+    distinct: true,
+    onItemError: 'skip',
+  },
+  input: { 'id.$': 'item', format: 'full' },
+  retry: { maxAttempts: 3, backoff: 'exponential' },
+};
+
+test('forEach is a modeled key on connector and function steps only', () => {
+  assert.deepEqual(m.extraKeys(MAIL), []);
+  assert.deepEqual(m.extraKeys({ name: 'f', type: 'function', function: 'a/b', forEach: {} }), []);
+  // Elsewhere the backend refuses it, so the form shows it as a raw key.
+  assert.deepEqual(m.extraKeys({ name: 'a', type: 'agent', agent: 'a/b', forEach: {} }), ['forEach']);
+  assert.equal(m.isForEach(MAIL), true);
+  assert.equal(m.isForEach({ name: 'a', type: 'agent', forEach: {} }), false);
+  assert.equal(m.isForEach({ name: 'x', type: 'connector' }), false);
+});
+
+test('readForEach shows every option and lists unknown forEach keys', () => {
+  assert.deepEqual(m.readForEach(MAIL), {
+    items: MAIL.forEach['items.$'],
+    maxItems: '200',
+    concurrency: '5',
+    distinct: true,
+    onItemError: 'skip',
+    extra: [],
+  });
+  const odd = { ...MAIL, forEach: { 'items.$': 'x', maxItems: 'lots', future: 1 } };
+  assert.deepEqual(m.readForEach(odd), {
+    items: 'x', maxItems: '', concurrency: '', distinct: false, onItemError: 'fail', extra: ['future'],
+  });
+  assert.equal(m.readForEach({ ...MAIL, forEach: 'nope' }).items, '');
+});
+
+test('setForEachOption changes one key and keeps the rest in order', () => {
+  const steps = [{ ...MAIL, forEach: { ...MAIL.forEach, future: { a: 1 } } }];
+  const out = m.setForEachOption(steps, 0, 'maxItems', 50);
+  assert.deepEqual(Object.keys(out[0].forEach), ['items.$', 'maxItems', 'concurrency', 'distinct', 'onItemError', 'future']);
+  assert.equal(out[0].forEach.maxItems, 50);
+  assert.deepEqual(out[0].forEach.future, { a: 1 });
+  // Step-level keys and their order are untouched; the input is not mutated.
+  assert.deepEqual(Object.keys(out[0]), Object.keys(steps[0]));
+  assert.equal(steps[0].forEach.maxItems, 200);
+  // undefined and defaults remove the key.
+  const cleared = m.setForEachOption(m.setForEachOption(m.setForEachOption(steps, 0, 'concurrency', undefined),
+    0, 'distinct', false), 0, 'onItemError', 'fail');
+  assert.deepEqual(Object.keys(cleared[0].forEach), ['items.$', 'maxItems', 'future']);
+});
+
+test('the form leaves an untouched forEach step exactly as it was', () => {
+  // Re-setting each option to the value it already has is a no-op on the JSON.
+  let steps = [MAIL];
+  const v = m.readForEach(MAIL);
+  steps = m.setForEachOption(steps, 0, 'items.$', v.items);
+  steps = m.setForEachOption(steps, 0, 'maxItems', m.parseCount(v.maxItems));
+  steps = m.setForEachOption(steps, 0, 'concurrency', m.parseCount(v.concurrency));
+  steps = m.setForEachOption(steps, 0, 'distinct', v.distinct);
+  steps = m.setForEachOption(steps, 0, 'onItemError', v.onItemError);
+  assert.equal(JSON.stringify(steps[0]), JSON.stringify(MAIL));
+});
+
+test('parseCount reads whole numbers only', () => {
+  assert.equal(m.parseCount('200'), 200);
+  assert.equal(m.parseCount(' 7 '), 7);
+  assert.equal(m.parseCount('0'), 0);
+  for (const t of ['', '1.5', '-3', 'abc', '1e3']) assert.equal(m.parseCount(t), undefined, t);
+});
+
+test('toggleForEach adds a starter, restores a previous value, and refuses a cursor step', () => {
+  const plain = [{ name: 'get', type: 'function', function: 'a/b', input: {} }];
+  const on = m.toggleForEach(plain, 0, true);
+  assert.deepEqual(on[0].forEach, { 'items.$': '', maxItems: m.DEFAULT_MAX_ITEMS });
+  assert.deepEqual(m.toggleForEach(on, 0, false), plain);
+  assert.deepEqual(m.toggleForEach(plain, 0, true, MAIL.forEach)[0].forEach, MAIL.forEach);
+  const withCursor = [{ ...plain[0], cursor: { param: 'p', path: 'x' } }];
+  assert.equal(m.toggleForEach(withCursor, 0, true), withCursor);
+  // Turning it back on puts forEach before the input, the rest in order.
+  const off = m.toggleForEach([MAIL], 0, false);
+  const back = m.toggleForEach(off, 0, true, MAIL.forEach);
+  assert.equal(JSON.stringify(back[0]), JSON.stringify(MAIL));
+  assert.deepEqual(Object.keys(m.toggleForEach([{ name: 'n', type: 'connector', retry: {} }], 0, true)[0]),
+    ['name', 'type', 'retry', 'forEach']);
+  const agent = [{ name: 'a', type: 'agent', agent: 'a/b' }];
+  assert.equal(m.toggleForEach(agent, 0, true), agent);
+});
+
+test('validateSteps checks the forEach options the backend requires', () => {
+  const msgs = (step) => m.validateSteps([step]).map((i) => i.message);
+  assert.deepEqual(msgs(MAIL), []);
+  assert.deepEqual(msgs({ ...MAIL, forEach: { 'items.$': ' ', maxItems: 0, concurrency: 2.5, onItemError: 'retry' } }), [
+    'Choose the list to go through',
+    'Maximum items must be a whole number of at least 1',
+    'Items at a time must be a whole number of at least 1',
+    "If an item fails must be 'fail' or 'skip'",
+  ]);
+  assert.deepEqual(msgs({ ...MAIL, forEach: {} }).length, 2);
+  assert.match(msgs({ ...MAIL, cursor: { param: 'p', path: 'x' } })[0], /can’t have a cursor/);
+});
+
+test('suggestions offer item/index inside a forEach input, and list per-item results after it', () => {
+  const steps = [
+    { name: 'history', type: 'connector', connector: 'mail/mail-api', operation: 'list' },
+    MAIL,
+    { name: 'transform', type: 'function', function: 'a/b', forEach: { 'items.$': 'x', maxItems: 5 } },
+    { name: 'ingest', type: 'connector', connector: 'd/i', operation: 'ingest' },
+  ];
+  const at1 = m.expressionSuggestions(steps, 1);
+  assert.deepEqual(at1[0], { label: 'Current item', options: ['item', 'index'] });
+  // The list itself is read before any item exists.
+  assert.ok(!m.expressionSuggestions(steps, 1, undefined, false).some((g) => g.label === 'Current item'));
+  assert.ok(!m.expressionSuggestions(steps, 3).some((g) => g.label === 'Current item'));
+  const earlier = m.expressionSuggestions(steps, 3).find((g) => g.label === 'Earlier steps').options;
+  assert.deepEqual(earlier, [
+    'steps.history.output', 'steps.history.output.body', 'steps.history.output.statusCode',
+    'steps.messages.output', 'steps.messages.output[].body', 'steps.messages.output[].statusCode', 'steps.messages.output[].index',
+    'steps.transform.output', 'steps.transform.output[].output', 'steps.transform.output[].index',
+  ]);
+});
+
+test('a collapsed forEach step says it runs per item', () => {
+  assert.equal(m.stepSummary(MAIL), 'mail/mail-api · get-message · per item');
+  assert.equal(m.stepSummary({ name: 'f', type: 'function', function: 'a/b' }), 'a/b');
+});

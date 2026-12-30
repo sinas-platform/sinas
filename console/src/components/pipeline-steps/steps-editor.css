@@ -444,3 +444,61 @@
   border-color: rgba(251, 191, 36, 0.5);
   color: #fbbf24;
 }
+
+/* forEach options: number fields stay narrow, the select takes the rest and
+   wraps under them on a narrow screen. */
+.pse-foreach-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: flex-start;
+}
+
+.pse-foreach-options > .pse-field {
+  flex: 1 1 110px;
+  max-width: 170px;
+}
+
+.pse-foreach-options > .pse-field:last-child {
+  flex: 1 1 180px;
+  max-width: 260px;
+}
+
+/* Phone widths: the step body loses its indent, the head wraps its actions
+   onto a second line instead of clipping them, a mapping row puts its value
+   under the key, and grids stack. */
+@media (max-width: 520px) {
+  .pse-body {
+    padding-left: 12px;
+  }
+
+  .pse-issues {
+    padding-left: 12px;
+  }
+
+  .pse-step-head {
+    flex-wrap: wrap;
+  }
+
+  .pse-mapping-row {
+    flex-wrap: wrap;
+  }
+
+  .pse-input.pse-mapping-key {
+    flex: 1 1 0;
+  }
+
+  .pse-mapping-value {
+    order: 3;
+    flex: 1 1 100%;
+  }
+
+  .pse-grid-2,
+  .pse-grid-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pse-inline-fields {
+    flex-wrap: wrap;
+  }
+}
