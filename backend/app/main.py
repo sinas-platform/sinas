@@ -31,6 +31,40 @@ logger = logging.getLogger(__name__)
 logging.getLogger("uvicorn.access").addFilter(RedactQueryTokensFilter())
 
 
+async def _discover_executor_containers() -> None:
+    # Discover existing Docker containers so /api/v1/containers and /workers
+    # endpoints can report accurate state.  The workers/pool are *created* by
+    # the scheduler (or explicit scale calls); here we only discover.
+    # Skipped entirely for non-Docker executors (k8s / single-container), and
+    # in all-in-one: there the scheduler runs in this process on the same
+    # singletons, and marking them initialized here made its initialize() a
+    # no-op, so no worker or pool container was ever created.
+    discover_only = settings.code_execution_enabled and not settings.all_in_one
+    if discover_only and settings.sandbox_executor == "docker_pool":
+        try:
+            from app.services.container_pool import container_pool
+
+            await container_pool._discover_existing_containers()
+            container_pool._initialized = True
+            print(
+                f"✅ Discovered {len(container_pool.idle)} sandbox containers"
+            )
+        except Exception as e:
+            print(f"⚠️  Container pool discovery skipped: {e}")
+
+    if discover_only and settings.trusted_executor == "docker_shared":
+        try:
+            from app.services.shared_worker_manager import shared_worker_manager
+
+            await shared_worker_manager._discover_existing_workers()
+            shared_worker_manager._initialized = True
+            print(
+                f"✅ Discovered {len(shared_worker_manager.workers)} shared containers"
+            )
+        except Exception as e:
+            print(f"⚠️  Shared worker discovery skipped: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Validate critical secrets are not defaults
@@ -85,33 +119,7 @@ async def lifespan(app: FastAPI):
     async with AsyncSessionLocal() as db:
         await initialize_default_templates(db)
 
-    # Discover existing Docker containers so /api/v1/containers and /workers
-    # endpoints can report accurate state.  The workers/pool are *created* by
-    # the arq worker process or explicit scale calls; here we only discover.
-    # Skipped entirely for non-Docker executors (k8s / single-container).
-    if settings.code_execution_enabled and settings.sandbox_executor == "docker_pool":
-        try:
-            from app.services.container_pool import container_pool
-
-            await container_pool._discover_existing_containers()
-            container_pool._initialized = True
-            print(
-                f"✅ Discovered {len(container_pool.idle)} sandbox containers"
-            )
-        except Exception as e:
-            print(f"⚠️  Container pool discovery skipped: {e}")
-
-    if settings.code_execution_enabled and settings.trusted_executor == "docker_shared":
-        try:
-            from app.services.shared_worker_manager import shared_worker_manager
-
-            await shared_worker_manager._discover_existing_workers()
-            shared_worker_manager._initialized = True
-            print(
-                f"✅ Discovered {len(shared_worker_manager.workers)} shared containers"
-            )
-        except Exception as e:
-            print(f"⚠️  Shared worker discovery skipped: {e}")
+    await _discover_executor_containers()
 
     # Apply ClickHouse storage/TTL migration
     try:
