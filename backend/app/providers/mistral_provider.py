@@ -86,9 +86,13 @@ class MistralProvider(BaseLLMProvider):
         response = await self.client.chat.completions.create(**for_sdk_call(params, CHAT_CREATE_PARAMS))
 
         message = response.choices[0].message
+        # A reasoning model's answer is a list of chunks, its thinking among
+        # them: only the text is the message's content (a list there failed
+        # to store, so every non-streamed run of such a model errored).
+        text, _thinking = _split_content(message.content)
 
         result = {
-            "content": message.content or "",
+            "content": text or "",
             "tool_calls": None,
             "usage": self.extract_usage(response),
             "finish_reason": response.choices[0].finish_reason,
