@@ -246,8 +246,10 @@ async def token_exchange(
     A trusted partner backend — authenticated with an API key holding
     sinas.auth.exchange:all — asserts that it has authenticated the user
     identified by (provider, subject) and receives a Sinas access + refresh
-    token pair for that user. With auto_provision, unknown users are created
-    with the configured default role.
+    token pair for the user that identity is linked to. With auto_provision,
+    an unknown identity creates a new user with the configured default role;
+    an email that already belongs to a user is refused (409), never linked.
+    Deactivated users are refused (403).
 
     The caller is trusted to assert identities: guard the exchange permission
     like any other admin credential.
@@ -274,11 +276,29 @@ async def token_exchange(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
 
     provisioned = False
+    # Only an identity already linked to a user resolves it. The asserted
+    # email never selects an existing account: that would hand any holder of
+    # this permission tokens for every user, admins included. An identity is
+    # linked to an existing user explicitly, by an admin (POST
+    # /api/v1/users/{id}/identities or the user's config).
     user = await get_user_by_identity(db, exchange.provider, exchange.subject)
 
-    # Fallback: link the identity to an existing user matched by email
-    if not user and exchange.email:
-        user = await get_user_by_email(db, exchange.email)
+    if user and not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This user is deactivated",
+        )
+
+    if not user and exchange.auto_provision and exchange.email:
+        if await get_user_by_email(db, exchange.email):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "A user with this email already exists but this identity is not "
+                    "linked to it. An admin must link the identity to the user first "
+                    "(POST /api/v1/users/{user_id}/identities)."
+                ),
+            )
 
     # The context must be one the user is a member for, with the fields this
     # exchange gives them; checked before anything is written.
