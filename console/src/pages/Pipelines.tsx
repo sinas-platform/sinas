@@ -58,7 +58,7 @@ export function Pipelines() {
           </Link>
         </div>
       ) : (
-        <div className="grid gap-4">
+        <div className="grid grid-cols-1 gap-4">
           {pipelines.map((pipeline) => {
             const stepCount = pipeline.steps?.length || 0;
             const hasCursor = pipeline.steps?.some((s) => (s as any).cursor);
@@ -66,13 +66,13 @@ export function Pipelines() {
               <Link
                 key={pipeline.id}
                 to={`/pipelines/${pipeline.namespace}/${pipeline.name}`}
-                className="card flex items-center justify-between hover:border-line transition-colors group"
+                className="card flex items-center justify-between gap-3 min-w-0 hover:border-line transition-colors group"
               >
-                <div className="flex items-center gap-4 min-w-0">
+                <div className="flex items-center gap-4 min-w-0 flex-1">
                   <Workflow className="w-5 h-5 text-primary-400 flex-shrink-0" />
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-3">
-                      <span className="font-mono text-sm text-gray-200">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="font-mono text-sm text-gray-200 break-all">
                         <span className="text-gray-500">{pipeline.namespace}/</span>
                         {pipeline.name}
                       </span>
@@ -97,8 +97,8 @@ export function Pipelines() {
                         </span>
                       )}
                     </div>
-                    <div className="flex items-center gap-3 mt-0.5">
-                      <span className="text-xs text-gray-600">
+                    <div className="flex items-center gap-3 mt-0.5 min-w-0">
+                      <span className="text-xs text-gray-600 truncate">
                         {stepCount} step{stepCount !== 1 ? 's' : ''}
                         {' · '}
                         {pipeline.steps?.map((s) => s.type).join(' → ') || 'empty'}
