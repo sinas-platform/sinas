@@ -1,0 +1,384 @@
+# The GitHub REST connector of the `github` package in sinas-platform/packages
+# (packages/github/package.yaml), its install variable and connector only: the
+# webhook, skill and agent are left out. Used by test_overlays_e2e.py as an
+# org's connector that an overlay adds to a package's agent; its HTTP is
+# stubbed there, so nothing reaches GitHub.
+apiVersion: sinas.co/v1
+kind: SinasPackage
+package:
+  name: github
+  version: "0.1.0"
+  description: GitHub REST API connector (from the github package)
+  author: Sinas
+  url: https://github.com/sinas-platform/sinas-packages
+
+spec:
+  # ─────────────────────────────────────────────
+  # Install-time variables
+  # ─────────────────────────────────────────────
+  variables:
+    - name: GITHUB_TOKEN
+      type: secret
+      description: >
+        GitHub token: a fine-grained PAT (recommended; grant the repos you
+        want with Issues/Pull requests/Contents/Actions read-write as
+        needed) or a classic PAT with repo scope.
+      required: true
+
+  # ─────────────────────────────────────────────
+  # Connector
+  # ─────────────────────────────────────────────
+  connectors:
+    - namespace: github
+      name: rest-api
+      description: >
+        GitHub REST API: issues, pull requests, Actions runs, code search,
+        file contents, and notifications.
+      baseUrl: https://api.github.com
+      auth:
+        type: bearer
+        secret: "{{GITHUB_TOKEN}}"
+      headers:
+        Accept: application/vnd.github+json
+        X-GitHub-Api-Version: "2022-11-28"
+        User-Agent: sinas-connector
+      retry:
+        maxAttempts: 3
+        backoff: exponential
+      timeoutSeconds: 30
+      operations:
+        - name: get-me
+          method: GET
+          path: /user
+          description: Get the authenticated user (login, name) — also a token/connectivity check.
+          requestBodyMapping: query
+          parameters:
+            type: object
+            properties: {}
+
+        # ── Issues ──
+        - name: list-issues
+          method: GET
+          path: /repos/{{ owner }}/{{ repo }}/issues
+          description: >
+            List issues in a repo. NOTE: GitHub includes pull requests in
+            this list (they carry a pull_request key) — filter them out
+            when the user asks for issues only.
+          requestBodyMapping: path_and_query
+          parameters:
+            type: object
+            properties:
+              owner:
+                type: string
+              repo:
+                type: string
+              state:
+                type: string
+                description: '"open" (default), "closed", or "all".'
+              labels:
+                type: string
+                description: Comma-separated label names.
+              assignee:
+                type: string
+                description: Username, "none", or "*".
+              since:
+                type: string
+                description: ISO 8601 — only issues updated after this time.
+              per_page:
+                type: integer
+                description: Keep to 10-30.
+              page:
+                type: integer
+            required: [owner, repo]
+
+        - name: get-issue
+          method: GET
+          path: /repos/{{ owner }}/{{ repo }}/issues/{{ issueNumber }}
+          description: Get one issue (or PR, via its number) with body and labels.
+          requestBodyMapping: path_and_query
+          parameters:
+            type: object
+            properties:
+              owner:
+                type: string
+              repo:
+                type: string
+              issueNumber:
+                type: integer
+            required: [owner, repo, issueNumber]
+
+        - name: create-issue
+          method: POST
+          path: /repos/{{ owner }}/{{ repo }}/issues
+          description: Create an issue (body is GitHub-flavored markdown).
+          requestBodyMapping: path_and_json
+          parameters:
+            type: object
+            properties:
+              owner:
+                type: string
+              repo:
+                type: string
+              title:
+                type: string
+              body:
+                type: string
+                description: Markdown body.
+              labels:
+                type: array
+                items: { type: string }
+              assignees:
+                type: array
+                items: { type: string }
+            required: [owner, repo, title]
+
+        - name: update-issue
+          method: PATCH
+          path: /repos/{{ owner }}/{{ repo }}/issues/{{ issueNumber }}
+          description: Update an issue — retitle, edit body, relabel, close/reopen (state).
+          requestBodyMapping: path_and_json
+          parameters:
+            type: object
+            properties:
+              owner:
+                type: string
+              repo:
+                type: string
+              issueNumber:
+                type: integer
+              title:
+                type: string
+              body:
+                type: string
+              state:
+                type: string
+                description: '"open" or "closed".'
+              labels:
+                type: array
+                items: { type: string }
+              assignees:
+                type: array
+                items: { type: string }
+            required: [owner, repo, issueNumber]
+
+        - name: list-issue-comments
+          method: GET
+          path: /repos/{{ owner }}/{{ repo }}/issues/{{ issueNumber }}/comments
+          description: List comments on an issue or pull request (shared endpoint).
+          requestBodyMapping: path_and_query
+          parameters:
+            type: object
+            properties:
+              owner:
+                type: string
+              repo:
+                type: string
+              issueNumber:
+                type: integer
+              per_page:
+                type: integer
+              page:
+                type: integer
+            required: [owner, repo, issueNumber]
+
+        - name: comment-on-issue
+          method: POST
+          path: /repos/{{ owner }}/{{ repo }}/issues/{{ issueNumber }}/comments
+          description: Comment on an issue or pull request (markdown body; shared endpoint).
+          requestBodyMapping: path_and_json
+          parameters:
+            type: object
+            properties:
+              owner:
+                type: string
+              repo:
+                type: string
+              issueNumber:
+                type: integer
+              body:
+                type: string
+            required: [owner, repo, issueNumber, body]
+
+        # ── Pull requests ──
+        - name: list-pulls
+          method: GET
+          path: /repos/{{ owner }}/{{ repo }}/pulls
+          description: List pull requests.
+          requestBodyMapping: path_and_query
+          parameters:
+            type: object
+            properties:
+              owner:
+                type: string
+              repo:
+                type: string
+              state:
+                type: string
+                description: '"open" (default), "closed", or "all".'
+              base:
+                type: string
+                description: Filter by base branch.
+              per_page:
+                type: integer
+              page:
+                type: integer
+            required: [owner, repo]
+
+        - name: get-pull
+          method: GET
+          path: /repos/{{ owner }}/{{ repo }}/pulls/{{ pullNumber }}
+          description: Get a PR — branches, mergeability, review state, changed-file/line counts.
+          requestBodyMapping: path_and_query
+          parameters:
+            type: object
+            properties:
+              owner:
+                type: string
+              repo:
+                type: string
+              pullNumber:
+                type: integer
+            required: [owner, repo, pullNumber]
+
+        - name: list-pull-files
+          method: GET
+          path: /repos/{{ owner }}/{{ repo }}/pulls/{{ pullNumber }}/files
+          description: >
+            List a PR's changed files, each with its unified diff in the
+            "patch" field — the way to review actual changes.
+          requestBodyMapping: path_and_query
+          parameters:
+            type: object
+            properties:
+              owner:
+                type: string
+              repo:
+                type: string
+              pullNumber:
+                type: integer
+              per_page:
+                type: integer
+                description: Keep small (5-15); patches are large.
+              page:
+                type: integer
+            required: [owner, repo, pullNumber]
+
+        # ── Search ──
+        - name: search-issues
+          method: GET
+          path: /search/issues
+          description: >
+            Search issues and PRs across repos with GitHub search qualifiers
+            (fetch the github/search-guide skill for the syntax).
+          requestBodyMapping: query
+          parameters:
+            type: object
+            properties:
+              q:
+                type: string
+                description: 'e.g. "repo:acme/api is:pr is:open review:required".'
+              sort:
+                type: string
+                description: '"created", "updated", "comments".'
+              order:
+                type: string
+                description: '"asc" or "desc".'
+              per_page:
+                type: integer
+              page:
+                type: integer
+            required: [q]
+
+        - name: search-code
+          method: GET
+          path: /search/code
+          description: Search code across repos the token can see (q with qualifiers like repo:, path:, language:).
+          requestBodyMapping: query
+          parameters:
+            type: object
+            properties:
+              q:
+                type: string
+              per_page:
+                type: integer
+            required: [q]
+
+        - name: get-file-content
+          method: GET
+          path: /repos/{{ owner }}/{{ repo }}/contents/{{ path }}
+          description: >
+            Get a file from a repo. Content comes base64-encoded — decode
+            with code execution. Use ref for a branch/tag/SHA.
+          requestBodyMapping: path_and_query
+          parameters:
+            type: object
+            properties:
+              owner:
+                type: string
+              repo:
+                type: string
+              path:
+                type: string
+                description: File path within the repo, e.g. "src/app/main.py".
+              ref:
+                type: string
+                description: Branch, tag, or commit SHA (default branch if omitted).
+            required: [owner, repo, path]
+
+        # ── Actions (CI) ──
+        - name: list-workflow-runs
+          method: GET
+          path: /repos/{{ owner }}/{{ repo }}/actions/runs
+          description: List recent workflow runs — CI status overview.
+          requestBodyMapping: path_and_query
+          parameters:
+            type: object
+            properties:
+              owner:
+                type: string
+              repo:
+                type: string
+              branch:
+                type: string
+              status:
+                type: string
+                description: 'e.g. "failure", "success", "in_progress".'
+              per_page:
+                type: integer
+            required: [owner, repo]
+
+        - name: list-run-jobs
+          method: GET
+          path: /repos/{{ owner }}/{{ repo }}/actions/runs/{{ runId }}/jobs
+          description: List a run's jobs with per-step status — locates which step failed.
+          requestBodyMapping: path_and_query
+          parameters:
+            type: object
+            properties:
+              owner:
+                type: string
+              repo:
+                type: string
+              runId:
+                type: integer
+            required: [owner, repo, runId]
+
+        # ── Notifications ──
+        - name: list-notifications
+          method: GET
+          path: /notifications
+          description: >
+            The authenticated user's notification inbox (mentions, review
+            requests, subscribed threads). Use since/before to window.
+          requestBodyMapping: query
+          parameters:
+            type: object
+            properties:
+              all:
+                type: boolean
+                description: true includes read notifications.
+              since:
+                type: string
+                description: ISO 8601 lower bound.
+              per_page:
+                type: integer
