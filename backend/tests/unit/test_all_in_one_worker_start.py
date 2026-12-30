@@ -47,3 +47,55 @@ async def test_the_split_profile_discovers_and_marks_them_initialized(docker_exe
     assert sorted(docker_executors) == ["pool", "workers"]
     assert shared_worker_manager._initialized is True
     assert container_pool._initialized is True
+
+
+async def test_all_in_one_queue_worker_hooks_leave_initializing_to_the_scheduler(docker_executors, monkeypatch):
+    """The function and agent workers' start-up hooks run in the same process too: found empty, they marked the
+    singletons initialized before the scheduler got to them (Greptile on #353)."""
+    from app.queue import worker
+
+    monkeypatch.setattr(settings, "all_in_one", True)
+    await worker._discover_shared_workers()
+    await worker._discover_sandbox_pool("Discovered")
+    assert docker_executors == []
+    assert shared_worker_manager._initialized is False
+    assert container_pool._initialized is False
+
+
+async def test_the_scheduler_still_initializes_after_the_hooks_ran_in_all_in_one(docker_executors, monkeypatch):
+    """Hooks first, then the scheduler: its initialize() does the work instead of returning at once."""
+    from app.queue import worker
+
+    monkeypatch.setattr(settings, "all_in_one", True)
+    await main._discover_executor_containers()
+    await worker._discover_shared_workers()
+    await worker._discover_sandbox_pool("Agent worker discovered")
+    scaled = []
+
+    async def stale(*a, **k):
+        return None
+
+    async def cleanup(*a, **k):
+        return None
+
+    async def scale(target, db):
+        scaled.append(target)
+
+    monkeypatch.setattr(shared_worker_manager, "_remove_stale_workers", stale)
+    monkeypatch.setattr(shared_worker_manager, "_cleanup_stuck_executions", cleanup)
+    monkeypatch.setattr(shared_worker_manager, "scale_workers", scale)
+    monkeypatch.setattr(shared_worker_manager, "workers", {})
+    await shared_worker_manager.initialize()
+    assert scaled == [settings.default_worker_count]
+    assert shared_worker_manager._initialized is True
+
+
+async def test_split_profile_queue_workers_still_discover(docker_executors, monkeypatch):
+    from app.queue import worker
+
+    monkeypatch.setattr(settings, "all_in_one", False)
+    monkeypatch.setattr(shared_worker_manager, "workers", {"w": object()})
+    await worker._discover_shared_workers()
+    await worker._discover_sandbox_pool("Discovered")
+    assert sorted(docker_executors) == ["pool", "workers"]
+    assert shared_worker_manager._initialized is True and container_pool._initialized is True

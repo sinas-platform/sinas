@@ -563,6 +563,47 @@ async def _run_function_job(ctx: dict, **kwargs: Any) -> Any:
         _fn_span.end()
 
 
+def _discover_only() -> bool:
+    """Whether this process only discovers the executor containers the
+    scheduler made. Not in all-in-one: there the scheduler runs in this
+    process on the same singletons, and marking them initialized here (found
+    empty, before the scheduler got to them) made its initialize() a no-op, so
+    no worker or pool container was ever created."""
+    return settings.code_execution_enabled and not settings.all_in_one
+
+
+async def _discover_shared_workers() -> None:
+    """Discover the shared worker containers the scheduler made, retrying a
+    few times while it may still be starting. Skipped for non-Docker
+    executors (k8s / single-container) and in all-in-one."""
+    if not (_discover_only() and settings.trusted_executor == "docker_shared"):
+        return
+    from app.services.shared_worker_manager import shared_worker_manager
+
+    for attempt in range(10):
+        await shared_worker_manager._discover_existing_workers()
+        if shared_worker_manager.workers:
+            break
+        if attempt < 9:
+            print(f"⏳ No shared containers found, waiting for scheduler... ({attempt + 1}/10)")
+            await asyncio.sleep(3)
+
+    shared_worker_manager._initialized = True
+    print(f"✅ Discovered {len(shared_worker_manager.workers)} shared containers")
+
+
+async def _discover_sandbox_pool(label: str) -> None:
+    """Discover the sandbox pool's containers (made by the backend leader).
+    Skipped unless docker_pool, and in all-in-one."""
+    if not (_discover_only() and settings.sandbox_executor == "docker_pool"):
+        return
+    from app.services.container_pool import container_pool
+
+    await container_pool._discover_existing_containers()
+    container_pool._initialized = True
+    print(f"✅ {label} {len(container_pool.idle)} sandbox containers")
+
+
 async def function_worker_startup(ctx: dict) -> None:
     """arq startup hook for function workers.
 
@@ -579,30 +620,8 @@ async def function_worker_startup(ctx: dict) -> None:
 
     log_runtime_problems("queue-worker")
 
-    # Discover shared worker containers (created by scheduler).
-    # Retry a few times — the scheduler may still be starting up.
-    # Skipped for non-Docker executors (k8s / single-container).
-    if settings.code_execution_enabled and settings.trusted_executor == "docker_shared":
-        from app.services.shared_worker_manager import shared_worker_manager
-
-        for attempt in range(10):
-            await shared_worker_manager._discover_existing_workers()
-            if shared_worker_manager.workers:
-                break
-            if attempt < 9:
-                print(f"⏳ No shared containers found, waiting for scheduler... ({attempt + 1}/10)")
-                await asyncio.sleep(3)
-
-        shared_worker_manager._initialized = True
-        print(f"✅ Discovered {len(shared_worker_manager.workers)} shared containers")
-
-    # Discover existing sandbox containers (created by backend leader)
-    if settings.code_execution_enabled and settings.sandbox_executor == "docker_pool":
-        from app.services.container_pool import container_pool
-
-        await container_pool._discover_existing_containers()
-        container_pool._initialized = True
-        print(f"✅ Discovered {len(container_pool.idle)} sandbox containers")
+    await _discover_shared_workers()
+    await _discover_sandbox_pool("Discovered")
 
     # Start heartbeat
     worker_id = str(uuid.uuid4())
@@ -650,12 +669,7 @@ async def _agent_worker_startup(ctx: dict, process: str) -> None:
     from app.core.database import AsyncSessionLocal  # noqa: F401
 
     # Discover sandbox containers (needed for code execution tool)
-    if settings.code_execution_enabled and settings.sandbox_executor == "docker_pool":
-        from app.services.container_pool import container_pool
-
-        await container_pool._discover_existing_containers()
-        container_pool._initialized = True
-        print(f"✅ Agent worker discovered {len(container_pool.idle)} sandbox containers")
+    await _discover_sandbox_pool("Agent worker discovered")
 
     # Start heartbeat
     worker_id = str(uuid.uuid4())
