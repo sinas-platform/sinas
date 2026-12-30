@@ -140,12 +140,12 @@ export function AgentAdaptation({ agent, suggestions, connectorOperations, provi
             </p>
           )}
         </div>
-        <div className="flex items-center gap-2 flex-shrink-0">
+        <div className="flex flex-wrap items-center gap-2 flex-shrink-0 max-w-full">
           <button
             type="button"
             onClick={() => setMode(mode === 'layers' ? 'closed' : 'layers')}
             disabled={!info}
-            className="btn btn-secondary inline-flex items-center gap-1.5 text-sm"
+            className="btn btn-secondary inline-flex items-center gap-1.5 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Layers className="w-4 h-4" />
             {mode === 'layers' ? 'Hide layers' : 'Layers'}
@@ -154,7 +154,7 @@ export function AgentAdaptation({ agent, suggestions, connectorOperations, provi
             type="button"
             onClick={() => setMode(mode === 'edit' ? 'closed' : 'edit')}
             disabled={!info || (locked && !overlay) || (!!overlayId && !overlay)}
-            className="btn btn-primary inline-flex items-center gap-1.5 text-sm"
+            className="btn btn-primary inline-flex items-center gap-1.5 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Pencil className="w-4 h-4" />
             {overlay ? 'Edit adaptation' : 'Adapt'}
@@ -164,7 +164,7 @@ export function AgentAdaptation({ agent, suggestions, connectorOperations, provi
               type="button"
               onClick={onReset}
               disabled={reset.isPending}
-              className="btn btn-secondary inline-flex items-center gap-1.5 text-sm"
+              className="btn btn-secondary inline-flex items-center gap-1.5 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <RotateCcw className="w-4 h-4" />
               {reset.isPending ? 'Resetting...' : 'Reset to package'}
@@ -511,7 +511,7 @@ function OverlayEditor({ info, install, overlay, suggestions, connectorOperation
         <button
           type="submit"
           disabled={save.isPending || invalid || nothing || blocked.length > 0}
-          className="btn btn-primary text-sm"
+          className="btn btn-primary text-sm disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {save.isPending ? 'Saving...' : 'Save adaptation'}
         </button>
