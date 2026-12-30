@@ -27,6 +27,7 @@ from app.services.config_apply import ConfigApplyService
 from app.services.package_service import PACKAGE_SKIP_TYPES, PackageService
 from tests.conftest import auth_headers
 from tests.unit.test_overlays import _agent, names  # noqa: F401 (fixture)
+from tests.unit.test_package_dependencies import fake_repos  # noqa: F401 (fixture)
 
 CODE = "def handler(input, context):\n    return {}\n"
 
@@ -418,6 +419,16 @@ def _connector_ref(names: dict) -> str:
     return f"gh{names['ns']}/rest-api"
 
 
+def _with_connector(names: dict, version: str, drop: tuple[str, ...] = ()) -> str:
+    """The agent package (a reviewer) shipping the GitHub connector itself,
+    without the operations in `drop`."""
+    doc = yaml.safe_load(_package(names, version, {"reviewer": {}}))
+    connectors = _github(names, version, drop=drop)
+    doc["spec"]["variables"] = connectors["spec"]["variables"]
+    doc["spec"]["connectors"] = connectors["spec"]["connectors"]
+    return yaml.safe_dump(doc, sort_keys=False)
+
+
 class TestConnectorOperations:
     """An overlay that enables some operations of a connector: a connector
     version without one of them breaks it (the agent would lose that tool),
@@ -425,11 +436,7 @@ class TestConnectorOperations:
 
     async def test_an_upgrade_that_drops_an_enabled_operation(self, client, db, admin_user, names):
         def package(version: str, drop: tuple[str, ...] = ()) -> str:
-            doc = yaml.safe_load(_package(names, version, {"reviewer": {}}))
-            connectors = _github(names, version, drop=drop)
-            doc["spec"]["variables"] = connectors["spec"]["variables"]
-            doc["spec"]["connectors"] = connectors["spec"]["connectors"]
-            return yaml.safe_dump(doc, sort_keys=False)
+            return _with_connector(names, version, drop)
 
         await _install(db, admin_user, package("1.0.0"), variables=GITHUB_TOKEN)
         overlay = await _overlay(client, admin_user, names, "reviewer", enabledConnectors={
@@ -483,6 +490,82 @@ class TestConnectorOperations:
         # The next check of the agent's package reports it too.
         preview = await _preview(client, admin_user, _package(names, "1.1.0", {"reviewer": {}}))
         assert [o["status"] for o in preview["overlays"]] == ["broken"]
+
+    async def test_a_suspended_overlay_whose_operation_is_still_missing_isnt_resumed(
+        self, client, db, admin_user, names
+    ):
+        await _install(db, admin_user, _with_connector(names, "1.0.0"), variables=GITHUB_TOKEN)
+        overlay = await _overlay(client, admin_user, names, "reviewer", enabledConnectors={
+            "add": [{"connector": _connector_ref(names), "operations": ["get-pull"]}],
+        })
+        await _install(
+            db, admin_user, _with_connector(names, "2.0.0", drop=("get-pull",)), variables=GITHUB_TOKEN,
+            suspend_broken_overlays=True,
+        )
+        assert (await _stored(db, overlay["id"])).status == "suspended"
+
+        # Written again unchanged: refused, as a missing connector would be,
+        # and still suspended (the agent stays the package's).
+        r = await client.put(f"/api/v1/overlays/{overlay['id']}", headers=auth_headers(admin_user), json={
+            "enabledConnectors": {"add": [{"connector": _connector_ref(names), "operations": ["get-pull"]}]},
+        })
+        assert r.status_code == 400, r.text
+        assert r.json()["detail"] == (
+            f"Overlay 'agents:{names['pkg']}:{names['ns']}/reviewer' can't apply: the overlay enables operation 'get-pull' of connector "
+            f"'{_connector_ref(names)}', which it doesn't have"
+        )
+        assert (await _stored(db, overlay["id"])).status == "suspended"
+        assert (await _agent(db, names["ns"])).enabled_connectors == []
+
+    async def test_preview_and_install_agree_on_a_dependencys_connector(
+        self, db, admin_user, names, fake_repos
+    ):
+        """The agent's package requires the connector's package, not yet
+        installed: the preview checks the overlay against the operations the
+        dependency's connector will have, as the install (which writes the
+        dependency first) does."""
+        dependency = f"gh-{names['pkg']}"
+        await fake_repos.add(db, admin_user, f"r{names['ns']}", [
+            yaml.safe_dump(_github(names, "0.1.0", drop=("get-pull",))),
+        ])
+        result = await _apply_overlays(db, admin_user, [{
+            "target": {"package": names["pkg"], "key": f"{names['ns']}/reviewer"},
+            "enabledConnectors": {"add": [{"connector": _connector_ref(names), "operations": ["get-pull"]}]},
+        }])
+        assert result.success, result.errors
+
+        def package(version: str, requires: str) -> str:
+            doc = yaml.safe_load(_package(names, version, {"reviewer": {}}))
+            doc["package"]["requires"] = [{"name": dependency, "version": requires}]
+            return yaml.safe_dump(doc, sort_keys=False)
+
+        service = PackageService(db)
+        values = {dependency: GITHUB_TOKEN}
+        without = package("1.0.0", "==0.1.0")
+        preview, _, _, info = await service.preview(without, str(admin_user.id), dependency_variables=values)
+        assert not preview.success
+        (check,) = info["overlays"]
+        assert (check["status"], check["status_reason"]) == (
+            "broken",
+            f"the overlay enables operation 'get-pull' of connector '{_connector_ref(names)}', "
+            "which it doesn't have",
+        )
+        savepoint = await db.begin_nested()
+        with pytest.raises(ValueError, match="breaks 1 overlay"):
+            await service.install(without, str(admin_user.id), dependency_variables=values)
+        await savepoint.rollback()
+
+        # A version of the dependency that has the operation: both accept it.
+        await fake_repos.add(db, admin_user, f"s{names['ns']}", [yaml.safe_dump(_github(names, "0.2.0"))])
+        with_it = package("1.0.0", "==0.2.0")
+        preview, _, _, info = await service.preview(with_it, str(admin_user.id), dependency_variables=values)
+        assert preview.success, preview.errors
+        assert [o["status"] for o in info["overlays"]] == ["applied"]
+        await service.install(with_it, str(admin_user.id), dependency_variables=values)
+        assert (await _stored(db, check["id"])).status == "applied"
+        assert (await _agent(db, names["ns"])).enabled_connectors == [
+            {"connector": _connector_ref(names), "operations": ["get-pull"]}
+        ]
 
 
 # --------------------------------------------------------------- uninstall, reinstall, detach

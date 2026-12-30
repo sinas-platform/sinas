@@ -273,6 +273,27 @@ def _declared_resources_raw(yaml_content: str) -> dict[str, dict[str, bool]]:
     return out
 
 
+def _declared_connector_operations_raw(yaml_content: str) -> dict[str, set[str]]:
+    """declared_connector_operations from the YAML as written, for a package
+    whose preview didn't get as far as parsing (see _declared_resources_raw)."""
+    try:
+        doc = yaml.safe_load(yaml_content)
+    except Exception:
+        return {}
+    spec = doc.get("spec") if isinstance(doc, dict) else None
+    connectors = spec.get("connectors") if isinstance(spec, dict) else None
+    out: dict[str, set[str]] = {}
+    for item in connectors if isinstance(connectors, list) else []:
+        if not (isinstance(item, dict) and isinstance(item.get("name"), str)):
+            continue
+        operations = item.get("operations")
+        out[f"{item.get('namespace', 'default')}/{item['name']}"] = {
+            o["name"] for o in (operations if isinstance(operations, list) else [])
+            if isinstance(o, dict) and isinstance(o.get("name"), str)
+        }
+    return out
+
+
 def _overlay_warnings(checks: list, *, installed: bool) -> list[str]:
     """What an install (or its preview) says about the org's overlays on the
     package: conflicts and redundant operations (they still apply), broken
@@ -686,6 +707,7 @@ class PackageService:
             suspended).
         """
         from app.services import package_dependencies as deps
+        from app.services.resources import overlays as ov
 
         dependency_variables = dependency_variables or {}
         install_name, substituted, _declared, _multi = resolve_install_name(yaml_content, instance)
@@ -712,6 +734,10 @@ class PackageService:
         )
 
         provided: dict[str, dict[str, bool]] = {}
+        # The operations of the connectors they declare: an overlay on a
+        # later package is checked against them, as the install (which
+        # writes them first) checks it.
+        provided_operations: dict[str, set[str]] = {}
         planned: list[dict[str, Any]] = []
         failed_dependencies: list[str] = []
         for entry in plan.entries:
@@ -720,14 +746,19 @@ class PackageService:
                 dep_result, dep_vars, dep_needs, dep_info, dep_config = await self._preview_one(
                     entry.yaml, user_id, variables=dependency_variables.get(entry.install_name),
                     instance=entry.instance, extra_pending=provided,
+                    extra_connector_operations=provided_operations,
                     suspend_broken_overlays=suspend_broken_overlays,
                 )
-                declared = (
-                    _declared_resources(dep_config) if dep_config is not None
-                    else _declared_resources_raw(resolve_install_name(entry.yaml, entry.instance)[1])
-                )
+                if dep_config is not None:
+                    declared = _declared_resources(dep_config)
+                    operations = ov.declared_connector_operations(dep_config)
+                else:
+                    raw = resolve_install_name(entry.yaml, entry.instance)[1]
+                    declared = _declared_resources_raw(raw)
+                    operations = _declared_connector_operations_raw(raw)
                 for kind, keys in declared.items():
                     provided.setdefault(kind, {}).update(keys)
+                provided_operations.update(operations)
                 if not dep_result.success or dep_result.errors:
                     failed_dependencies.append(entry.install_name)
                 item.update({
@@ -747,6 +778,7 @@ class PackageService:
         result, variable_declarations, requires_input, install_info, config = await self._preview_one(
             yaml_content, user_id, variables=variables, instance=instance,
             adopt_unmanaged=adopt_unmanaged, extra_pending=provided,
+            extra_connector_operations=provided_operations,
             suspend_broken_overlays=suspend_broken_overlays,
         )
 
@@ -783,9 +815,12 @@ class PackageService:
         adopt_unmanaged: bool = False,
         extra_pending: Optional[dict[str, dict[str, bool]]] = None,
         suspend_broken_overlays: bool = False,
+        extra_connector_operations: Optional[dict[str, set[str]]] = None,
     ) -> tuple[ConfigApplyResponse, list[dict], bool, dict[str, Any], Optional[SinasConfig]]:
         """One package's dry run. `extra_pending`: what the packages planned
-        before it declare (see ConfigApplyService.extra_pending_references).
+        before it declare (see ConfigApplyService.extra_pending_references);
+        `extra_connector_operations`: the operations of the connectors they
+        declare, by connector key.
         The last element is the parsed package, or None when it didn't get
         that far (it needs values, or doesn't validate)."""
         install_name, yaml_content, declared_name, multi = resolve_install_name(yaml_content, instance)
@@ -857,7 +892,7 @@ class PackageService:
         overlay_checks = await ov.check_package_overlays(
             self.db, install_name=pkg_name, package_name=config.package.name, config=config,
             previous=installed, skip_kinds=PACKAGE_SKIP_TYPES, adopt_unmanaged=adopt_unmanaged,
-            pending_references=pending,
+            pending_references=pending, pending_connector_operations=extra_connector_operations,
         )
         if suspend_broken_overlays:
             for check in overlay_checks:

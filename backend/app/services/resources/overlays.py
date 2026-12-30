@@ -428,6 +428,7 @@ async def check_package_overlays(
     db, *, install_name: str, package_name: str, config: Any, previous: Optional[Package],
     skip_kinds: set[str], adopt_unmanaged: bool = False,
     pending_references: Optional[dict[str, dict[str, bool]]] = None, lock: bool = False,
+    pending_connector_operations: Optional[dict[str, set[str]]] = None,
 ) -> list[OverlayCheck]:
     """Check every overlay on `install_name` against the package version
     about to be written: `config` is the parsed new version, `previous` the
@@ -443,7 +444,10 @@ async def check_package_overlays(
     operator's earlier decision, kept until the overlay is written again).
 
     `pending_references`: what the new version (and, in a preview, the
-    packages planned before it) declares, so an overlay may add it."""
+    packages planned before it) declares, so an overlay may add it.
+    `pending_connector_operations`: in a preview, the operations of the
+    connectors the packages planned before it declare (the install writes
+    them first), by connector key; the new version's own connectors win."""
     from app.services.resources.registry import applier_for
 
     stmt = select(Overlay).where(Overlay.target_package == install_name).order_by(
@@ -456,7 +460,7 @@ async def check_package_overlays(
         return []
     ctx = ApplyContext(db=db, origin="api", dry_run=True, pending_references=pending_references or {})
     removed = await _removed_by(db, install_name, config, skip_kinds)
-    declared = declared_connector_operations(config)
+    declared = {**(pending_connector_operations or {}), **declared_connector_operations(config)}
     return [
         await _check_one(
             ctx, row, install_name=install_name, package_name=package_name, config=config,
@@ -735,10 +739,25 @@ class OverlayApplier(ResourceApplier[OverlaySpec]):
         pctx = package_context(ctx, target, kind, key, {overlay_key(kind, install, key): layer}, cause)
         if layer is not None and layer.operations.get("llm_provider_name"):
             await _check_provider_usable(ctx, layer.operations["llm_provider_name"]["set"])
+        if layer is not None and "enabled_connectors" in layer.operations:
+            # Refused before the write, as a missing connector is: the agent
+            # would silently lack the tool.
+            from app.services.resources.agent_overlay import layer_agent
+
+            effective = layer_agent(
+                base, layer.operations, locked_fields(target.entry.adaptable), label=f"Overlay '{layer.key}'"
+            )
+            found = await _missing_connector_operations(
+                ctx, layer.operations["enabled_connectors"], effective, {}
+            )
+            if found:
+                raise ApplierError(f"Overlay '{layer.key}' can't apply: {'; '.join(found)}")
         return await applier.apply(base, pctx, existing=target.row, keep=keep)
 
     async def record_status(self, ctx: ApplyContext, row: Overlay) -> None:
         status = await compute_status(ctx.db, row, honor_stored=False)
+        if row.status == SUSPENDED and status.status == BROKEN:
+            return  # still broken: the operator's suspension stands
         row.status, row.status_reason, row.checked_at = status.status, status.reason, status.checked_at
         await ctx.db.flush()
 
