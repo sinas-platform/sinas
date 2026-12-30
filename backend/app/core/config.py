@@ -723,6 +723,11 @@ class Settings(BaseSettings):
 
     # Role assigned to users auto-provisioned via POST /auth/token/exchange
     token_exchange_default_role: str = "GuestUsers"
+    # Whether the token exchange may link a new (provider, subject) to an existing account with the same
+    # email. Off by default: an exchange key could otherwise get tokens for any existing account, admins
+    # included, by sending its email. On, it links only accounts that hold no role beyond
+    # token_exchange_default_role; others are linked by signing in (SSO) or by an admin.
+    token_exchange_link_by_email: bool = False
 
     # SSO (identity providers, docs/design/oidc-sso.md): allow http:// issuers
     # other than localhost. For a lab IdP only: over plain http the code and

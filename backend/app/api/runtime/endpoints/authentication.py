@@ -233,6 +233,18 @@ async def verify_otp(request: OTPVerifyRequest, http_request: Request, db: Async
     )
 
 
+async def _holds_only_default_role(db: AsyncSession, user: User) -> bool:
+    """Whether the account's active roles are at most the token exchange's default role."""
+    names = (
+        await db.execute(
+            select(Role.name)
+            .join(UserRole, UserRole.role_id == Role.id)
+            .where(UserRole.user_id == user.id, UserRole.active.is_(True))
+        )
+    ).scalars().all()
+    return set(names) <= {settings.token_exchange_default_role}
+
+
 @router.post("/token/exchange", response_model=TokenExchangeResponse)
 async def token_exchange(
     request: Request,
@@ -276,9 +288,18 @@ async def token_exchange(
     provisioned = False
     user = await get_user_by_identity(db, exchange.provider, exchange.subject)
 
-    # Fallback: link the identity to an existing user matched by email
+    # An identity this exchange hasn't seen, with the email of an existing account: linking it would let the
+    # caller act as that account. Only with TOKEN_EXCHANGE_LINK_BY_EMAIL, and only for an account that holds
+    # nothing beyond the exchange's default role.
     if not user and exchange.email:
-        user = await get_user_by_email(db, exchange.email)
+        existing = await get_user_by_email(db, exchange.email)
+        if existing is not None:
+            if not (settings.token_exchange_link_by_email and await _holds_only_default_role(db, existing)):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="An account with this email exists and isn't linked to this identity",
+                )
+            user = existing
 
     # The context must be one the user is a member for, with the fields this
     # exchange gives them; checked before anything is written.

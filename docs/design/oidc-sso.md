@@ -24,7 +24,10 @@ Some of the parts already exist:
 
 - `user_identities`: `(provider, subject)` linked to a user;
 - `POST /auth/token/exchange`: a trusted backend asserts an identity and
-  gets Sinas tokens (auto-provisioning with `TOKEN_EXCHANGE_DEFAULT_ROLE`);
+  gets Sinas tokens (auto-provisioning with `TOKEN_EXCHANGE_DEFAULT_ROLE`).
+  A new identity sent with an existing account's email is refused (409):
+  linking by email is off unless `TOKEN_EXCHANGE_LINK_BY_EMAIL`, and then
+  reaches only accounts holding nothing beyond the default role;
 - RS256 access tokens and `/.well-known/jwks.json`;
 - `Role.email_domain`, stored but never acted on;
 - refresh tokens kept in the database, revocable.
