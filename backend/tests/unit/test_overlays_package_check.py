@@ -11,6 +11,7 @@ reinstalling the same package applies them again.
 """
 
 import uuid
+from pathlib import Path
 from typing import Any, Optional
 
 import pytest
@@ -393,6 +394,95 @@ class TestPruneCountsTheOverlayAsAUser:
             f"Can't remove function '{names['ns']}/helper': still used by agent '{names['ns']}/reviewer'" in e
             for e in result.errors
         ), result.errors
+
+
+# --------------------------------------------------------------- connector operations
+
+
+GITHUB_CONNECTOR = Path(__file__).resolve().parent / "fixtures" / "github_connector.yaml"
+GITHUB_TOKEN = {"GITHUB_TOKEN": "test-token"}
+
+
+def _github(names: dict, version: str, *, drop: tuple[str, ...] = ()) -> dict:
+    """The GitHub connector package (fixtures/github_connector.yaml) under
+    this test's names, without the operations in `drop`."""
+    doc = yaml.safe_load(GITHUB_CONNECTOR.read_text())
+    doc["package"].update(name=f"gh-{names['pkg']}", version=version)
+    (connector,) = doc["spec"]["connectors"]
+    connector["namespace"] = f"gh{names['ns']}"
+    connector["operations"] = [o for o in connector["operations"] if o["name"] not in drop]
+    return doc
+
+
+def _connector_ref(names: dict) -> str:
+    return f"gh{names['ns']}/rest-api"
+
+
+class TestConnectorOperations:
+    """An overlay that enables some operations of a connector: a connector
+    version without one of them breaks it (the agent would lose that tool),
+    as a missing connector would."""
+
+    async def test_an_upgrade_that_drops_an_enabled_operation(self, client, db, admin_user, names):
+        def package(version: str, drop: tuple[str, ...] = ()) -> str:
+            doc = yaml.safe_load(_package(names, version, {"reviewer": {}}))
+            connectors = _github(names, version, drop=drop)
+            doc["spec"]["variables"] = connectors["spec"]["variables"]
+            doc["spec"]["connectors"] = connectors["spec"]["connectors"]
+            return yaml.safe_dump(doc, sort_keys=False)
+
+        await _install(db, admin_user, package("1.0.0"), variables=GITHUB_TOKEN)
+        overlay = await _overlay(client, admin_user, names, "reviewer", enabledConnectors={
+            "add": [{"connector": _connector_ref(names), "operations": ["get-pull", "list-pull-files"]}],
+        })
+        assert overlay["status"] == "applied"
+
+        # A version that keeps the connector and another operation is fine…
+        preview = await _preview(client, admin_user, package("1.1.0", drop=("get-me",)), variables=GITHUB_TOKEN)
+        assert preview["success"], preview["errors"]
+        assert [o["status"] for o in preview["overlays"]] == ["applied"]
+
+        # …one without an operation the overlay enables breaks it.
+        v2 = package("2.0.0", drop=("get-pull",))
+        preview = await _preview(client, admin_user, v2, variables=GITHUB_TOKEN)
+        assert not preview["success"]
+        (check,) = preview["overlays"]
+        assert check["status"] == "broken"
+        assert check["status_reason"] == (
+            f"the overlay enables operation 'get-pull' of connector '{_connector_ref(names)}', "
+            "which it doesn't have"
+        )
+        with pytest.raises(ValueError, match="breaks 1 overlay"):
+            await PackageService(db).install(v2, str(admin_user.id), variables=GITHUB_TOKEN)
+
+        await _install(db, admin_user, v2, variables=GITHUB_TOKEN, suspend_broken_overlays=True)
+        assert (await _stored(db, overlay["id"])).status == "suspended"
+        assert (await _agent(db, names["ns"])).enabled_connectors == []
+
+    async def test_another_packages_connector_losing_an_operation_reads_as_broken(
+        self, client, db, admin_user, names
+    ):
+        await _install(db, admin_user, _package(names, "1.0.0", {"reviewer": {}}))
+        await _install(db, admin_user, yaml.safe_dump(_github(names, "0.1.0")), variables=GITHUB_TOKEN)
+        overlay = await _overlay(client, admin_user, names, "reviewer", enabledConnectors={
+            "add": [{"connector": _connector_ref(names), "operations": ["get-pull", "list-pull-files", "get-me"]}],
+        })
+        assert overlay["status"] == "applied"
+
+        await _install(
+            db, admin_user, yaml.safe_dump(_github(names, "0.2.0", drop=("get-pull", "get-me"))),
+            variables=GITHUB_TOKEN,
+        )
+        r = await client.get(f"/api/v1/overlays/{overlay['id']}", headers=auth_headers(admin_user))
+        assert r.status_code == 200, r.text
+        assert (r.json()["status"], r.json()["status_reason"]) == (
+            "broken",
+            f"the overlay enables operations 'get-pull', 'get-me' of connector '{_connector_ref(names)}', "
+            "which it doesn't have",
+        )
+        # The next check of the agent's package reports it too.
+        preview = await _preview(client, admin_user, _package(names, "1.1.0", {"reviewer": {}}))
+        assert [o["status"] for o in preview["overlays"]] == ["broken"]
 
 
 # --------------------------------------------------------------- uninstall, reinstall, detach

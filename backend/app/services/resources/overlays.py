@@ -252,8 +252,9 @@ async def compute_status(
     - dormant: the target's package isn't installed (under that name, from
       that declared package), or the target isn't the package's;
     - broken: the package no longer ships the target, locks a field the
-      overlay uses, an `add` names something that doesn't exist, or the
-      adapted resource doesn't validate;
+      overlay uses, an `add` names something that doesn't exist (a
+      connector operation included), or the adapted resource doesn't
+      validate;
     - conflict: the package changed a field the overlay sets, against
       `previous_base` (the package's spec before an upgrade). A plain read
       has no previous version to compare with, so a conflict the package
@@ -292,13 +293,19 @@ async def compute_status(
 async def evaluate(
     ctx: ApplyContext, applier: ResourceApplier, operations: dict[str, Any], entry: PackageEntry,
     *, previous_base: Any = None, removed: frozenset = frozenset(),
+    declared_connectors: Optional[dict[str, set[str]]] = None,
 ) -> OverlayStatus:
     """The status of `operations` layered over `entry` (the package's
     declaration of the target), for a target the overlay applies to.
 
     `removed`: (kind, key) of the resources going away with this package
     write (an upgrade's prune): an overlay that adds one is broken, as if
-    it no longer existed (it is a user of it like any agent)."""
+    it no longer existed (it is a user of it like any agent).
+
+    `declared_connectors`: operation names by connector key, of the
+    connectors this package write declares (they replace the stored ones):
+    an overlay that enables an operation its connector doesn't have is
+    broken, as the agent would silently lose that tool."""
     from app.services.resources.agent_overlay import conflicts, layer_agent, redundancies
     from app.services.resources.usage import references_of
 
@@ -318,6 +325,12 @@ async def evaluate(
         return OverlayStatus(
             BROKEN, f"the overlay adds {names}, which this version of the package no longer ships"
         )
+    if "enabled_connectors" in operations:
+        found = await _missing_connector_operations(
+            ctx, operations["enabled_connectors"], effective, declared_connectors or {}
+        )
+        if found:
+            return OverlayStatus(BROKEN, "; ".join(found))
     if previous_base is not None:
         found = conflicts(previous_base, base, operations)
         if found:
@@ -326,6 +339,48 @@ async def evaluate(
     if found:
         return OverlayStatus(REDUNDANT, "; ".join(found))
     return OverlayStatus(APPLIED)
+
+
+async def _missing_connector_operations(
+    ctx: ApplyContext, op: Optional[dict[str, Any]], effective: Any, declared: dict[str, set[str]],
+) -> list[str]:
+    """The connector operations an overlay's `enabledConnectors.add` selects
+    that their connector doesn't have: the new version's (`declared`), else
+    the stored one. A connector that doesn't exist at all is the reference
+    check's to report; a wildcard entry, or one enabling every operation,
+    names none."""
+    from app.models.connector import Connector
+    from app.services.resource_resolver import is_wildcard_ref
+    from app.services.resources.agent_overlay import ref_of
+
+    added = {ref_of("enabled_connectors", e) for e in (op or {}).get("add") or []}
+    found: list[str] = []
+    for item in getattr(effective, "enabled_connectors", None) or []:
+        ref = ref_of("enabled_connectors", item)
+        wanted = item.get("operations") if isinstance(item, dict) else None
+        if ref not in added or not wanted or is_wildcard_ref(ref) or "/" not in ref:
+            continue
+        have = declared.get(ref)
+        if have is None:
+            namespace, name = ref.split("/", 1)
+            row = await Connector.get_by_name(ctx.db, namespace, name)
+            if row is None:
+                continue
+            have = {o.get("name") for o in row.operations or [] if isinstance(o, dict)}
+        gone = [o for o in wanted if o not in have]
+        if gone:
+            noun = "operation" if len(gone) == 1 else "operations"
+            listed = ", ".join(f"'{o}'" for o in gone)
+            found.append(f"the overlay enables {noun} {listed} of connector '{ref}', which it doesn't have")
+    return found
+
+
+def declared_connector_operations(config: Any) -> dict[str, set[str]]:
+    """Operation names by connector key, of the connectors `config` declares."""
+    return {
+        f"{c.namespace}/{c.name}": {o.name for o in c.operations or []}
+        for c in getattr(config.spec, "connectors", None) or []
+    }
 
 
 # --------------------------------------------------------------- the package check
@@ -381,8 +436,9 @@ async def check_package_overlays(
     Each overlay gets a status: applied, redundant, conflict (a field it
     sets changed between the two versions; the org's value keeps winning),
     broken (the new version doesn't ship the target, locks a field the
-    overlay uses, no longer ships something it adds, or the adapted
-    resource doesn't validate), dormant (bound to another package, or the
+    overlay uses, no longer ships something it adds, has no operation an
+    added connector entry selects, or the adapted resource doesn't
+    validate), dormant (bound to another package, or the
     target row isn't the package's and stays that way) or suspended (an
     operator's earlier decision, kept until the overlay is written again).
 
@@ -400,11 +456,12 @@ async def check_package_overlays(
         return []
     ctx = ApplyContext(db=db, origin="api", dry_run=True, pending_references=pending_references or {})
     removed = await _removed_by(db, install_name, config, skip_kinds)
+    declared = declared_connector_operations(config)
     return [
         await _check_one(
             ctx, row, install_name=install_name, package_name=package_name, config=config,
             previous=previous, removed=removed, adopt_unmanaged=adopt_unmanaged,
-            applier=applier_for(row.target_kind),
+            applier=applier_for(row.target_kind), declared_connectors=declared,
         )
         for row in rows
     ]
@@ -413,6 +470,7 @@ async def check_package_overlays(
 async def _check_one(
     ctx: ApplyContext, row: Overlay, *, install_name: str, package_name: str, config: Any,
     previous: Optional[Package], removed: frozenset, adopt_unmanaged: bool, applier: ResourceApplier,
+    declared_connectors: dict[str, set[str]],
 ) -> OverlayCheck:
     # Suspended first: an operator's decision outlasts whichever package is
     # installed under the name meanwhile (record_checks leaves it as is).
@@ -451,7 +509,7 @@ async def _check_one(
                 previous_base = None  # stored YAML the spec no longer reads
     status = await evaluate(
         ctx, applier, dict(row.operations or {}), entry,
-        previous_base=previous_base, removed=removed,
+        previous_base=previous_base, removed=removed, declared_connectors=declared_connectors,
     )
     return OverlayCheck(row, status.status, status.reason)
 
