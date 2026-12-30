@@ -1312,9 +1312,9 @@ the one apply that reads it.
 - name: sinas-config
 {{- with (include "sinas.configExistingSecret" .root) }}
   secret:
-    secretName: {{ . }}
+    secretName: {{ . | quote }}
     items:
-      - key: {{ include "sinas.configExistingSecretKey" $.root }}
+      - key: {{ include "sinas.configExistingSecretKey" $.root | quote }}
         path: {{ include "sinas.configFileName" $.root }}
 {{- else }}
   configMap:

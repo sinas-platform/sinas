@@ -300,7 +300,11 @@ jobs:
           python $C config-existing-secret /tmp/cfg-secret-lite.yaml /tmp/cfg-lite.yaml
           # the default key is config.yaml
           helm template ci charts/sinas "${B[@]}" --set config.existingSecret=sinas-config \
-            | grep -A4 'secretName: sinas-config$' | grep -q 'key: config.yaml$'
+            | grep -A4 'secretName: "sinas-config"$' | grep -q 'key: "config.yaml"$'
+          # numeric-looking names and keys stay strings in the manifest
+          helm template ci charts/sinas "${B[@]}" --set-string config.existingSecret=123 \
+            --set-string config.existingSecretKey=456 \
+            | grep -A4 'secretName: "123"$' | grep -q 'key: "456"$'
           # both an inline document and existingSecret, or a key without a
           # Secret: the render fails, saying so
           ! helm template ci charts/sinas "${B[@]}" "${V[@]}" "${S[@]}" > /dev/null 2> /tmp/cfg-both.err || exit 1
