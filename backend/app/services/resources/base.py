@@ -257,6 +257,7 @@ def ownership_decision(
     |----------------|----------------|-----------------|-----------------|------------------|
     | NULL (manual)  | write          | adopt + stamp   | warn + skip     | adopt, reported  |
     | same manager   | write + detach | write, re-stamp | write, re-stamp | write, re-stamp  |
+    |   (only keep_unless_declared fields changed by hand: write, no detach)                  |
     | other manager  | write + detach | warn + skip     | warn + skip     | warn + skip      |
 
     A package never adopts a manual row on its own: once adopted,
@@ -322,7 +323,10 @@ class ResourceApplier(Generic[TSpec]):
     # resource whose target was deleted could no longer even be paused.
     reference_fields: ClassVar[tuple[str, ...]] = ()
     # Operator state a config sets only when it says so: left out of the
-    # YAML, an existing resource keeps its value (see apply's `keep`).
+    # YAML, an existing resource keeps its value (see apply's `keep`). For a
+    # package these are where a resource starts, not what it must stay: an
+    # install or upgrade keeps an existing row's value, and changing only
+    # these by hand (switching it on) leaves the row with its package.
     keep_unless_declared: ClassVar[tuple[str, ...]] = ()
     # Kinds with an `is_default` that at most one row may have: the name of
     # the lock that serializes promotions (see lock_singleton).
@@ -457,6 +461,10 @@ class ResourceApplier(Generic[TSpec]):
 
         current = await self.current_spec(ctx, row) if row is not None else None
         keep = set(keep)
+        if current is not None and ctx.origin == "package":
+            # A package declares where its resource starts (a source's poll
+            # ships switched off); what the operator did since stays.
+            keep |= set(self.keep_unless_declared)
         if current is not None and keep:
             spec = spec.model_copy(update={field: getattr(current, field) for field in keep})
         if current is not None:
@@ -515,6 +523,11 @@ class ResourceApplier(Generic[TSpec]):
 
         changes = diff_specs(self.history_spec(current), new_canonical)
         adopting = decision == "adopt"
+        if decision == "write_detach" and changes and set(changes) <= set(self.keep_unless_declared):
+            # Only operator state changed by hand (switched on or off): the
+            # row stays with its package or config, whose later updates still
+            # reach it.
+            decision = "write"
 
         if not changes and not adopting:
             # Nothing about the resource changes. A config/package apply may
