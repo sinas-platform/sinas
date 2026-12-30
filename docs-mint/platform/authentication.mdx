@@ -106,7 +106,7 @@ A key carries an [attribution context](/admin/llm-gateway-attribution#several-or
 
 If your application already authenticates users itself, you don't need to run a second Sinas login flow. Your backend exchanges its knowledge of "who is logged in" for Sinas tokens:
 
-1. An admin links your application's user ids to Sinas users as [external identities](/admin/users-roles#external-identities) — or you let the exchange auto-provision them.
+1. An admin links your application's user ids to existing Sinas users as [external identities](/admin/users-roles#external-identities) — or you let the exchange auto-provision new users.
 2. Your backend calls the exchange endpoint with an API key holding the `sinas.auth.exchange:all` permission:
 
 ```json
@@ -126,8 +126,9 @@ X-API-Key: <exchange key>
 
 Behavior details:
 
-- The user is resolved by `(provider, subject)`. If unknown and `email` is given, an existing user with that email is matched and the identity is linked to them.
-- With `auto_provision: true`, unknown users are created and assigned the `TOKEN_EXCHANGE_DEFAULT_ROLE` (default `GuestUsers`). `email` is required to provision.
+- The user is resolved by `(provider, subject)` only. `email` never selects or links an existing user: an exchange can't reach an account (an admin's, say) whose identity was not linked to it. An unknown identity gets 404 without `auto_provision`.
+- With `auto_provision: true`, an unknown identity creates a new user with that `email`, assigned the `TOKEN_EXCHANGE_DEFAULT_ROLE` (default `GuestUsers`), and links the identity to it. `email` is required to provision. If a user with that email already exists, the exchange is refused with 409: an admin links the identity to that user first (`POST /api/v1/users/{id}/identities`, or `identities` in the user's [declarative config](/admin/users-roles#declarative-config)), after which the exchange signs them in.
+- A deactivated user gets 403; no tokens are issued.
 - `metadata` is stored on the identity and refreshed on every exchange. `custom_fields` is shallow-merged into the user's custom fields (partner keys win, admin-set keys survive).
 - `provisioned: true` in the response indicates the exchange created the user.
 - `context` (optional, e.g. `{"orgId": "org-2"}`) is the session's [attribution context](/admin/llm-gateway-attribution#several-organizations-per-user-session-context): the access token carries it as a `context` claim, every refresh keeps it, and the chats the session starts are attributed by it. Only the exchanging service can set it. With `ATTRIBUTION_MEMBERSHIPS`, it must be one the user is a member for (with the `custom_fields` of this exchange), or the exchange is refused with 403.

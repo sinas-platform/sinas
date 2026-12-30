@@ -132,6 +132,10 @@ For the lite profile, set `user: "0:0"` on its `sinas` service the same way. Two
 - **Console ports:** a plain `ports:` in an override file is appended to the base file's list rather than replacing it, which would keep the dead `51245:80`. `!override` (Docker Compose 2.24.4 and later) replaces the list.
 - **Caddy:** the production compose has no console port; edit the line in your `Caddyfile` to `reverse_proxy console:8080` instead.
 
+#### Behaviour change: token exchange no longer links identities by email
+
+Before 0.5.0, `POST /auth/token/exchange` with an unknown `(provider, subject)` and an `email` matching an existing user linked the identity to that user and signed them in. From 0.5.0 the email never selects an existing user: without `auto_provision` the exchange answers 404, and with it an email that already belongs to a user is refused with 409. Identities already linked keep working unchanged. Before upgrading, if your integration relies on the old matching, link each existing user's identity explicitly ([`POST /api/v1/users/{id}/identities`](/admin/users-roles#external-identities) or `identities` in the user's declarative config). The exchange also refuses deactivated users with 403. See [Token Exchange](/platform/authentication#token-exchange-bring-your-own-auth).
+
 #### Other changes
 
 0.5.0 marks every existing provider batch-API usage row (`source: provider_batch`) as `batch: true`. On an install with many of them this rewrites most of `llm_usage` and leaves dead rows behind. The migration does this in short batches while Sinas keeps serving. Once the upgrade is done, clean up the dead rows and refresh the planner statistics:

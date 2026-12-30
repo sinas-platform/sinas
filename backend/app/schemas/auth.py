@@ -189,8 +189,8 @@ class TokenExchangeRequest(BaseModel):
 
     provider: str = Field(..., min_length=1, max_length=255)
     subject: str = Field(..., min_length=1, max_length=255)
-    # Required for auto-provisioning and used as a linking fallback when the
-    # identity is not yet known but a user with this email exists
+    # Required for auto-provisioning; the new user's email. Never used to find
+    # or link an existing user: an email already taken is refused (409)
     email: Optional[EmailStr] = None
     # Snapshot of provider claims; stored on the identity, refreshed each exchange
     metadata: Optional[dict[str, Any]] = None
