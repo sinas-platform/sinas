@@ -29,8 +29,9 @@ import type { InputMode, MappingRow, OnItemError, Step, StepType, SuggestionGrou
 import {
   STEP_TYPES, deriveInputMode, duplicateRowKeys, duplicateStep, expressionSuggestions,
   expressionToInput, extraKeys, inputSchemaFields, isEmptyInput, isForEach, isPlainObject, inputToExpression,
-  inputToRows, literalTypeHint, moveStep, newStep, parseCount, readForEach, removeStep, replaceStep, rowsToInput,
-  setForEachOption, setStepKey, stashFate, stepSummary, toggleForEach, updateStep, validateSteps,
+  countFromText, inputToRows, isCountText, literalTypeHint, moveStep, newStep, readForEach, removeStep, replaceStep,
+  rowsToInput, setForEachOption, setStepKey, stashFate, stepOutputPath, stepSummary, toggleForEach, updateStep,
+  validateSteps,
 } from './model';
 import './steps-editor.css';
 
@@ -303,7 +304,7 @@ function availabilityHint(steps: Step[], index: number, inputSchema?: Record<str
   if (index === 0) {
     return `First step: no earlier step outputs yet. It can use fixed values, ${item}${input}, cursor and run.`;
   }
-  const prior = steps.slice(0, index).map((s) => `steps.${s.name}.output`);
+  const prior = steps.slice(0, index).map((s) => stepOutputPath(s.name));
   return `Can use fixed values, ${item}${input}, ${prior.join(', ')}, cursor and run.`;
 }
 
@@ -610,10 +611,9 @@ function ForEachEditor({
   inputSchema?: Record<string, unknown>;
 }) {
   const on = isForEach(step);
-  // Turning it off and on again brings back what was there. Cards sit at list
-  // positions, so the value is tied to the step's name, not to this card.
-  const last = useRef<{ step: string; value: unknown } | null>(null);
   const view = readForEach(step);
+  // An empty concurrency means the server default; maxItems is required.
+  const concurrencyInvalid = !!view.concurrency.trim() && !isCountText(view.concurrency);
   // The list is read before any item exists, so `item` isn't offered there.
   const listSuggestions = expressionSuggestions(steps, index, inputSchema, false);
   const set = (key: string, value: unknown) => onSteps(setForEachOption(steps, index, key, value));
@@ -627,11 +627,9 @@ function ForEachEditor({
             type="checkbox"
             checked={on}
             disabled={blocked}
-            onChange={(e) => {
-              if (!e.target.checked) last.current = { step: step.name, value: step.forEach };
-              const previous = last.current?.step === step.name ? last.current.value : undefined;
-              onSteps(toggleForEach(steps, index, e.target.checked, previous));
-            }}
+            // Turning it off and on again brings back what was there: the
+            // step itself remembers it (see toggleForEach).
+            onChange={(e) => onSteps(toggleForEach(steps, index, e.target.checked))}
           />
           <span className="pse-section-title">Run once per item</span>
         </label>
@@ -653,23 +651,24 @@ function ForEachEditor({
             />
           </Field>
           <div className="pse-foreach-options">
+            {/* Text, not type="number": a number input reports '' for an entry
+                it can't parse, which would read as "cleared". A wrong entry is
+                kept on the step and reported with the step's other issues. */}
             <Field label="Maximum items" hint="A longer list fails the step">
               <input
-                className={`pse-input pse-narrow${parseCount(view.maxItems) ? '' : ' pse-invalid'}`}
-                type="number"
-                min={1}
+                className={`pse-input pse-narrow${isCountText(view.maxItems) ? '' : ' pse-invalid'}`}
+                inputMode="numeric"
                 value={view.maxItems}
-                onChange={(e) => set('maxItems', parseCount(e.target.value))}
+                onChange={(e) => set('maxItems', countFromText(e.target.value))}
               />
             </Field>
             <Field label="Items at a time" hint="Empty uses the server default">
               <input
-                className="pse-input pse-narrow"
-                type="number"
-                min={1}
+                className={`pse-input pse-narrow${concurrencyInvalid ? ' pse-invalid' : ''}`}
+                inputMode="numeric"
                 value={view.concurrency}
                 placeholder="default"
-                onChange={(e) => set('concurrency', parseCount(e.target.value))}
+                onChange={(e) => set('concurrency', countFromText(e.target.value))}
               />
             </Field>
             <Field label="If an item fails">

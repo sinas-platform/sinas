@@ -162,7 +162,9 @@ export interface ForEachView {
  * (the backend reports it); a non-object reads as empty. */
 export function readForEach(step: Step): ForEachView {
   const fe = isPlainObject(step.forEach) ? step.forEach : {};
-  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? String(v) : '');
+  // A number shows as itself; text is an entry that isn't a whole number yet
+  // (see countFromText) and shows as typed so it can be corrected.
+  const num = (v: unknown) => (typeof v === 'number' ? String(v) : typeof v === 'string' ? v : '');
   return {
     items: typeof fe['items.$'] === 'string' ? fe['items.$'] : '',
     maxItems: num(fe.maxItems),
@@ -180,6 +182,21 @@ export function parseCount(text: string): number | undefined {
   return parseInt(trimmed, 10);
 }
 
+/** What a count field stores for its text: nothing for an empty field (the
+ * key is removed), the number for a whole number, and otherwise the text as
+ * typed. A half-typed or wrong entry (`1.5`, `-`) therefore never removes
+ * the key and falls back to a default; it stays on the step, where
+ * validation (here and on the server) refuses it until it's corrected. */
+export function countFromText(text: string): number | string | undefined {
+  if (!text.trim()) return undefined;
+  return parseCount(text) ?? text;
+}
+
+/** True when a count field's text is a whole number of at least 1. */
+export function isCountText(text: string): boolean {
+  return (parseCount(text) ?? 0) >= 1;
+}
+
 /** Set one forEach option, keeping every other key (and key order); an
  * undefined value removes the key. Defaults are written as absent:
  * `distinct: false` and `onItemError: 'fail'` remove the key. */
@@ -192,15 +209,33 @@ export function setForEachOption(steps: Step[], index: number, key: string, valu
   return setStepKey(steps, index, 'forEach', fe);
 }
 
-/** Turn per-item running on (restoring `previous`, e.g. what was there before
- * it was turned off) or off. A step with forEach can't keep a cursor, so
- * turning it on is refused while the step has one. */
-export function toggleForEach(steps: Step[], index: number, on: boolean, previous?: unknown): Step[] {
-  const step = steps[index];
-  if (!on) return setStepKey(steps, index, 'forEach', undefined);
+/** Where a turned-off forEach waits until it's turned back on. A symbol key
+ * on the step object itself: edits copy it along (object spread copies
+ * symbol keys), moves carry it with the step, it never reaches the saved
+ * JSON (JSON.stringify skips symbols), and it's gone once the step is
+ * deleted or replaced (type change, JSON edit) — so a step that later takes
+ * the same name or position never inherits it. */
+const FOREACH_OFF: unique symbol = Symbol('forEach turned off');
+
+type Remembering = Step & { [FOREACH_OFF]?: unknown };
+
+/** Turn per-item running off (the step remembers its forEach) or on
+ * (restoring what it remembers, else a starter). A step with forEach can't
+ * keep a cursor, so turning it on is refused while the step has one. */
+export function toggleForEach(steps: Step[], index: number, on: boolean): Step[] {
+  const step: Remembering = steps[index];
+  if (!on) {
+    if (step.forEach === undefined) return steps;
+    const next: Remembering = { ...step };
+    delete next.forEach;
+    next[FOREACH_OFF] = step.forEach;
+    return replaceStep(steps, index, next);
+  }
   if (!supportsForEach(step) || step.cursor) return steps;
-  const value = isPlainObject(previous) ? previous : { 'items.$': '', maxItems: DEFAULT_MAX_ITEMS };
-  // Placed before the input it applies to, as it's usually written.
+  const remembered = step[FOREACH_OFF];
+  const value = isPlainObject(remembered) ? remembered : { 'items.$': '', maxItems: DEFAULT_MAX_ITEMS };
+  // Placed before the input it applies to, as it's usually written. Only
+  // string keys are copied, so the remembered value is used up here.
   const keys = Object.keys(step).filter((k) => k !== 'forEach');
   const at = keys.findIndex((k) => k === 'input' || k === 'input.$');
   const next = {} as Step;
@@ -510,6 +545,13 @@ function fieldPath(root: string, name: string): string {
   return IDENT_RE.test(name) ? `${root}.${name}` : `${root}.${JSON.stringify(name)}`;
 }
 
+/** A JMESPath reference to a step's output. Step names may contain `-`,
+ * which a bare JMESPath identifier can't, so those are quoted:
+ * `steps."get-messages".output`. */
+export function stepOutputPath(name: string): string {
+  return `${fieldPath('steps', name)}.output`;
+}
+
 export interface SuggestionGroup {
   label: string;
   options: string[];
@@ -547,7 +589,7 @@ export function expressionSuggestions(
     groups.push({
       label: 'Earlier steps',
       options: prior.flatMap((s) => {
-        const out = `steps.${s.name}.output`;
+        const out = stepOutputPath(s.name);
         // A forEach step's output is a list of per-item results.
         if (isForEach(s)) return [out, ...(FOREACH_OUTPUT_FIELDS[s.type] ?? []).map((f) => `${out}[].${f}`)];
         return [out, ...(OUTPUT_FIELDS[s.type] ?? []).map((f) => `${out}.${f}`)];
