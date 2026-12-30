@@ -521,6 +521,42 @@ export function hasBrokenOverlays(checks: OverlayCheck[]): boolean {
   return checks.some((c) => c.status === 'broken');
 }
 
+/** What an install preview is for, as the operator entered it: the package
+ * (its pasted YAML or its repository), the install name, and the variable
+ * values (its own and those of the packages it installs first). */
+export interface InstallInputs {
+  source: unknown;
+  instance?: string;
+  variables?: Record<string, any>;
+  dependencyVariables?: Record<string, Record<string, any>>;
+}
+
+const canonical = (value: any): any =>
+  Array.isArray(value)
+    ? value.map(canonical)
+    : value && typeof value === 'object'
+      ? Object.keys(value).sort().map((k) => [k, canonical(value[k])])
+      : value;
+
+/** The inputs as one comparable key (key order doesn't count, a blank
+ * install name is none). */
+export function installInputsKey(inputs: InstallInputs): string {
+  return JSON.stringify([
+    canonical(inputs.source ?? null),
+    (inputs.instance ?? '').trim(),
+    canonical(inputs.variables ?? {}),
+    canonical(inputs.dependencyVariables ?? {}),
+  ]);
+}
+
+/** Whether the operator's opt-in to suspend broken adaptations still holds.
+ * `givenFor`: the installInputsKey of the inputs it was given for (null:
+ * not given). It covers exactly those inputs: another YAML, install name or
+ * value withdraws it, so the next preview asks again. */
+export function suspensionHolds(givenFor: string | null, inputs: InstallInputs): boolean {
+  return givenFor !== null && givenFor === installInputsKey(inputs);
+}
+
 /** How an overlay fares in an install, in plain words. `installed`: said
  * after the install (it suspended), else before (it would). */
 export function checkText(check: OverlayCheck, options: { installed?: boolean } = {}): string {

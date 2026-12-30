@@ -13,7 +13,14 @@ import {
 } from '../../lib/packageDependencies';
 import type { ApplyChange, DependencyBreak, DependencyPlanEntry, PackageSource } from '../../types';
 import { errorMessage } from './hooks';
-import { checkText, hasBrokenOverlays, overlayStatusInfo, previewOverlayChecks } from '../../lib/overlays';
+import {
+  checkText,
+  hasBrokenOverlays,
+  installInputsKey,
+  overlayStatusInfo,
+  previewOverlayChecks,
+  suspensionHolds,
+} from '../../lib/overlays';
 import { OverlayStatusBadge } from './AgentAdaptation';
 
 // Kinds a package never deletes on uninstall (deleted_with_package = False
@@ -89,8 +96,10 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
   const [dependencyValues, setDependencyValues] = useState<Record<string, Record<string, any>>>({});
   // Upgrade although installed packages requiring this one don't accept the version.
   const [allowBreaking, setAllowBreaking] = useState(false);
-  // Install although it breaks the org's adaptations (overlays): suspend them.
-  const [suspendBroken, setSuspendBroken] = useState(false);
+  // Install although it breaks the org's adaptations (overlays): suspend
+  // them. The opt-in is for the inputs it was given with (their
+  // installInputsKey); any other YAML, install name or value withdraws it.
+  const [suspendGivenFor, setSuspendGivenFor] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Any edit to what would be installed withdraws the consent: it was given
@@ -112,6 +121,11 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
     target.kind === 'repository'
       ? { repository: target.repository, package: target.package }
       : { source: yamlInput };
+
+  const inputs = () => ({
+    source: source(), instance: instanceName, variables: variableValues, dependencyVariables: dependencyValues,
+  });
+  const suspendBroken = suspensionHolds(suspendGivenFor, inputs());
 
   const previewMutation = useMutation({
     mutationFn: ({ variables, instance, adoptUnmanaged, dependencyVariables, allowBreakingDependents, suspendBrokenOverlays }: PreviewRequest) =>
@@ -207,7 +221,7 @@ export function InstallPackageModal({ target, onClose }: { target: InstallTarget
   };
   // Suspending broken adaptations changes the verdict too.
   const changeSuspendBroken = (suspend: boolean) => {
-    setSuspendBroken(suspend);
+    setSuspendGivenFor(suspend ? installInputsKey(inputs()) : null);
     runPreview({ suspendBrokenOverlays: suspend });
   };
 

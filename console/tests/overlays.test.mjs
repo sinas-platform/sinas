@@ -234,3 +234,36 @@ test('a field the package locked later: found, and removable on its own', () => 
   }
   assert.equal(m.clearField(draft, 'nope'), draft);
 });
+
+test('the opt-in to suspend broken adaptations holds only for the inputs it was given with', () => {
+  const inputs = {
+    source: { source: 'package:\n  name: support\n' },
+    instance: 'support',
+    variables: { REGION: 'eu', TOKEN: 's3cret' },
+    dependencyVariables: { github: { GITHUB_TOKEN: 't' } },
+  };
+  const given = m.installInputsKey(inputs);
+  assert.equal(m.suspensionHolds(null, inputs), false);
+  assert.equal(m.suspensionHolds(given, inputs), true);
+  // The same inputs: key order and the install name's spacing don't count.
+  assert.equal(m.suspensionHolds(given, {
+    dependencyVariables: { github: { GITHUB_TOKEN: 't' } },
+    variables: { TOKEN: 's3cret', REGION: 'eu' },
+    instance: ' support ',
+    source: { source: 'package:\n  name: support\n' },
+  }), true);
+  // Any other input withdraws it.
+  for (const changed of [
+    { ...inputs, source: { source: 'package:\n  name: support\n  version: 2.0.0\n' } },
+    { ...inputs, source: { repository: 'acme', package: 'support' } },
+    { ...inputs, instance: 'support-eu' },
+    { ...inputs, instance: '' },
+    { ...inputs, variables: { REGION: 'us', TOKEN: 's3cret' } },
+    { ...inputs, variables: { REGION: 'eu' } },
+    { ...inputs, variables: { REGION: 'eu', TOKEN: 's3cret', EXTRA: '' } },
+    { ...inputs, dependencyVariables: { github: { GITHUB_TOKEN: 'other' } } },
+    { ...inputs, dependencyVariables: {} },
+  ]) {
+    assert.equal(m.suspensionHolds(given, changed), false, JSON.stringify(changed));
+  }
+});
