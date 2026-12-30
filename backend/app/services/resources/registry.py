@@ -29,6 +29,7 @@ def _applier_classes() -> list[type[ResourceApplier]]:
     from app.services.resources.stores import StoreApplier
     from app.services.resources.templates import TemplateApplier
     from app.services.resources.webhooks import WebhookApplier
+    from app.services.resources.overlays import OverlayApplier
 
     return [
         RoleApplier, SecretApplier, IdentityProviderApplier, PackageRepositoryApplier, LLMProviderApplier, DatabaseConnectionApplier, DependencyApplier,
@@ -36,6 +37,9 @@ def _applier_classes() -> list[type[ResourceApplier]]:
         CollectionApplier, StoreApplier, ManifestApplier, PipelineApplier, ComponentApplier, AgentApplier,
         WebhookApplier, ScheduleApplier,
         DatabaseTriggerApplier,
+        # Last: an overlay re-derives a package's resource, after everything
+        # the adapted resource may refer to.
+        OverlayApplier,
     ]
 
 

@@ -52,7 +52,12 @@ logger = logging.getLogger(__name__)
 # Roles are deliberately NOT here: a package may DEFINE roles (its own
 # least-privilege permission surface) but never BIND them — assignment to
 # users stays an operator act, and emailDomain (auto-membership) is rejected.
-PACKAGE_SKIP_TYPES = {"users", "llmProviders", "databaseConnections", "packageRepositories", "identityProviders"}
+# Overlays are never part of a package: they are the org's layer over one;
+# a package declaring any is refused at parse time.
+PACKAGE_SKIP_TYPES = {
+    "users", "llmProviders", "databaseConnections", "packageRepositories", "identityProviders",
+    "overlays",
+}
 
 # Permission keys shaped sinas.<resource>/<namespace>/... — anything else
 # (non-namespaced or non-sinas keys) counts as broad for package roles.
@@ -527,6 +532,7 @@ class PackageService:
             prune_missing=True,
             adopt_unmanaged=adopt_unmanaged,
             cause=f"package:{pkg_name}@{config.package.version}",
+            package_name=declared_name,
         )
 
         result = await apply_service.apply_config(config, dry_run=False)
@@ -787,6 +793,7 @@ class PackageService:
             },
             adopt_unmanaged=adopt_unmanaged,
             extra_pending_references=extra_pending,
+            package_name=config.package.name,
         )
 
         result = await apply_service.apply_config(config, dry_run=True)

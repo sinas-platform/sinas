@@ -101,6 +101,13 @@ class ConfigParser:
             return None, validation
 
         # Add warnings for SinasPackage with environment-specific resources
+        if config.kind == "SinasPackage" and config.spec.overlays:
+            # An overlay is the org's layer over a package, never a package's.
+            validation.errors.append(
+                ConfigValidationError(
+                    "spec.overlays", "A package can't ship overlays: they are the organization's"
+                )
+            )
         if config.kind == "SinasPackage":
             if config.spec.users:
                 validation.warnings.append(

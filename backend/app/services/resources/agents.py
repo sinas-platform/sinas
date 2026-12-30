@@ -226,6 +226,27 @@ class AgentApplier(ResourceApplier[AgentSpec]):
                 ctx, self, other, "update", state, diff_specs(self.history_spec(before), state)
             )
 
+    async def layered(self, spec: AgentSpec, ctx: ApplyContext) -> AgentSpec:
+        """The package's agent with the org's overlay layered on: the one
+        that targets this install and key and binds to this package, unless
+        it is suspended. A locked field or an invalid result refuses the
+        write (OverlayRefused), naming the overlay."""
+        from app.services.resources.agent_overlay import layer_agent
+        from app.services.resources.base import package_install_of
+        from app.services.resources.overlays import overlay_for
+        from app.schemas.spec.overlay import locked_fields
+
+        install = package_install_of(ctx.managed_by)
+        if install is None:
+            return spec
+        layer = await overlay_for(ctx, self.kind, install, spec.key)
+        if layer is None or not layer.binds(ctx.package_name or install) or layer.suspended:
+            return spec
+        return layer_agent(
+            spec, layer.operations, locked_fields(ctx.adaptable.get((self.kind, spec.key))),
+            label=f"Overlay '{layer.key}'",
+        )
+
     async def check_references(self, spec: AgentSpec, ctx: ApplyContext) -> None:
         # A preview accepts a provider the same config declares.
         if spec.llm_provider_name and not ctx.declared("llmProviders", spec.llm_provider_name):

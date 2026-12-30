@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Optional, Union
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class EnabledSkillConfig(BaseModel):
@@ -76,7 +76,20 @@ class AgentHooks(BaseModel):
     on_assistant_message: list[HookConfig] = Field(default_factory=list)
 
 
+def _refuse_adaptable(data: Any) -> Any:
+    """`adaptable` is the package author's say, never a REST field:
+    refused rather than silently ignored."""
+    if isinstance(data, dict) and "adaptable" in data:
+        raise ValueError("adaptable is only for resources a package ships")
+    return data
+
+
 class AgentCreate(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _no_adaptable(cls, data: Any) -> Any:
+        return _refuse_adaptable(data)
+
     namespace: str = Field(
         default="default", min_length=1, max_length=255, pattern=r"^[a-zA-Z][a-zA-Z0-9_-]*$"
     )
@@ -176,6 +189,11 @@ class AgentCreate(BaseModel):
 
 
 class AgentUpdate(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _no_adaptable(cls, data: Any) -> Any:
+        return _refuse_adaptable(data)
+
     namespace: Optional[str] = Field(
         None, min_length=1, max_length=255, pattern=r"^[a-zA-Z][a-zA-Z0-9_-]*$"
     )
