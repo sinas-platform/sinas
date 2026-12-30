@@ -327,26 +327,6 @@ export function APIKeys() {
             </div>
 
             <form onSubmit={handleCreate} className="p-6 space-y-6">
-              {deployersRole && !formData.role_ids?.includes(deployersRole.id) && (
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-line-soft bg-surface-0 px-4 py-3">
-                  <p className="text-sm text-gray-300">
-                    For CI/CD (deploying config and packages with the Sinas CLI)?
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setFormData({
-                        ...formData,
-                        name: formData.name || 'ci-deploy',
-                        role_ids: [...(formData.role_ids ?? []), deployersRole.id],
-                      })
-                    }
-                    className="btn-secondary text-sm whitespace-nowrap"
-                  >
-                    Make a deploy key
-                  </button>
-                </div>
-              )}
               {deployersRole && formData.role_ids?.includes(deployersRole.id) && (
                 <div className="rounded-lg border border-yellow-700/40 bg-yellow-900/20 px-4 py-3 text-sm text-yellow-300">
                   A deploy key can apply config, which is admin-level: a config can create roles
@@ -453,7 +433,7 @@ export function APIKeys() {
         <>
           <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50" onClick={() => setCreatedKey(null)} />
           <div className="fixed inset-0 flex items-center justify-center z-50 p-4 pointer-events-none">
-            <div className="bg-surface-1 rounded-lg max-w-lg w-full p-6 pointer-events-auto">
+            <div className="bg-surface-1 rounded-lg max-w-xl w-full p-6 pointer-events-auto">
             <div className="text-center mb-6">
               <div className="inline-flex items-center justify-center w-12 h-12 bg-green-900/30 rounded-full mb-4">
                 <Check className="w-6 h-6 text-green-600" />
@@ -467,7 +447,7 @@ export function APIKeys() {
             <div className="bg-surface-0 rounded-lg p-4 mb-6">
               <label className="block text-xs font-medium text-gray-300 mb-2">Your API Key</label>
               <div className="flex items-center gap-2">
-                <code className="flex-1 px-3 py-2 bg-surface-1 border border-line rounded text-sm font-mono break-all">
+                <code className="flex-1 min-w-0 px-3 py-2 bg-surface-1 border border-line rounded text-sm font-mono whitespace-nowrap overflow-x-auto select-all">
                   {createdKey.key}
                 </code>
                 <button
