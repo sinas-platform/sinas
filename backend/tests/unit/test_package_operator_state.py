@@ -102,3 +102,86 @@ async def test_any_other_change_by_hand_still_detaches_it(db: AsyncSession, admi
     await _by_hand(db, admin_user, await _pipeline(db, ns), is_active=True, description="Fixed by hand")
     row = await _pipeline(db, ns)
     assert row.managed_by is None
+
+
+SCHEDULED_YAML = """
+apiVersion: sinas.co/v1
+kind: SinasPackage
+package:
+  name: {pkg}
+  version: "{version}"
+spec:
+  functions:
+    - namespace: {ns}
+      name: fetch
+      code: "def main(input): return input"
+{approval}
+  pipelines:
+    - namespace: {ns}
+      name: poll
+      steps:
+        - name: fetch
+          type: function
+          function: {ns}/fetch
+  schedules:
+    - name: {ns}-poll
+      scheduleType: pipeline
+      pipelineName: {ns}/poll
+      cronExpression: "* * * * *"
+      description: {description}
+"""
+
+
+def _scheduled(pkg, ns, version="1.0.0", description="Every minute", approval=""):
+    return SCHEDULED_YAML.format(pkg=pkg, ns=ns, version=version, description=description, approval=approval)
+
+
+async def _schedule(db: AsyncSession, ns: str):
+    from app.models.schedule import ScheduledJob
+
+    return (
+        await db.execute(
+            select(ScheduledJob).where(ScheduledJob.name == f"{ns}-poll").execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+
+
+async def test_pausing_a_package_schedule_by_hand_keeps_it_and_an_upgrade_leaves_it_paused(
+    db: AsyncSession, admin_user: User
+):
+    from app.services.resources.schedules import ScheduleApplier
+
+    pkg, ns = _names()
+    await PackageService(db).install(_scheduled(pkg, ns), str(admin_user.id))
+    row = await _schedule(db, ns)
+    assert row.is_active is True and row.managed_by == f"pkg:{pkg}"
+
+    applier = ScheduleApplier()
+    ctx = ApplyContext(db=db, origin="api", actor_user_id=str(admin_user.id), owner_user_id=str(admin_user.id))
+    await applier.apply(applier.spec_from_row(row).model_copy(update={"is_active": False}), ctx, existing=row)
+    await db.flush()
+    row = await _schedule(db, ns)
+    assert row.is_active is False and row.managed_by == f"pkg:{pkg}"
+
+    await PackageService(db).install(_scheduled(pkg, ns, "1.0.1", "Every minute, improved"), str(admin_user.id))
+    row = await _schedule(db, ns)
+    assert row.description == "Every minute, improved"
+    assert row.is_active is False
+
+
+async def test_an_upgrade_still_applies_fields_that_are_not_the_switch(db: AsyncSession, admin_user: User):
+    """keep_unless_declared isn't frozen for packages: an upgrade that adds requiresApproval applies it."""
+    from app.models.function import Function
+
+    pkg, ns = _names()
+    await PackageService(db).install(_scheduled(pkg, ns), str(admin_user.id))
+    await PackageService(db).install(
+        _scheduled(pkg, ns, "1.0.1", approval="      requiresApproval: true"), str(admin_user.id)
+    )
+    fn = (
+        await db.execute(
+            select(Function).where(Function.namespace == ns, Function.name == "fetch")
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    assert fn.requires_approval is True
