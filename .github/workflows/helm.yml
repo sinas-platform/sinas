@@ -258,6 +258,40 @@ jobs:
             --set fileStorage.storageClass=fast --set fileStorage.accessMode=ReadWriteOncePod \
             | grep -A1 'accessModes:' | grep -q -- '- ReadWriteOncePod'
 
+      - name: helm template (startup config, extra volumes)
+        # config: renders a ConfigMap applied at startup by the scheduler
+        # (the backend under allInOne), which alone mounts it and gets
+        # CONFIG_FILE + AUTO_APPLY_CONFIG; extraVolumes reach every Sinas pod.
+        run: |
+          pip install --quiet pyyaml
+          B=(--set domain=ci.example.com
+            --set secrets.secretKey=ci --set secrets.encryptionKey=ci
+            --set postgres.password=ci --set clickhouse.password=ci --set fileStorage.allowEphemeral=true)
+          C=.github/scripts/check_chart_renders.py
+          V=(--set-json 'config={"apiVersion":"sinas.co/v1","kind":"SinasConfig","metadata":{"name":"platform"},"spec":{"secrets":[{"name":"GOOGLE_CLIENT_SECRET","valueFromEnv":"GOOGLE_CLIENT_SECRET"}]}}'
+            --set-json 'extraEnv=[{"name":"GOOGLE_CLIENT_SECRET","valueFrom":{"secretKeyRef":{"name":"google-oauth","key":"client-secret"}}}]'
+            --set-json 'extraVolumes=[{"name":"corp-ca","configMap":{"name":"corp-ca"}}]'
+            --set-json 'extraVolumeMounts=[{"name":"corp-ca","mountPath":"/etc/ssl/corp","readOnly":true}]')
+          helm lint charts/sinas "${B[@]}" "${V[@]}"
+          helm template ci charts/sinas "${B[@]}" > /tmp/cfg-control.yaml
+          helm template ci charts/sinas -f charts/sinas/values-lite.yaml "${B[@]}" > /tmp/cfg-lite-control.yaml
+          helm template ci charts/sinas "${B[@]}" "${V[@]}" > /tmp/cfg.yaml
+          helm template ci charts/sinas -f charts/sinas/values-lite.yaml "${B[@]}" "${V[@]}" > /tmp/cfg-lite.yaml
+          python $C config-file /tmp/cfg.yaml /tmp/cfg-control.yaml
+          python $C config-file /tmp/cfg-lite.yaml /tmp/cfg-lite-control.yaml
+          python $C extra-volumes /tmp/cfg.yaml /tmp/cfg-control.yaml
+          python $C extra-volumes /tmp/cfg-lite.yaml /tmp/cfg-lite-control.yaml
+          # an extraEnv CONFIG_FILE / AUTO_APPLY_CONFIG wins: once per Sinas
+          # container (7 in the split profile), never twice in the scheduler
+          helm template ci charts/sinas "${B[@]}" "${V[@]}" \
+            --set-json 'extraEnv=[{"name":"CONFIG_FILE","value":"/custom.yaml"},{"name":"AUTO_APPLY_CONFIG","value":"false"}]' \
+            > /tmp/cfg-own.yaml
+          test "$(grep -c -- '- name: CONFIG_FILE$' /tmp/cfg-own.yaml)" -eq 7
+          test "$(grep -A1 -- '- name: AUTO_APPLY_CONFIG$' /tmp/cfg-own.yaml | grep -c '"true"')" -eq 0
+          # a YAML string works as well as a map
+          helm template ci charts/sinas "${B[@]}" \
+            --set-string 'config=kind: SinasConfig' | grep -q 'checksum/sinas-config'
+
       - name: helm template (app secrets from an existing Secret)
         run: |
           pip install --quiet pyyaml

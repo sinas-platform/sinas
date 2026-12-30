@@ -313,6 +313,8 @@ To enable request logging later, run a ClickHouse server, set `CLICKHOUSE_HOST` 
 | `CONFIG_FILE` | _(none)_ | Path to YAML config file |
 | `AUTO_APPLY_CONFIG` | `false` | Apply config file on startup |
 
+The startup apply is the one that may fill a secret from an environment variable (`valueFromEnv`), never one of the variables on this page. See [Values from the environment](/build-resources/secrets#values-from-the-environment-valuefromenv).
+
 The simplest useful setup requires the required variables plus a configured LLM provider. Everything else (functions, skills, state, etc.) is optional and can be added incrementally.
 
 ---

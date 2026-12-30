@@ -532,7 +532,22 @@ class SecretConfig(ConfigModel):
 
     name: str
     value: Optional[str] = None  # Omit to skip value update on re-apply
+    # The value from this environment variable of the backend process, read
+    # when the startup apply (CONFIG_FILE + AUTO_APPLY_CONFIG) runs; every
+    # other apply refuses it. Never one of Sinas's own settings. See
+    # app/core/secret_env.py.
+    valueFromEnv: Optional[str] = None
     description: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _one_value_source(self) -> "SecretConfig":
+        if self.valueFromEnv is not None:
+            if self.value is not None:
+                raise ValueError("set either value or valueFromEnv, not both")
+            from app.core.secret_env import check_env_name
+
+            check_env_name(self.valueFromEnv)
+        return self
 
 
 class ConnectorOperationConfig(ConfigModel):

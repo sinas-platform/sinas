@@ -1,0 +1,14 @@
+{{- if include "sinas.configOn" . }}
+## Declarative config (`config:`), applied at startup by the {{ include "sinas.configWorkload" . }}
+## (CONFIG_FILE + AUTO_APPLY_CONFIG). Holds no secret values: secrets use
+## valueFromEnv, filled from extraEnv.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-sinas-config
+  labels:
+    {{- include "sinas.labels" . | nindent 4 }}
+data:
+  {{ include "sinas.configFileName" . }}: |
+    {{- include "sinas.configContent" . | nindent 4 }}
+{{- end }}

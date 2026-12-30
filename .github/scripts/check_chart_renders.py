@@ -279,6 +279,58 @@ def probe_overrides(docs: list[dict]) -> None:
             assert f"-lt {HEARTBEAT_MAX_AGE_OVERRIDE} ]" in cmd, (name, kind, cmd)
 
 
+def config_file(docs: list[dict]) -> None:
+    """config: set — a ConfigMap holds the document; only the workload that
+    runs the startup apply (scheduler; backend under allInOne) mounts it and
+    gets CONFIG_FILE + AUTO_APPLY_CONFIG once each, with a checksum
+    annotation so a changed document rolls it."""
+    cms = by_kind(docs, "ConfigMap")
+    found = [d for n, d in cms.items() if n.endswith("-sinas-config")]
+    assert len(found) == 1, sorted(cms)
+    cm = found[0]
+    document = yaml.safe_load(cm["data"]["sinas-config.yaml"])
+    assert document["kind"] == "SinasConfig", document
+    specs = pod_specs(docs)
+    target = "scheduler" if "scheduler" in specs else "backend"
+    for workload, spec, c in sinas_containers(docs):
+        names = [e["name"] for e in c.get("env", [])]
+        assert len(names) == len(set(names)), (workload, sorted(n for n in names if names.count(n) > 1))
+        mounts = {m["name"]: m for m in c.get("volumeMounts", [])}
+        volumes = {v["name"]: v for v in spec.get("volumes", [])}
+        annotations = (docs_by_name(docs)[workload]["spec"]["template"]["metadata"].get("annotations") or {})
+        if workload == target:
+            env = env_of(c)
+            assert env["CONFIG_FILE"]["value"] == "/etc/sinas/config/sinas-config.yaml", env["CONFIG_FILE"]
+            assert env["AUTO_APPLY_CONFIG"]["value"] == "true", env["AUTO_APPLY_CONFIG"]
+            assert mounts["sinas-config"]["mountPath"] == "/etc/sinas/config", mounts
+            assert volumes["sinas-config"]["configMap"]["name"] == cm["metadata"]["name"], volumes
+            assert len(annotations.get("checksum/sinas-config", "")) == 64, annotations
+        else:
+            assert "CONFIG_FILE" not in names and "AUTO_APPLY_CONFIG" not in names, workload
+            assert "sinas-config" not in mounts and "sinas-config" not in volumes, workload
+            assert "checksum/sinas-config" not in annotations, workload
+
+
+def docs_by_name(docs: list[dict]) -> dict[str, dict]:
+    return {d["metadata"]["name"]: d for d in docs if d["kind"] in ("Deployment", "StatefulSet")}
+
+
+def extra_volumes(docs: list[dict]) -> None:
+    """extraVolumes / extraVolumeMounts (a `corp-ca` ConfigMap at
+    /etc/ssl/corp) reach every Sinas workload, and nothing else."""
+    found = sinas_containers(docs)
+    assert found
+    for workload, spec, c in found:
+        mounts = {m["name"]: m for m in c.get("volumeMounts", [])}
+        volumes = {v["name"]: v for v in spec.get("volumes", [])}
+        assert mounts["corp-ca"]["mountPath"] == "/etc/ssl/corp", (workload, mounts)
+        assert volumes["corp-ca"]["configMap"]["name"] == "corp-ca", (workload, volumes)
+    sinas = {w for w, _, _ in found}
+    for name, spec in pod_specs(docs).items():
+        if name not in sinas:
+            assert all(v["name"] != "corp-ca" for v in spec.get("volumes", [])), name
+
+
 CHECKS: dict[str, Callable[[list[dict]], None]] = {
     "existing-secret": existing_secret,
     "code-execution-off": code_execution_off,
@@ -288,6 +340,8 @@ CHECKS: dict[str, Callable[[list[dict]], None]] = {
     "clickhouse-off": clickhouse_off,
     "probes": probes,
     "probe-overrides": probe_overrides,
+    "config-file": config_file,
+    "extra-volumes": extra_volumes,
 }
 
 

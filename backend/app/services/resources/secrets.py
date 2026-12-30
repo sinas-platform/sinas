@@ -16,6 +16,7 @@ from typing import Any, Optional
 from sqlalchemy import select
 
 from app.core.encryption import encryption_service
+from app.core.secret_env import ValueFromEnvError, resolve_value_from_env
 from app.core.secret_refs import SECRET_NAME_PATTERN
 from app.models.secret import Secret
 from app.schemas.spec.secret import SecretSpec
@@ -51,6 +52,26 @@ class SecretApplier(ResourceApplier[SecretSpec]):
 
     def config_key(self, item: Any) -> str:
         return item.name
+
+    def declared_from_config(self, declared: dict[str, Any], ctx: ApplyContext) -> dict[str, Any]:
+        """`valueFromEnv` becomes the value, read from this process's
+        environment: on the startup apply only. From here on it is a value
+        like any other (redacted in changes and history, never exported),
+        so an unchanged variable leaves the secret unchanged."""
+        env_name = declared.get("valueFromEnv")
+        if env_name is None:
+            return declared
+        if not ctx.allow_value_from_env:
+            raise ApplierError(
+                f"Secret '{declared.get('name')}': valueFromEnv is only read by the startup "
+                "apply (CONFIG_FILE with AUTO_APPLY_CONFIG)."
+            )
+        rest = {k: v for k, v in declared.items() if k != "valueFromEnv"}
+        try:
+            value = resolve_value_from_env(str(declared.get("name")), env_name)
+        except ValueFromEnvError as e:
+            raise ApplierError(str(e)) from None
+        return {**rest, "value": value}
 
     async def find(self, ctx: ApplyContext, key: str) -> Secret | None:
         # Shared only: a private secret of the same name is another user's.

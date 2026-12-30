@@ -42,8 +42,12 @@ class ConfigApplyService:
         supplied_secrets: Optional[set[str]] = None,
         adopt_unmanaged: bool = False,
         extra_pending_references: Optional[dict[str, dict[str, bool]]] = None,
+        allow_value_from_env: bool = False,
     ):
         self.db = db
+        # The startup apply only (scheduler): a secret's valueFromEnv is
+        # read from this process's environment. Off, it is refused.
+        self.allow_value_from_env = allow_value_from_env
         # Previews only: what other packages in the same dependency plan
         # declare, by kind ({"connectors": {"gmail/api": True}}). Their dry
         # runs create nothing, so a reference to one of their resources can
@@ -441,6 +445,7 @@ class ConfigApplyService:
             effects=self.effects,
             pending_references=self._pending_references,
             adopt_unmanaged=self.adopt_unmanaged,
+            allow_value_from_env=self.allow_value_from_env,
         )
 
     async def _apply_kind(self, applier, items: list, dry_run: bool) -> None:
@@ -448,7 +453,7 @@ class ConfigApplyService:
         for item in items:
             key = applier.config_key(item)
             try:
-                declared = item.model_dump(exclude_none=True)
+                declared = applier.declared_from_config(item.model_dump(exclude_none=True), ctx)
                 spec = applier.spec_model.model_validate(declared)
                 keep = {
                     field for field in applier.keep_unless_declared

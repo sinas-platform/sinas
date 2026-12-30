@@ -47,7 +47,7 @@ All sections are optional — include only what you need.
 - **Unknown fields are rejected** — Every key must be a field Sinas knows, at every level (`metadata`, `package`, each resource and its nested blocks such as a connector's `auth`). A misspelt or wrongly cased key fails validation instead of being silently ignored, with an error naming the resource and the key, and the field it probably meant: `spec.agents[0].output_schema: agent 'support/triage': unknown field 'output_schema' (did you mean 'outputSchema'?)`. Fields are camelCase. This applies to validate, apply (also with `force`), package preview and install, and auto-apply on startup, where the errors are logged and the boot stops, as for any invalid config. Free-form values (JSON schemas, `config`, `labels`, a pipeline's `steps`, an agent's `hooks`) are not checked key by key. Two fields older versions exported are dropped with a warning instead, so a 0.3 or 0.4 export still applies: a user's `lastLoginAt` (runtime state) and a component's `cssOverrides` (removed in 0.5.0; move the CSS into `sourceCode` as a `<style>` block).
 - **Reference validation** — Cross-references (e.g. an agent's functions, a schedule's target) must exist, or be declared in the same config.
 - **Change history** — Changes to every resource kind except users, from any channel, are recorded and can be restored (Admin → Change History, or `GET /api/v1/config/history`).
-- **Sensitive values** — Don't put credentials in config files. Declare them as [Secrets](/build-resources/secrets) and reference them by name (e.g. a connector's `auth.secret`); values are stored encrypted and resolved at runtime.
+- **Sensitive values** — Don't put credentials in config files. Declare them as [Secrets](/build-resources/secrets) and reference them by name (e.g. a connector's `auth.secret`); values are stored encrypted and resolved at runtime. A config applied at startup can fill a secret from an environment variable with `valueFromEnv` (see **Auto-apply on startup** below).
 - **Dry run** — Set `dryRun: true` to preview changes without applying.
 
 **Endpoints (admin only):**
@@ -65,6 +65,19 @@ GET    /api/v1/config/export         # Export current configuration as YAML
 CONFIG_FILE=config/production.yaml
 AUTO_APPLY_CONFIG=true
 ```
+
+The scheduler applies the file once each time it starts (in the all-in-one profile, the one Sinas process does). An invalid config, or one that fails to apply, is logged and stops the boot: the scheduler exits, or in the all-in-one profile Sinas exits before it serves a request. It never runs without its config. Applying an unchanged file again changes nothing. On Kubernetes, the chart's `config:` value does this for you ([Startup config](/getting-started/kubernetes#startup-config)).
+
+This apply is the only one that reads a secret's `valueFromEnv`, so a deployment can declare what needs a credential (an [identity provider](/admin/sso#as-code-with-no-secret-in-the-file), a connector) with no value in the file:
+
+```yaml
+spec:
+  secrets:
+    - name: GOOGLE_CLIENT_SECRET
+      valueFromEnv: GOOGLE_CLIENT_SECRET   # the variable, set in the backend's environment
+```
+
+An apply through the API, the console or the CLI refuses a config with `valueFromEnv`, and no apply ever reads one of Sinas's own settings. See [Values from the environment](/build-resources/secrets#values-from-the-environment-valuefromenv).
 
 **Apply via API:**
 

@@ -1209,3 +1209,91 @@ readiness:
     medium: Memory
     sizeLimit: 1Mi
 {{- end }}
+
+{{/*
+──── Declarative config (`config:`) ────────────────────────────────────
+A SinasConfig document (a map, or a YAML string) rendered to a ConfigMap and
+applied at startup by whichever process runs the scheduler's startup: the
+scheduler Deployment in the split profile, the backend (all-in-one) under
+allInOne. That pod mounts it and gets CONFIG_FILE + AUTO_APPLY_CONFIG, each
+left to extraEnv when extraEnv sets it itself (no duplicate entries). Secret
+values never go in it: declare `valueFromEnv` on the secret and put the
+variable in extraEnv (valueFrom.secretKeyRef) — the startup apply is the
+one apply that reads it.
+*/}}
+{{- define "sinas.configOn" -}}
+{{- if .Values.config }}true{{- end }}
+{{- end }}
+
+{{- define "sinas.configDir" -}}/etc/sinas/config{{- end }}
+{{- define "sinas.configFileName" -}}sinas-config.yaml{{- end }}
+
+{{/* The document as rendered into the ConfigMap. */}}
+{{- define "sinas.configContent" -}}
+{{- if kindIs "string" .Values.config }}
+{{- .Values.config }}
+{{- else }}
+{{- toYaml .Values.config }}
+{{- end }}
+{{- end }}
+
+{{/* "backend" or "scheduler": the workload that runs the startup apply. */}}
+{{- define "sinas.configWorkload" -}}
+{{- ternary "backend" "scheduler" (.Values.allInOne | default false) }}
+{{- end }}
+
+{{/* Call with (dict "root" . "workload" "<name>"): renders only on the
+     workload that runs the startup apply. */}}
+{{- define "sinas.configEnv" -}}
+{{- if and (include "sinas.configOn" .root) (eq .workload (include "sinas.configWorkload" .root)) }}
+{{- $extraNames := list }}
+{{- range (.root.Values.extraEnv | default list) }}{{- $extraNames = append $extraNames .name }}{{- end }}
+{{- if not (has "CONFIG_FILE" $extraNames) }}
+- name: CONFIG_FILE
+  value: {{ printf "%s/%s" (include "sinas.configDir" .root) (include "sinas.configFileName" .root) | quote }}
+{{- end }}
+{{- if not (has "AUTO_APPLY_CONFIG" $extraNames) }}
+- name: AUTO_APPLY_CONFIG
+  value: "true"
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "sinas.configMount" -}}
+{{- if and (include "sinas.configOn" .root) (eq .workload (include "sinas.configWorkload" .root)) }}
+- name: sinas-config
+  mountPath: {{ include "sinas.configDir" .root }}
+  readOnly: true
+{{- end }}
+{{- end }}
+
+{{- define "sinas.configVolume" -}}
+{{- if and (include "sinas.configOn" .root) (eq .workload (include "sinas.configWorkload" .root)) }}
+- name: sinas-config
+  configMap:
+    name: {{ .root.Release.Name }}-sinas-config
+{{- end }}
+{{- end }}
+
+{{/* Pod annotations of that workload: a changed config rolls the pod, so
+     the new document is applied (the startup apply runs once per boot). */}}
+{{- define "sinas.configPodAnnotations" -}}
+{{- if and (include "sinas.configOn" .root) (eq .workload (include "sinas.configWorkload" .root)) }}
+annotations:
+  checksum/sinas-config: {{ include "sinas.configContent" .root | sha256sum }}
+{{- end }}
+{{- end }}
+
+{{/* extraVolumes / extraVolumeMounts: added to every Sinas backend pod
+     (backend, queue workers, scheduler, cdc-worker). */}}
+{{- define "sinas.extraVolumeMounts" -}}
+{{- with .Values.extraVolumeMounts }}
+{{ toYaml . }}
+{{- end }}
+{{- end }}
+
+{{- define "sinas.extraVolumes" -}}
+{{- with .Values.extraVolumes }}
+{{ toYaml . }}
+{{- end }}
+{{- end }}

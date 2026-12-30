@@ -41,6 +41,7 @@ spec:
             {{- include "sinas.heartbeatMount" . | nindent 12 }}
             {{- with (include "sinas.redisCaMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "sinas.postgresCaMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
+            {{- with (include "sinas.extraVolumeMounts" . | trim) }}{{ . | nindent 12 }}{{- end }}
           ## Heartbeat-file probes (no HTTP server here). Timings:
           ## workerProbes, overridden by this component's probes.
           {{- include "sinas.workerProbes" (dict "root" . "values" (.Values.queueWorker)) | nindent 10 }}
@@ -51,6 +52,7 @@ spec:
         {{- include "sinas.heartbeatVolume" . | nindent 8 }}
         {{- with (include "sinas.redisCaVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}
         {{- with (include "sinas.postgresCaVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}
+        {{- with (include "sinas.extraVolumes" . | trim) }}{{ . | nindent 8 }}{{- end }}
 ---
 ## queue-agent
 apiVersion: apps/v1
@@ -94,6 +96,7 @@ spec:
             {{- include "sinas.heartbeatMount" . | nindent 12 }}
             {{- with (include "sinas.redisCaMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "sinas.postgresCaMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
+            {{- with (include "sinas.extraVolumeMounts" . | trim) }}{{ . | nindent 12 }}{{- end }}
           ## Heartbeat-file probes (no HTTP server here). Timings:
           ## workerProbes, overridden by this component's probes.
           {{- include "sinas.workerProbes" (dict "root" . "values" (.Values.queueAgent)) | nindent 10 }}
@@ -104,6 +107,7 @@ spec:
         {{- include "sinas.heartbeatVolume" . | nindent 8 }}
         {{- with (include "sinas.redisCaVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}
         {{- with (include "sinas.postgresCaVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}
+        {{- with (include "sinas.extraVolumes" . | trim) }}{{ . | nindent 8 }}{{- end }}
 {{- if include "sinas.queueAgentSubOn" . }}
 {{- /* Guarded reads: `--reuse-values` from a release without the
        queueAgentSub block must still render (defaults = values.yaml). */}}
@@ -156,6 +160,7 @@ spec:
             {{- include "sinas.heartbeatMount" . | nindent 12 }}
             {{- with (include "sinas.redisCaMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "sinas.postgresCaMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
+            {{- with (include "sinas.extraVolumeMounts" . | trim) }}{{ . | nindent 12 }}{{- end }}
           ## Heartbeat-file probes (no HTTP server here). Timings:
           ## workerProbes, overridden by this component's probes.
           {{- include "sinas.workerProbes" (dict "root" . "values" $qs) | nindent 10 }}
@@ -166,6 +171,7 @@ spec:
         {{- include "sinas.heartbeatVolume" . | nindent 8 }}
         {{- with (include "sinas.redisCaVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}
         {{- with (include "sinas.postgresCaVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}
+        {{- with (include "sinas.extraVolumes" . | trim) }}{{ . | nindent 8 }}{{- end }}
 {{- end }}
 {{- /* Guarded reads, as for queue-agent-sub. */}}
 {{- $qp := .Values.queuePipeline | default dict }}
@@ -217,6 +223,7 @@ spec:
             {{- include "sinas.heartbeatMount" . | nindent 12 }}
             {{- with (include "sinas.redisCaMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "sinas.postgresCaMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
+            {{- with (include "sinas.extraVolumeMounts" . | trim) }}{{ . | nindent 12 }}{{- end }}
           ## Heartbeat-file probes (no HTTP server here). Timings:
           ## workerProbes, overridden by this component's probes.
           {{- include "sinas.workerProbes" (dict "root" . "values" $qp) | nindent 10 }}
@@ -227,6 +234,7 @@ spec:
         {{- include "sinas.heartbeatVolume" . | nindent 8 }}
         {{- with (include "sinas.redisCaVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}
         {{- with (include "sinas.postgresCaVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}
+        {{- with (include "sinas.extraVolumes" . | trim) }}{{ . | nindent 8 }}{{- end }}
 ---
 ## scheduler
 apiVersion: apps/v1
@@ -244,6 +252,7 @@ spec:
       app.kubernetes.io/component: scheduler
   template:
     metadata:
+      {{- with (include "sinas.configPodAnnotations" (dict "root" . "workload" "scheduler") | trim) }}{{ . | nindent 6 }}{{- end }}
       labels:
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: scheduler
@@ -263,6 +272,7 @@ spec:
           env:
             {{- include "sinas.backendEnv" . | nindent 12 }}
             {{- include "sinas.heartbeatEnv" (dict "root" . "values" (.Values.scheduler)) | nindent 12 }}
+            {{- with (include "sinas.configEnv" (dict "root" . "workload" "scheduler") | trim) }}{{ . | nindent 12 }}{{- end }}
             - name: SUPERADMIN_EMAIL
               value: {{ .Values.superadminEmail | quote }}
           volumeMounts:
@@ -270,6 +280,8 @@ spec:
             {{- include "sinas.heartbeatMount" . | nindent 12 }}
             {{- with (include "sinas.redisCaMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "sinas.postgresCaMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
+            {{- with (include "sinas.configMount" (dict "root" . "workload" "scheduler") | trim) }}{{ . | nindent 12 }}{{- end }}
+            {{- with (include "sinas.extraVolumeMounts" . | trim) }}{{ . | nindent 12 }}{{- end }}
           ## Heartbeat-file probes (no HTTP server here). Timings:
           ## workerProbes, overridden by this component's probes.
           {{- include "sinas.workerProbes" (dict "root" . "values" (.Values.scheduler)) | nindent 10 }}
@@ -280,6 +292,8 @@ spec:
         {{- include "sinas.heartbeatVolume" . | nindent 8 }}
         {{- with (include "sinas.redisCaVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}
         {{- with (include "sinas.postgresCaVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}
+        {{- with (include "sinas.configVolume" (dict "root" . "workload" "scheduler") | trim) }}{{ . | nindent 8 }}{{- end }}
+        {{- with (include "sinas.extraVolumes" . | trim) }}{{ . | nindent 8 }}{{- end }}
 ---
 ## cdc-worker
 apiVersion: apps/v1
@@ -320,6 +334,7 @@ spec:
             {{- include "sinas.heartbeatMount" . | nindent 12 }}
             {{- with (include "sinas.redisCaMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
             {{- with (include "sinas.postgresCaMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
+            {{- with (include "sinas.extraVolumeMounts" . | trim) }}{{ . | nindent 12 }}{{- end }}
           ## Heartbeat-file probes (no HTTP server here). Timings:
           ## workerProbes, overridden by cdcWorker.probes.
           {{- include "sinas.workerProbes" (dict "root" . "values" (.Values.cdcWorker)) | nindent 10 }}
@@ -329,4 +344,5 @@ spec:
         {{- include "sinas.heartbeatVolume" . | nindent 8 }}
         {{- with (include "sinas.redisCaVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}
         {{- with (include "sinas.postgresCaVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}
+        {{- with (include "sinas.extraVolumes" . | trim) }}{{ . | nindent 8 }}{{- end }}
 {{- end }}
