@@ -133,9 +133,12 @@ spec:
 # The backend's environment (on Kubernetes: extraEnv with secretKeyRef)
 CONFIG_FILE=/etc/sinas/config/sinas-config.yaml
 AUTO_APPLY_CONFIG=true
+SUPERADMIN_EMAIL=admin@example.com   # Helm: superadminEmail; not a user the file declares
 OPENAI_API_KEY=...
 SSO_CLIENT_SECRET=...
 ```
+
+What a startup apply creates is owned by the first admin, so a fresh database needs one before the first apply: set `SUPERADMIN_EMAIL` (Helm: `superadminEmail`), and the backend creates that admin at startup. Use an address the file doesn't declare under `users` (config manages only users it created). Without any user, the apply fails with "No users found" and the boot stops; on the very first start in the split profile the scheduler may stop once if it runs before the backend has created the admin, and succeeds on its restart.
 
 Each boot applies it again: unchanged values change nothing, and a rotated `OPENAI_API_KEY` or `SSO_CLIENT_SECRET` is applied as an update on the next start. A provider, role or identity provider someone already made by hand under the same name is taken over by the file; a user is not (config manages only the users it created, so an existing user of that email is left as it is, with a warning). On Kubernetes, put the document in the chart's `config:` value, or in a Secret with `config.existingSecret` ([Startup config](/getting-started/kubernetes#startup-config)).
 
