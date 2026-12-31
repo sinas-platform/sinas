@@ -778,6 +778,24 @@ async def active_providers(db: AsyncSession) -> list[IdentityProvider]:
     )
 
 
+async def provider_for_id_token(db: AsyncSession, id_token: str) -> Optional[IdentityProvider]:
+    """The active provider an ID token was issued for: its issuer and one of
+    its audiences (the provider's client_id). Read from the unverified token,
+    only to choose whose keys verify it; verify_id_token checks it all."""
+    try:
+        claims = jwt.get_unverified_claims(id_token)
+    except JWTError:
+        return None
+    issuer, aud = claims.get("iss"), claims.get("aud")
+    audiences = aud if isinstance(aud, list) else [aud]
+    if not isinstance(issuer, str):
+        return None
+    for provider in await active_providers(db):
+        if provider.issuer.rstrip("/") == issuer.rstrip("/") and provider.client_id in audiences:
+            return provider
+    return None
+
+
 async def enforcing_provider(db: AsyncSession, email: Optional[str]) -> Optional[IdentityProvider]:
     """The active provider this email's domain must sign in with, if any.
     Never for the superadmin: the operator can't be locked out."""

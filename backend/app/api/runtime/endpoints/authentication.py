@@ -275,6 +275,9 @@ async def token_exchange(
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
 
+    if exchange.id_token:
+        return await _exchange_id_token(db, exchange, context)
+
     provisioned = False
     # Only an identity already linked to a user resolves it. The asserted
     # email never selects an existing account: that would hand any holder of
@@ -352,6 +355,77 @@ async def token_exchange(
         expires_in=settings.access_token_expire_minutes * 60,
         user=user_resp,
         provisioned=provisioned,
+    )
+
+
+async def _exchange_id_token(
+    db: AsyncSession, exchange: TokenExchangeRequest, context: Optional[dict]
+) -> TokenExchangeResponse:
+    """The exchange with the caller's ID token: Sinas verifies it against the
+    identity provider it was issued for and signs the person in as that
+    provider's console sign-in would (sso.sign_in). So the provider's rules
+    hold for the caller's users too, and the caller can't name just anyone:
+    an existing account is reached only with a token the IdP signed for it."""
+    from sqlalchemy.exc import IntegrityError
+
+    from app.providers.attribution import membership_problem
+
+    provider = await sso_service.provider_for_id_token(db, exchange.id_token)
+    if provider is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No active identity provider in Sinas accepts this ID token (issuer and client).",
+        )
+    name = provider.name  # a rollback below expires the row
+    try:
+        doc = await sso_service.discovery(provider.issuer)
+        claims = await sso_service.verify_id_token(
+            exchange.id_token, doc=doc, client_id=provider.client_id, nonce=exchange.nonce,
+            access_token=exchange.access_token,
+        )
+        if exchange.subject and exchange.subject != claims["sub"]:
+            raise sso_service.SsoError("The subject given isn't the ID token's.")
+        if sso_service.needs_userinfo(provider, claims):
+            claims = await sso_service.with_userinfo(doc, claims, exchange.access_token)
+        claims = await sso_service.with_access_token(doc, claims, exchange.access_token)
+        outcome = await sso_service.sign_in(db, provider, doc["issuer"], claims)
+    except sso_service.SsoError as e:
+        await db.rollback()
+        logger.info(f"Token exchange via {name}: refused: {e}")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Signing in collided with another sign-in for this account. Try again.",
+        )
+
+    user = outcome.user
+    if exchange.custom_fields:
+        # Shallow merge, as the plain exchange: the caller's keys win.
+        user.custom_fields = {**(user.custom_fields or {}), **exchange.custom_fields}
+    if context:
+        problem = membership_problem(context, user.custom_fields)
+        if problem:
+            await db.rollback()
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=problem)
+    else:
+        context = outcome.context or None
+    logger.info(
+        f"Token exchange via {name}: user {user.id} signed in"
+        + (" (provisioned)" if outcome.provisioned else "")
+        + (" (linked by verified email)" if outcome.linked_by_email else "")
+    )
+    access_token, refresh_token, user_resp = await _issue_tokens(
+        db, user, context=context, identity_provider=name
+    )
+    return TokenExchangeResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        token_type="bearer",
+        expires_in=settings.access_token_expire_minutes * 60,
+        user=user_resp,
+        provisioned=outcome.provisioned,
     )
 
 
