@@ -30,6 +30,8 @@ class DatabaseTriggerApplier(ResourceApplier[DatabaseTriggerSpec]):
     config_section = "databaseTriggers"
     spec_model = DatabaseTriggerSpec
     model = DatabaseTrigger
+    # Operator state: left out of a config, an existing one keeps its switch.
+    keep_unless_declared = ("is_active",)
     reference_fields = ("connection_name", "target_type", "target_namespace", "target_name")
 
     def key_of(self, spec: DatabaseTriggerSpec) -> str:
