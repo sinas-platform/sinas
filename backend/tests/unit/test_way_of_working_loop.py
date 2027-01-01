@@ -354,7 +354,7 @@ def inprocess_sandbox(monkeypatch):
     from app.services import code_execution
     from app.services.executor import _ephemeral_runtime
 
-    async def fake_create(db, *, execution_id, name_prefix="sinas-sbx"):
+    async def fake_create(db, *, execution_id, name_prefix="sinas-sbx", internet=True):
         return None, None, f"inproc-{execution_id}"
 
     async def fake_remove(container, name):

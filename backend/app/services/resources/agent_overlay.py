@@ -68,6 +68,20 @@ def _tool_name(entry: Any) -> Optional[str]:
     return None
 
 
+def _restricted(tool: Any, restrictions: list[dict[str, Any]]) -> Any:
+    """A system tool entry with the overlay's restrictions for it applied
+    (a bare name becomes its object form). Tools the package doesn't have
+    stay absent: restricting never adds one."""
+    name = _tool_name(tool)
+    narrowed = [r for r in restrictions if r.get("name") == name]
+    if not narrowed:
+        return tool
+    entry = dict(tool) if isinstance(tool, dict) else {"name": name}
+    for restriction in narrowed:
+        entry.update({k: v for k, v in restriction.items() if k != "name"})
+    return entry
+
+
 def _normalized_entries(field: str, entries: list[Any]) -> list[Any]:
     """Entries as the agent stores them (bare names in `default`, a bare
     store read-write, …): through AgentSpec's own validators."""
@@ -140,7 +154,8 @@ def layer_agent(
             data[field] = op["set"]
         elif field in AGENT_REMOVE_FIELDS:
             remove = set(op.get("remove") or [])
-            data[field] = [t for t in data.get(field) or [] if _tool_name(t) not in remove]
+            tools = [t for t in data.get(field) or [] if _tool_name(t) not in remove]
+            data[field] = [_restricted(t, op.get("restrict") or []) for t in tools]
         elif field in AGENT_APPROVAL_FIELDS:
             data[field] = stricter_approvals(data.get(field), op)
     try:
@@ -183,10 +198,17 @@ def redundancies(base: AgentSpec, operations: dict[str, Any]) -> list[str]:
                 if ref not in refs:
                     found.append(f"{name}: the package has no '{ref}' to remove")
         elif field in AGENT_REMOVE_FIELDS:
-            names = {_tool_name(t) for t in data.get(field) or []}
+            tools = data.get(field) or []
+            names = {_tool_name(t) for t in tools}
             for ref in op.get("remove") or []:
                 if ref not in names:
                     found.append(f"{name}: the package has no '{ref}' to remove")
+            for restriction in op.get("restrict") or []:
+                ref = restriction.get("name")
+                if ref not in names or ref in (op.get("remove") or []):
+                    found.append(f"{name}: the package has no '{ref}' to restrict")
+                elif all(_restricted(t, [restriction]) == t for t in tools if _tool_name(t) == ref):
+                    found.append(f"{name}: the package already restricts '{ref}' that way")
     return found
 
 

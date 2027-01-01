@@ -132,6 +132,14 @@ class Settings(BaseSettings):
     k8s_sandbox_service_account: str = ""  # SA for sandbox pods; "" = namespace default
     k8s_sandbox_pod_ready_timeout: int = 120  # seconds to wait for a sandbox pod to become Ready
     k8s_sandbox_install_dependencies: bool = True  # pip install Dependency specs into each pod (skip if baked into k8s_sandbox_image)
+    # Agents whose codeExecution has `internet: false` run in pods labelled
+    # sinas.network=none. Kubernetes can only cut those off with a
+    # NetworkPolicy, which this app can't see being enforced, so it refuses
+    # such executions unless this says one is in place: a policy that denies
+    # all egress (DNS included) to those pods, and no other policy allowing
+    # them any. The Helm chart ships that policy and sets this when
+    # networkPolicy.enabled (the cluster's CNI must enforce NetworkPolicy).
+    k8s_sandbox_offline_network_policy: bool = False
 
     # Scheduling for sandbox pods — deliberately dumb/generic so the actual
     # policy (spread one-client-per-node vs. pack many clients per node,

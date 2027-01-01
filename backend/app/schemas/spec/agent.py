@@ -202,7 +202,13 @@ class AgentSpec(SpecModel):
     @field_validator("system_tools", mode="before")
     @classmethod
     def _system_tools(cls, value: Any) -> Any:
-        return [item.model_dump() if hasattr(item, "model_dump") else item for item in value or []]
+        from app.services.system_tool_helpers import validate_system_tool_entries
+
+        entries = [item.model_dump() if hasattr(item, "model_dump") else item for item in value or []]
+        problems = validate_system_tool_entries(entries)
+        if problems:
+            raise ValueError("; ".join(problems))
+        return entries
 
     @field_validator("hooks", mode="before")
     @classmethod

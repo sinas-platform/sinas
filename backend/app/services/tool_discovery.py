@@ -347,12 +347,13 @@ async def get_available_tools(
     })
 
     # Bind Sinas system tools (opt-in platform capabilities)
-    from app.services.system_tool_helpers import has_system_tool
+    from app.services.system_tool_helpers import code_execution_internet, has_system_tool
     system_tools = agent.system_tools or []
     # Not advertised when disabled: offering a tool the platform will refuse
     # wastes context and invites retry loops when the model keeps trying it.
     if has_system_tool(system_tools, "codeExecution") and settings.code_execution_enabled:
-        code_exec_tool = await get_code_exec_tool_definition(db)
+        internet = code_execution_internet(system_tools)
+        code_exec_tool = await get_code_exec_tool_definition(db, internet=internet)
         if has_system_tool(system_tools, "workbench"):
             code_exec_tool["function"]["description"] += (
                 " The workbench files of this chat are materialized into the "
@@ -362,6 +363,10 @@ async def get_available_tools(
                 "open(); call workbench_fetch(path) first when passing a lazy "
                 "file to native code that bypasses Python's open()."
             )
+            if not internet:
+                code_exec_tool["function"]["description"] += (
+                    " Without internet access, the workbench is how files reach your code."
+                )
         tools.append(code_exec_tool)
     if has_system_tool(system_tools, "packageManagement"):
         from app.services.package_tools import get_package_tool_definitions

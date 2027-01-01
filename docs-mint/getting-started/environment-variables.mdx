@@ -179,6 +179,7 @@ chart provisions this).
 | `K8S_SANDBOX_SERVICE_ACCOUNT` | _(namespace default)_ | ServiceAccount assigned to sandbox pods |
 | `K8S_SANDBOX_POD_READY_TIMEOUT` | `120` | Seconds to wait for a sandbox pod to become ready |
 | `K8S_SANDBOX_INSTALL_DEPENDENCIES` | `true` | `pip install` platform dependencies into each pod; set to `false` when they are baked into `K8S_SANDBOX_IMAGE` |
+| `K8S_SANDBOX_OFFLINE_NETWORK_POLICY` | `false` | Declares that a NetworkPolicy denies all egress to sandbox pods labelled `sinas.network=none` (and no other policy allows them any). Without it, agents whose `codeExecution` has `internet: false` are refused on `k8s_pod`. The Helm chart sets it with `networkPolicy.enabled`. See [code execution without internet](/build-resources/system-tools#code-execution-without-internet) |
 
 ## Sandbox Containers
 

@@ -42,6 +42,11 @@ class ExecutorUnavailable(Exception):
     """
 
 
+class OfflineSandboxUnavailable(RuntimeError):
+    """Code that must run without network access can't be given a sandbox
+    that guarantees it. The execution is refused, never run online instead."""
+
+
 def is_transient_infra_error(exc: BaseException) -> bool:
     """A lost connection to the database, Redis or another service: worth
     retrying, provided the function's code has not run yet."""

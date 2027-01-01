@@ -292,7 +292,8 @@ class AgentConfig(BaseModel):
         default_factory=list,
         description=(
             "Opt-in Sinas platform tools. Simple string or {name, ...config}. "
-            "Supported: 'codeExecution', 'packageManagement', 'artifacts', 'configIntrospection', "
+            "Supported: 'codeExecution' ({name: 'codeExecution', internet: false} runs "
+            "the code without network access), 'packageManagement', 'artifacts', 'configIntrospection', "
             "'databaseIntrospection' (requires connections list), 'workbench' "
             "(per-chat persistent working tree)."
         ),
@@ -324,6 +325,16 @@ class AgentConfig(BaseModel):
         from app.services.approval_rules import validate_tool_approvals
 
         return validate_tool_approvals(v)
+
+    @field_validator("systemTools")
+    @classmethod
+    def _validate_system_tools(cls, v):
+        from app.services.system_tool_helpers import validate_system_tool_entries
+
+        problems = validate_system_tool_entries(v)
+        if problems:
+            raise ValueError("; ".join(problems))
+        return v
 
     @field_validator("retentionDays", mode="before")
     @classmethod
