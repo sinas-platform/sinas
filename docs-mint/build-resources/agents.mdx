@@ -32,7 +32,7 @@ Agents are configurable AI assistants. Each agent has an LLM provider, a system 
 | `enabled_connectors` | Connectors available as tools. List of `{"connector": "namespace/name", "operations": [...], "parameters": {"op_name": {"param": "value"}}}`. Parameters support Jinja2 templates and are locked (hidden from LLM). Supports wildcards: the entry's operations and parameters apply to every connector it matches. |
 | `enabled_mcp_servers` | [MCP servers](/build-resources/mcp-servers) whose tools the agent gets. `"namespace/name"` or `{"server": "namespace/name", "tools": ["glob", ...]}`. Supports wildcards: the entry's tool globs apply to every server it matches. |
 | `enabled_pipelines` | [Pipelines](/build-resources/pipelines) available as tools — only those marked `asTool`. Supports wildcards. Each becomes one semantic tool whose parameters are the pipeline's `inputSchema`. |
-| `hooks` | Message lifecycle hooks. `{"on_user_message": [...], "on_assistant_message": [...], "on_tool_result": [...]}` |
+| `hooks` | Message lifecycle hooks. `{"on_user_message": [...], "on_assistant_message": [...], "on_tool_call": [...], "on_tool_result": [...]}` |
 | `system_tools` | Platform capabilities. List of strings or config objects. See [System Tools](#system-tools). |
 | `tool_approvals` | Permission mode: which tool calls run unattended and which stop for the user's approval. `{"default": "auto"\|"ask", "rules": [{"match": "<glob over tool name>", "action": "auto"\|"ask"}]}`, first matching rule wins. Config key: `toolApprovals`. See [Way of Working](/build-resources/way-of-working#tool-approvals). |
 | `retention_days` | How long chats with this agent are kept after their last activity before they are archived and deleted: `null` = the deployment default, `0` = keep forever (`"never"` in config), `N` = N days. Only applies when the operator has switched [chat retention](/admin/chat-retention) on. Changing it takes `sinas.retention.update:all`. Config key: `retentionDays`. |
@@ -96,29 +96,28 @@ Wildcards expand at tool discovery time, and every call is checked again at exec
 
 **Message hooks:** Functions that run at fixed points of a chat:
 
-| Hook | Runs on |
-|---|---|
-| `on_user_message` | each message the user sends, before the agent sees it |
-| `on_assistant_message` | each final reply of the agent, before it is stored |
-| `on_tool_result` | each tool result, before the model sees it |
+| Hook | Runs on | A sync hook may return |
+|---|---|---|
+| `on_user_message` | each message the user sends, before the agent sees it | `content`, `block` |
+| `on_assistant_message` | each final reply of the agent, before it is stored | `content`, `block` |
+| `on_tool_call` | each tool call the model makes, before it runs | `arguments`, `block`, `ask` |
+| `on_tool_result` | each tool result, before the model sees it | `content`, `block`, `ask` |
 
 Each hook has:
 - `function`: reference to a function (`namespace/name`)
-- `async`: if true, fire-and-forget (no impact on latency)
+- `async`: if true, fire-and-forget (no impact on latency, and it can't change anything)
 - `on_timeout`: `block` or `passthrough` (continue) when the hook times out or fails — sync hooks only
 
-Hooks of one list run in order, each on what the one before left. Hook functions receive `{"message": {"role": "...", "content": "..."}, "chat_id": "...", "agent": {"namespace": "...", "name": "..."}, "session_key": "...", "user_id": "..."}` and can return:
+Hooks of one list run in order, each on what the one before left; a `block` stops the rest. Hook functions receive `{"message": {"role": "...", "content": "..."}, "chat_id": "...", "agent": {"namespace": "...", "name": "..."}, "session_key": "...", "user_id": "..."}` and can return:
+- `null` or `{}` to pass through unchanged
 - `{"content": "..."}` to mutate the message
 - `{"block": true, "reply": "..."}` to stop the pipeline
-- `null` to pass through unchanged
 
-A hook list other than these three, or an entry with an unknown field or an `on_timeout` other than `block` / `passthrough`, is refused when the agent is saved (through the API, config apply or a package), so a misspelt hook never silently does nothing. Hooks are a package author's: an overlay can't change them.
+A hook list other than these four, or an entry with an unknown field or an `on_timeout` other than `block` / `passthrough`, is refused when the agent is saved (through the API, config apply or a package), so a misspelt hook never silently does nothing. Hooks are a package author's: an overlay can't change them.
 
-**Tool result hooks:** Most outside text reaches an agent through its tools — a connector read, a function's output, an MCP server, a web page, another agent's reply. `on_tool_result` hooks see each of those results before the model does, so a screening function (a prompt-injection classifier, a redactor) can check them as it checks what the user sends.
+**Tool hooks:** Most outside text reaches an agent through its tools — a connector read, a function's output, an MCP server, a web page, another agent's reply — and most of what an agent does, it does through them. `on_tool_call` sees each call before it runs and `on_tool_result` each result before the model sees it, so screening functions (a policy check, a prompt-injection classifier, a redactor) can guard both, as they guard what the user sends.
 
-They run on every result a tool produced: function, query, connector, MCP and system tools; parallel and sequential calls; streamed and non-streamed sends and queued turns; the round an approval resumes; and results that arrive later — an `ask_user` answer, a background run the agent waited on, a sub-agent's reply. Notices Sinas writes itself (a call the user rejected, an interrupted round, a call or question that timed out) aren't screened.
-
-The payload is the one above with `"message": {"role": "tool", "content": "<the result>"}` and the call the result answers:
+Both run for every tool: functions, queries, connectors, MCP servers, system tools and other agents; parallel and sequential calls; streamed and non-streamed sends and queued turns. Both get the payload above plus the call:
 
 ```json
 {
@@ -129,14 +128,35 @@ The payload is the one above with `"message": {"role": "tool", "content": "<the 
 }
 ```
 
-What a sync hook returns decides what the model sees:
-- `null` or `{}`: the result, unchanged
-- `{"content": "..."}`: this text instead (wrap it, redact it); a non-text value is sent as JSON
-- `{"block": true, "reply": "..."}`: the `reply` instead of the result (`Tool result blocked by hook` without one). Only this result is withheld: the chat goes on and the model can react to the notice.
+For `on_tool_call`, `message` is `{"role": "tool_call", "content": "<the arguments as JSON text>"}`; for `on_tool_result` it is `{"role": "tool", "content": "<the result>"}`.
 
-With `on_timeout: block`, a hook that times out or fails withholds the result the same way (`Tool result blocked: hook 'ns/name' timed out`); with `passthrough` the result goes on as if that hook had passed it. An async hook gets the same payload but can't change the result.
+*on_tool_call* — what a sync hook returns decides how the call runs:
+- `null` or `{}`: as the model made it.
+- `{"arguments": {...}}`: with these arguments instead (narrow a search, fix a parameter). A value that isn't an object counts as a failed hook.
+- `{"block": true, "reply": "..."}`: not at all; the `reply` (or `Tool call blocked by hook`) is the call's result. The chat goes on, and the model can react to it — a `reply` that says what to change is how a hook sends the model back to redo the call.
+- `{"ask": true, "reason": "..."}`: only after the user approves it, with the `reason` shown with the approval.
+
+The hooks run first, before the agent's [tool approvals](/build-resources/way-of-working#tool-approvals) decide anything:
+1. A blocked call is never asked about, and never runs.
+2. A call a hook asks about is asked about even where `toolApprovals` (or an "always allow" for the chat) say `auto`. A hook can't do the opposite: a call the approvals ask about is asked about, whatever the hooks say.
+3. Replaced arguments are what the approval shows and what runs.
+4. An approved call runs as approved: the hooks saw it before it was asked, and it isn't screened again.
+
+The approval's `reason` is on the `approval_required` stream event and on the chat's `pending_approvals`. A non-streaming send can't wait on an approval, so a call a hook asks about fails it, as a call the approvals ask about does.
+
+The chat history stores the call with the arguments it ran with (the hooks' replacement, when there is one), so later turns, the approval and the tool's result all match. A blocked call is stored as the model made it, with the notice as its result. What the model first asked for stays in the hook's own execution record.
+
+*on_tool_result* — what a sync hook returns decides what the model sees:
+- `null` or `{}`: the result, unchanged.
+- `{"content": "..."}`: this text instead (wrap it, redact it); a non-text value is sent as JSON.
+- `{"block": true, "reply": "..."}`: the `reply` instead of the result (`Tool result blocked by hook` without one). Only this result is withheld: the chat goes on and the model can react to the notice.
+- `{"ask": true, "reason": "..."}`: nothing yet. The result is held for the user to decide: the round pauses as on an `ask_user` question — an `input_required` event with `"kind": "tool_result"`, the `reason`, the tool's name and the held `result`, listed under the chat's pending inputs. Answering `approve` shows the model the result (as the hooks left it); `decline` shows it a notice instead. Answer through `POST /chats/{id}/pending-input/{tool_call_id}` (`{"answer": "approve"}`) or the approval endpoint (`POST /chats/{id}/approve-tool/{tool_call_id}` with `{"approved": true}`). A held result follows `TOOL_APPROVAL_TIMEOUT_SECONDS` (default 0: no deadline): undecided past it, it is declined, as an approval is.
+
+This runs on results that arrive later too — an `ask_user` answer, a background run the agent waited on, a sub-agent's reply.
 
 The chat history stores what the model saw — the replaced text or the notice — so later turns, the chat's messages in the API and console, and the `tool_end` stream event all show the screened result, never the original. The tool's raw output stays where the run itself is recorded (a function's execution, the tool call's trace span).
+
+*Both:* with `on_timeout: block`, a hook that times out or fails blocks the call or the result the same way (`Tool call blocked: hook 'ns/name' timed out`); with `passthrough` it goes on as if that hook had passed it. Notices Sinas writes itself (a call the user rejected, an interrupted round, a call or question that timed out) aren't screened.
 
 ```yaml
 agents:
@@ -150,6 +170,10 @@ agents:
         - function: default/pii-filter
           async: false
           onTimeout: passthrough
+      onToolCall:
+        - function: default/tool-policy
+          async: false
+          onTimeout: block
       onToolResult:
         - function: default/injection-screen
           async: false

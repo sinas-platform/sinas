@@ -1,9 +1,9 @@
-"""Agent hooks, on_tool_result included, validated on every write channel.
+"""Agent hooks, on_tool_call and on_tool_result included, validated on every write channel.
 
 The hook lists used to be stored as written on config apply (and packages):
 a misspelt list (`onToolResults`) or `onTimeout: Block` was kept and never
 ran, silently — for a screening hook, an agent left unscreened. REST dropped
-an unknown list without a word. Now every channel knows the three lists
+an unknown list without a word. Now every channel knows the four lists
 (either spelling), refuses anything else, and checks each entry; export and
 re-apply round-trip them; an overlay can't touch them.
 """
@@ -52,6 +52,7 @@ async def guard_function(db: AsyncSession, admin_user):
 
 SCREENING = {
     "onUserMessage": [{"function": GUARD, "onTimeout": "block"}],
+    "onToolCall": [{"function": GUARD, "onTimeout": "block"}],
     "onToolResult": [
         {"function": GUARD, "async": False, "onTimeout": "block"},
         {"function": GUARD, "async": True},
@@ -59,6 +60,7 @@ SCREENING = {
 }
 STORED = {
     "on_user_message": [{"function": GUARD, "on_timeout": "block"}],
+    "on_tool_call": [{"function": GUARD, "on_timeout": "block"}],
     "on_tool_result": [
         {"function": GUARD, "async": False, "on_timeout": "block"},
         {"function": GUARD, "async": True},
@@ -75,6 +77,8 @@ class TestSpec:
 
     @pytest.mark.parametrize("hooks, problem", [
         ({"onToolResults": [{"function": GUARD}]}, "unknown hook 'onToolResults'"),
+        ({"onToolCalls": [{"function": GUARD}]}, "unknown hook 'onToolCalls'"),
+        ({"onToolCall": [{"function": GUARD, "onTimeout": "ask"}]}, "onTimeout must be 'block' or 'passthrough'"),
         ({"on_tool_result": [{"function": GUARD, "onTimeout": "Block"}]}, "onTimeout must be 'block' or 'passthrough'"),
         ({"on_tool_result": [{"async": True}]}, "function is required"),
         ({"on_tool_result": [{"function": GUARD, "timeout": 5}]}, "unknown field(s) timeout"),
@@ -92,12 +96,13 @@ class TestSpec:
 
 
 class TestRestSchema:
-    def test_create_and_update_take_on_tool_result(self):
-        body = {"name": "a", "hooks": {"on_tool_result": [{"function": GUARD, "on_timeout": "block"}]}}
+    def test_create_and_update_take_both_tool_hooks(self):
+        entry = [{"function": GUARD, "on_timeout": "block"}]
+        body = {"name": "a", "hooks": {"on_tool_call": entry, "on_tool_result": entry}}
         for schema in (AgentCreate, AgentUpdate):
             hooks = schema.model_validate(body).hooks
-            assert hooks.on_tool_result[0].function == GUARD
-            assert hooks.on_tool_result[0].on_timeout == "block"
+            for hook_list in (hooks.on_tool_call, hooks.on_tool_result):
+                assert hook_list[0].function == GUARD and hook_list[0].on_timeout == "block"
 
     def test_a_misspelt_list_is_refused_not_dropped(self):
         with pytest.raises(ValidationError):
@@ -107,10 +112,12 @@ class TestRestSchema:
 
     async def test_rest_round_trip(self, client, db: AsyncSession, admin_user):
         name, h = f"a{_uid()}", auth_headers(admin_user)
-        body = {"namespace": NS, "name": name, "hooks": {"on_tool_result": [{"function": GUARD, "on_timeout": "block"}]}}
+        entry = [{"function": GUARD, "on_timeout": "block"}]
+        body = {"namespace": NS, "name": name, "hooks": {"on_tool_call": entry, "on_tool_result": entry}}
         r = await client.post("/api/v1/agents", json=body, headers=h)
         assert r.status_code == 201, r.text
-        assert r.json()["hooks"]["on_tool_result"] == [{"function": GUARD, "async": False, "on_timeout": "block"}]
+        for hook_list in ("on_tool_call", "on_tool_result"):
+            assert r.json()["hooks"][hook_list] == [{"function": GUARD, "async": False, "on_timeout": "block"}]
         # What the console sends back (the agent as read) saves unchanged.
         again = await client.put(f"/api/v1/agents/{NS}/{name}", json={"hooks": r.json()["hooks"]}, headers=h)
         assert again.status_code == 200, again.text
@@ -162,6 +169,7 @@ class TestConfigAndPackages:
         doc = yaml.safe_load(await ConfigExportService(db).export_config())["spec"]
         exported = next(a for a in doc["agents"] if a["name"] == name)
         assert exported["hooks"]["on_tool_result"] == STORED["on_tool_result"]
+        assert exported["hooks"]["on_tool_call"] == STORED["on_tool_call"]
         again = await _apply(db, admin_user, agents=[exported])
         assert again.success and not again.summary.updated, (again.errors, again.summary)
 
@@ -179,6 +187,6 @@ class TestOverlay:
         with pytest.raises(ValidationError) as e:
             OverlaySpec.model_validate({
                 "target": {"package": "support", "name": "support/triage"},
-                "hooks": {"onToolResult": []},
+                "hooks": {"onToolCall": [], "onToolResult": []},
             })
         assert "not adaptable by an overlay: hooks" in str(e.value)

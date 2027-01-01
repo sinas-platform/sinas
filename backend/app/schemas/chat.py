@@ -158,6 +158,9 @@ class PendingApprovalResponse(BaseModel):
     function_namespace: str
     function_name: str
     arguments: dict[str, Any] = {}
+    reason: Optional[str] = Field(
+        None, description="Why an on_tool_call hook asked for this approval (when one did)."
+    )
 
 
 class PendingInputResponse(BaseModel):
@@ -168,6 +171,14 @@ class PendingInputResponse(BaseModel):
     options: Optional[list[str]] = None
     expires_at: Optional[datetime] = None
     created_at: Optional[datetime] = None
+    kind: Literal["question", "tool_result"] = Field(
+        "question",
+        description="'tool_result': a tool result an on_tool_result hook holds for the "
+        "person's decision — answer 'approve' (the agent sees `result`) or 'decline'.",
+    )
+    reason: Optional[str] = Field(None, description="tool_result: why the hook asked.")
+    tool_name: Optional[str] = Field(None, description="tool_result: the tool that returned it.")
+    result: Optional[str] = Field(None, description="tool_result: the held result, as the hooks left it.")
 
 
 class PendingInputAnswer(BaseModel):

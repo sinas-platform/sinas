@@ -276,7 +276,7 @@ class AgentConfig(BaseModel):
     inputSchema: Optional[dict[str, Any]] = None
     outputSchema: Optional[dict[str, Any]] = None
     initialMessages: Optional[list[dict[str, str]]] = None
-    hooks: Optional[dict[str, Any]] = None  # {"onUserMessage": [...], "onAssistantMessage": [...], "onToolResult": [...]}
+    hooks: Optional[dict[str, Any]] = None  # {"onUserMessage": [...], "onAssistantMessage": [...], "onToolCall": [...], "onToolResult": [...]}
     icon: Optional[str] = None
     # Unset: a new agent is not the default and is active; an existing one
     # keeps what it has (the console may have made it the default, or it

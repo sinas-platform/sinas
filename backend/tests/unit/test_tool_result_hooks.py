@@ -133,6 +133,12 @@ def _seen_by_model(chat_id: str, round_: int = 1) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
+async def _content(screen: ToolResultScreen, *args) -> str:
+    verdict = await screen.screen(*args)
+    assert not verdict.held
+    return verdict.content
+
+
 def _screen(*hook_list) -> ToolResultScreen:
     return ToolResultScreen(
         hooks=list(hook_list), chat_id=str(uuid.uuid4()), user_id=str(uuid.uuid4()),
@@ -142,7 +148,7 @@ def _screen(*hook_list) -> ToolResultScreen:
 
 class TestScreen:
     async def test_payload_names_the_tool_its_call_and_the_result(self, hooks):
-        out = await _screen({"function": "guard/wrap"}).screen(
+        out = await _content(_screen({"function": "guard/wrap"}),
             "call_1", "crm__read_ticket", '{"ticket": 42}', "Customer says hi"
         )
         assert out == "<data>Customer says hi</data>"
@@ -154,10 +160,10 @@ class TestScreen:
         assert payload["session_key"] == "s-1" and payload["chat_id"] and payload["user_id"]
 
     async def test_passthrough_leaves_the_result(self, hooks):
-        assert await _screen({"function": "guard/none"}).screen("c", "t", "{}", "plain") == "plain"
+        assert await _content(_screen({"function": "guard/none"}), "c", "t", "{}", "plain") == "plain"
 
     async def test_a_block_replaces_the_result_with_the_notice(self, hooks):
-        out = await _screen({"function": "guard/injection"}).screen("c", "t", "{}", INJECTION)
+        out = await _content(_screen({"function": "guard/injection"}), "c", "t", "{}", INJECTION)
         assert out == WITHHELD
 
     async def test_a_block_without_a_reply_gets_a_default_notice(self, monkeypatch, hooks):
@@ -165,39 +171,39 @@ class TestScreen:
             return {"block": True}
 
         monkeypatch.setattr(queue_service, "enqueue_and_wait", block)
-        assert await _screen({"function": "guard/x"}).screen("c", "t", "{}", INJECTION) == "Tool result blocked by hook"
+        assert await _content(_screen({"function": "guard/x"}), "c", "t", "{}", INJECTION) == "Tool result blocked by hook"
 
     async def test_hooks_run_in_order_each_on_the_last_ones_output(self, hooks):
         screen = _screen({"function": "guard/wrap"}, {"function": "guard/wrap"})
-        assert await screen.screen("c", "t", "{}", "x") == "<data><data>x</data></data>"
+        assert await _content(screen, "c", "t", "{}", "x") == "<data><data>x</data></data>"
         assert hooks["sync"][1][1]["message"]["content"] == "<data>x</data>"
 
     async def test_a_block_stops_the_later_hooks(self, hooks):
         screen = _screen({"function": "guard/injection"}, {"function": "guard/wrap"})
-        assert await screen.screen("c", "t", "{}", INJECTION) == WITHHELD
+        assert await _content(screen, "c", "t", "{}", INJECTION) == WITHHELD
         assert [ref for ref, _ in hooks["sync"]] == ["guard/injection"]
 
     async def test_non_text_replacement_is_sent_as_json(self, hooks):
-        assert json.loads(await _screen({"function": "guard/json"}).screen("c", "t", "{}", "x")) == {"redacted": True}
+        assert json.loads(await _content(_screen({"function": "guard/json"}), "c", "t", "{}", "x")) == {"redacted": True}
 
     async def test_timeout_blocks_or_passes_as_configured(self, hooks):
-        blocked = await _screen({"function": "guard/slow", "on_timeout": "block"}).screen("c", "t", "{}", INJECTION)
+        blocked = await _content(_screen({"function": "guard/slow", "on_timeout": "block"}), "c", "t", "{}", INJECTION)
         assert blocked == "Tool result blocked: hook 'guard/slow' timed out"
-        passed = await _screen({"function": "guard/slow", "on_timeout": "passthrough"}).screen("c", "t", "{}", "ok")
+        passed = await _content(_screen({"function": "guard/slow", "on_timeout": "passthrough"}), "c", "t", "{}", "ok")
         assert passed == "ok"
-        failed = await _screen({"function": "guard/broken", "on_timeout": "block"}).screen("c", "t", "{}", INJECTION)
+        failed = await _content(_screen({"function": "guard/broken", "on_timeout": "block"}), "c", "t", "{}", INJECTION)
         assert failed.startswith("Tool result blocked: hook 'guard/broken' failed")
         assert INJECTION not in failed
 
     async def test_async_hooks_fire_and_forget(self, hooks):
-        out = await _screen({"function": "guard/observe", "async": True}).screen("c", "t", '{"q": 1}', INJECTION)
+        out = await _content(_screen({"function": "guard/observe", "async": True}), "c", "t", '{"q": 1}', INJECTION)
         assert out == INJECTION  # an async hook can't change what the model sees
         ((ref, payload),) = hooks["async"]
         assert ref == "guard/observe" and payload["tool"]["arguments"] == {"q": 1}
         assert hooks["sync"] == []
 
     async def test_arguments_that_arent_json_are_passed_as_sent(self, hooks):
-        await _screen({"function": "guard/none"}).screen("c", "t", "not json", "x")
+        await _content(_screen({"function": "guard/none"}), "c", "t", "not json", "x")
         assert hooks["sync"][0][1]["tool"]["arguments"] == "not json"
 
     async def test_an_unexpected_error_fails_closed_when_a_hook_says_block(self, monkeypatch):
@@ -207,9 +213,9 @@ class TestScreen:
         from app.services import hook_service
 
         monkeypatch.setattr(hook_service, "run_hooks", explode)
-        closed = await _screen({"function": "guard/x", "on_timeout": "block"}).screen("c", "t", "{}", INJECTION)
+        closed = await _content(_screen({"function": "guard/x", "on_timeout": "block"}), "c", "t", "{}", INJECTION)
         assert INJECTION not in closed
-        assert await _screen({"function": "guard/x"}).screen("c", "t", "{}", "ok") == "ok"
+        assert await _content(_screen({"function": "guard/x"}), "c", "t", "{}", "ok") == "ok"
 
     async def test_no_screen_without_hooks(self, env):
         plain = await env["make_agent"]()

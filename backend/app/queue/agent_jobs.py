@@ -745,6 +745,10 @@ async def execute_agent_resume_job(ctx: dict, **kwargs: Any) -> None:
                     tools=pending_approval.conversation_context.get("tools", []),
                     status_templates=status_templates,
                     rejected_tool_call_ids=rejected_tool_call_ids,
+                    # Calls an on_tool_call hook blocked when the round was
+                    # asked: answered with their notice. Approved calls run
+                    # as approved — the hooks already saw them.
+                    blocked_tool_calls=(pending_approval.conversation_context or {}).get("blocked_tool_calls"),
                 ):
                     if isinstance(chunk, dict):
                         if _is_suspension_chunk(chunk):

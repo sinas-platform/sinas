@@ -399,6 +399,7 @@ async def resolve_tool_approval_actions(
     tool_calls: list[dict[str, Any]],
     chat_id: str,
     tools: Optional[list[dict[str, Any]]] = None,
+    call_verdicts: Optional[Any] = None,
 ) -> dict[str, str]:
     """{tool_call_id: "auto" | "ask"} for one round, by the same rule as
     check_approval_requirements (agent rules and session grants over the
@@ -429,9 +430,17 @@ async def resolve_tool_approval_actions(
             intrinsic_ask = bool(function and function.requires_approval)
         else:
             intrinsic_ask = False
-        actions[tool_call["id"]] = approval_rules.resolve_action(
+        action = approval_rules.resolve_action(
             tool_approvals, tool_name, intrinsic_ask, session_grants
         )
+        if call_verdicts is not None:
+            # on_tool_call hooks: a blocked call doesn't run (nothing to
+            # ask); one a hook asks about is asked, whatever the rules say.
+            if tool_call["id"] in call_verdicts.blocked:
+                action = approval_rules.AUTO
+            elif tool_call["id"] in call_verdicts.asked:
+                action = approval_rules.ASK
+        actions[tool_call["id"]] = action
     return actions
 
 
@@ -447,12 +456,20 @@ async def check_approval_requirements(
     temperature: float,
     max_tokens: Optional[int],
     tools: Optional[list[dict[str, Any]]] = None,
+    call_verdicts: Optional[Any] = None,
 ) -> list[dict[str, Any]]:
     """Check which tool calls require user approval before execution.
 
     Applies the agent's tool-approval rules and the chat's session grants on
     top of the intrinsic requires_approval flags; creates a
     PendingToolApproval record per asked call.
+
+    `call_verdicts` (hook_service.CallVerdicts): what the agent's
+    on_tool_call hooks decided, before this. A blocked call is never asked
+    about (it doesn't run); a call a hook asks about is asked even where
+    the rules say auto (never the other way round), with the hook's reason.
+    Both travel with the round's context, so the resume answers a blocked
+    call with its notice.
 
     Returns:
         One {tool_call_id, function_namespace, function_name, arguments}
@@ -481,9 +498,14 @@ async def check_approval_requirements(
             if fn.get("name") and fn.get("_metadata"):
                 tool_meta_map[fn["name"]] = fn["_metadata"]
 
+    blocked = dict(call_verdicts.blocked) if call_verdicts is not None else {}
+    hook_asks = dict(call_verdicts.asked) if call_verdicts is not None else {}
+
     for tool_call in tool_calls:
         tool_name = tool_call["function"]["name"]
         arguments_str = tool_call["function"]["arguments"]
+        if tool_call.get("id") in blocked:
+            continue
 
         meta = tool_meta_map.get(tool_name, {})
         namespace: Optional[str] = None
@@ -515,6 +537,7 @@ async def check_approval_requirements(
                 tool_approvals, tool_name, intrinsic_ask, session_grants
             )
             != approval_rules.ASK
+            and tool_call.get("id") not in hook_asks
         ):
             continue
 
@@ -528,6 +551,7 @@ async def check_approval_requirements(
             "function_namespace": namespace,
             "function_name": name,
             "arguments": parsed_args,
+            "reason": hook_asks.get(tool_call["id"]),
         })
 
         # Create PendingToolApproval record
@@ -557,6 +581,11 @@ async def check_approval_requirements(
                 # queues acts through it, never through the owner's wider
                 # access (the endpoint's resume acts through the approver's).
                 "api_key_id": _current_api_key_id(),
+                # on_tool_call verdicts: why a hook asked (shown with the
+                # approval), and the calls it blocked (answered with their
+                # notice when the round resumes, never run).
+                "ask_reasons": {k: v for k, v in hook_asks.items() if v},
+                "blocked_tool_calls": blocked,
             },
         )
         db.add(pending_approval)

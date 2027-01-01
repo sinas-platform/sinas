@@ -28,7 +28,7 @@ from app.services.component_tools import ComponentToolConverter
 from app.services.connector_tools import ConnectorToolConverter
 from app.utils.schema import validate_with_coercion
 from app.services.content_tokens import strip_base64_data, refresh_message_tokens  # noqa: F401 — re-exported
-from app.services.hook_service import run_hooks, HookResult, ToolResultScreen
+from app.services.hook_service import run_hooks, HookResult, CallVerdicts, ToolCallScreen, ToolResultScreen
 from app.services.tool_result_store import save_tool_result
 from app.services import workbench_refs
 from app.services.deferred_completions import ROUND_SUSPENDED, SUSPENSION_EVENT_TYPES
@@ -761,8 +761,10 @@ class MessageService:
                 # session grants over the intrinsic flags): a call the rules
                 # would ask about cannot be parked here, so it is refused; one
                 # they allow runs, even if its function is flagged.
+                call_verdicts = await self._screen_tool_calls(chat_id, user_id, response["tool_calls"])
                 actions = await resolve_tool_approval_actions(
-                    self.db, response["tool_calls"], chat_id, prep.get("tools")
+                    self.db, response["tool_calls"], chat_id, prep.get("tools"),
+                    call_verdicts=call_verdicts,
                 )
                 for tool_call in response["tool_calls"]:
                     if actions.get(tool_call["id"]) == "ask":
@@ -784,6 +786,7 @@ class MessageService:
                     max_tokens=prep["final_max_tokens"],
                     tools=prep["tools"],
                     agent_label=agent_label,
+                    blocked_tool_calls=call_verdicts.blocked if call_verdicts else None,
                 ))
                 if not ended.stopped:
                     ended = await _consume_round(self.answer_pending_injections(
@@ -1152,8 +1155,12 @@ class MessageService:
 
         tool_calls = tool_calls_list if tool_calls_list else []
 
+        call_verdicts = None
         if tool_calls:
             tool_calls = validate_tool_calls(tool_calls)
+            # on_tool_call hooks first: replaced arguments are what's
+            # stored, asked about and run.
+            call_verdicts = await self._screen_tool_calls(chat_id, user_id, tool_calls)
             for tc in tool_calls:
                 args = safe_parse_arguments(tc["function"].get("arguments", ""))
                 tc["description"] = build_tool_status(tc["function"]["name"], args, status_templates)
@@ -1205,6 +1212,7 @@ class MessageService:
                 temperature=final_temperature,
                 max_tokens=max_tokens,
                 tools=tools,
+                call_verdicts=call_verdicts,
             )
 
             if approval_needed:
@@ -1227,8 +1235,22 @@ class MessageService:
                 tools=tools,
                 status_templates=status_templates,
                 agent_label=agent_label,
+                blocked_tool_calls=call_verdicts.blocked if call_verdicts else None,
             ):
                 yield chunk
+
+    async def _screen_tool_calls(
+        self, chat_id: str, user_id: str, tool_calls: list[dict[str, Any]]
+    ) -> Optional[CallVerdicts]:
+        """Run the agent's on_tool_call hooks over a round's calls, before
+        anything decides how they run (approval rules included). Replaced
+        arguments are written into the calls, so what's stored, asked about
+        and run is what the hooks left. None: the agent has no such hooks.
+        A resumed round (after an approval) isn't screened again."""
+        screen = await ToolCallScreen.for_chat(self.db, chat_id, user_id)
+        if screen is None:
+            return None
+        return await screen.screen_calls(tool_calls)
 
     async def _handle_tool_calls(
         self,
@@ -1247,11 +1269,14 @@ class MessageService:
         depth: int = 0,
         agent_label: Optional[str] = None,
         rejected_tool_call_ids: Optional[list[str]] = None,
+        blocked_tool_calls: Optional[dict[str, str]] = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Execute tool calls, stream LLM follow-up response, and save final message.
 
         `rejected_tool_call_ids`: calls of this round the user refused at
-        the approval gate — answered with a rejection result, never run."""
+        the approval gate — answered with a rejection result, never run.
+        `blocked_tool_calls`: calls an on_tool_call hook blocked ({id:
+        notice}) — answered with the notice, never run."""
         import sys
         print(f"🔧 _handle_tool_calls: {len(tool_calls)} calls: {[tc['function']['name'] for tc in tool_calls]}", flush=True, file=sys.stderr)
         if permissions is None:
@@ -1308,6 +1333,20 @@ class MessageService:
                     yield {"type": "tool_end", "tool_call_id": tc["id"], "name": tc["function"]["name"], "result": rejected_content}
             await self.db.commit()
             valid_tool_calls = [tc for tc in valid_tool_calls if tc["id"] not in rejected_ids]
+
+        blocked = {k: v for k, v in (blocked_tool_calls or {}).items() if k not in rejected_ids}
+        if blocked:
+            # An on_tool_call hook said no: the notice is the call's result
+            # (the model reacts to it), and the call never runs.
+            for tc in valid_tool_calls:
+                if tc["id"] in blocked:
+                    self.db.add(
+                        Message(chat_id=chat_id, role="tool", content=blocked[tc["id"]],
+                                tool_call_id=tc["id"], name=tc["function"]["name"])
+                    )
+                    yield {"type": "tool_end", "tool_call_id": tc["id"], "name": tc["function"]["name"], "result": blocked[tc["id"]]}
+            await self.db.commit()
+            valid_tool_calls = [tc for tc in valid_tool_calls if tc["id"] not in blocked]
 
         # Cooperative interrupt (issue #142): boundary check before executing
         # this round's tools. Synthetic tool results keep the transcript
@@ -1396,15 +1435,21 @@ class MessageService:
         # reads back, so a replaced or blocked result never reaches it.
         # Sinas' own notices (rejected, interrupted, timed out) aren't
         # screened: no outside text comes in through them.
+        # A result a hook holds for the person's decision isn't stored yet:
+        # the round suspends on it below, like an ask_user question.
         result_screen = await ToolResultScreen.for_chat(self.db, chat_id, user_id)
+        held_results: list[tuple[dict[str, Any], Any]] = []  # (tool call, verdict)
 
-        async def _screened(res: tuple[str, str, str], tc: dict[str, Any]) -> tuple[str, str, str]:
+        async def _screened(res: tuple[str, str, str], tc: dict[str, Any]):
             if result_screen is None:
                 return res
-            content = await result_screen.screen(
+            verdict = await result_screen.screen(
                 res[0], res[1], tc["function"].get("arguments", ""), res[2]
             )
-            return (res[0], res[1], content)
+            if verdict.held:
+                held_results.append((tc, verdict))
+                return None
+            return (res[0], res[1], verdict.content)
 
         # Execute parallel tools concurrently
         if parallel_calls:
@@ -1452,6 +1497,8 @@ class MessageService:
                 # tools still running go on meanwhile.
                 screened = await asyncio.gather(*(_screened(res, tc) for tc, res in finished))
                 for (tc, _), res in zip(finished, screened):
+                    if res is None:
+                        continue  # held for the person's decision
                     tool_results[tc["id"]] = res
                     # Save immediately before yielding
                     self.db.add(Message(chat_id=chat_id, role="tool", content=res[2], tool_call_id=res[0], name=res[1]))
@@ -1488,6 +1535,8 @@ class MessageService:
                 self.collection_converter, self.create_chat_with_agent,
             )
             res = await _screened(res, tc)
+            if res is None:
+                continue  # held for the person's decision
             # Save immediately before yielding
             self.db.add(Message(chat_id=chat_id, role="tool", content=res[2], tool_call_id=res[0], name=res[1]))
             await self.db.commit()
@@ -1521,7 +1570,7 @@ class MessageService:
         # Suspend the round on the deferred calls: checkpoint them as pending
         # completions and end this generator instead of blocking a worker
         # slot; the resume job continues once the last completion lands.
-        if delegate_calls or ask_user_calls or background_calls:
+        if delegate_calls or ask_user_calls or background_calls or held_results:
             from app.services import deferred_completions
             from app.services.delegation import (
                 current_delegation_depth,
@@ -1710,6 +1759,20 @@ class MessageService:
                     entry["expires_at"] = deadline
                 entries[tc["id"]] = entry
                 background_jobs.append((tc["id"], job_id, code, description))
+
+            # Results an on_tool_result hook holds for the person: asked like
+            # an ask_user question (approve / decline), answered over the
+            # same API (or the tool approval endpoint).
+            for tc, verdict in held_results:
+                entry = deferred_completions.result_review_entry(
+                    tool_name=tc["function"]["name"],
+                    arguments=tc["function"].get("arguments", ""),
+                    content=verdict.content,
+                    reason=verdict.reason,
+                    notice=verdict.notice,
+                )
+                entries[tc["id"]] = entry
+                ask_events.append(deferred_completions.review_event(tc["id"], entry))
 
             if entries:
                 # The channel the round's continuation streams on when it
@@ -1990,8 +2053,10 @@ class MessageService:
 
         final_tool_calls = tool_calls_list if tool_calls_list else None
 
+        call_verdicts = None
         if final_tool_calls:
             final_tool_calls = validate_tool_calls(final_tool_calls)
+            call_verdicts = await self._screen_tool_calls(chat_id, user_id, final_tool_calls)
             for tc in final_tool_calls:
                 args = safe_parse_arguments(tc["function"].get("arguments", ""))
                 tc["description"] = build_tool_status(tc["function"]["name"], args, status_templates)
@@ -2032,6 +2097,7 @@ class MessageService:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 tools=tools,
+                call_verdicts=call_verdicts,
             )
 
             if approval_needed:
@@ -2055,6 +2121,7 @@ class MessageService:
                 status_templates=status_templates,
                 depth=depth + 1,
                 agent_label=agent_label,
+                blocked_tool_calls=call_verdicts.blocked if call_verdicts else None,
             ):
                 yield result_chunk
             return

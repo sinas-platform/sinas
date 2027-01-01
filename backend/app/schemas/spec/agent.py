@@ -40,6 +40,7 @@ class CollectionRef(BaseModel):
 _HOOK_LISTS = {
     "onUserMessage": "on_user_message",
     "onAssistantMessage": "on_assistant_message",
+    "onToolCall": "on_tool_call",
     "onToolResult": "on_tool_result",
 }
 _HOOK_KEYS = {"onTimeout": "on_timeout", "async_": "async"}
