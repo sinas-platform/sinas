@@ -16,19 +16,22 @@
  *   `{key: expr}` hash) and warns before a switch that can't keep the value;
  * - expressions are free text with a picker of the references available at
  *   that position (run input fields, earlier step outputs, cursor, run);
- * - cursor / retry sections where the backend allows them.
+ * - cursor / retry sections where the backend allows them;
+ * - "run once per item" (forEach) on connector and function steps: the list,
+ *   its limits and error handling, with `item` / `index` offered in the input.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, Braces, ChevronDown, ChevronRight, Copy, Plus,
   SigmaSquare, Trash2, Type as TypeIcon,
 } from 'lucide-react';
-import type { InputMode, MappingRow, Step, StepType, SuggestionGroup } from './model';
+import type { InputMode, MappingRow, OnItemError, Step, StepType, SuggestionGroup } from './model';
 import {
   STEP_TYPES, deriveInputMode, duplicateRowKeys, duplicateStep, expressionSuggestions,
-  expressionToInput, extraKeys, inputSchemaFields, isEmptyInput, isPlainObject, inputToExpression, inputToRows,
-  literalTypeHint, moveStep, newStep, removeStep, replaceStep, rowsToInput, setStepKey,
-  stashFate, stepSummary, updateStep, validateSteps,
+  expressionToInput, extraKeys, inputSchemaFields, isEmptyInput, isForEach, isPlainObject, inputToExpression,
+  countFromText, inputToRows, isCountText, literalTypeHint, moveStep, newStep, readForEach, removeStep, replaceStep,
+  rowsToInput, setForEachOption, setStepKey, stashFate, stepOutputPath, stepSummary, toggleForEach, updateStep,
+  validateSteps,
 } from './model';
 import './steps-editor.css';
 
@@ -297,11 +300,12 @@ function availabilityHint(steps: Step[], index: number, inputSchema?: Record<str
   const input = fields.length
     ? `the run input (${fields.slice(0, 4).map((f) => `input.${f.name}`).join(', ')}${fields.length > 4 ? ', …' : ''})`
     : 'the run input (input — declare its fields under Run input)';
+  const item = isForEach(steps[index]) ? 'item (the current item), index (its position, from 0), ' : '';
   if (index === 0) {
-    return `First step: no earlier step outputs yet. It can use fixed values, ${input}, cursor and run.`;
+    return `First step: no earlier step outputs yet. It can use fixed values, ${item}${input}, cursor and run.`;
   }
-  const prior = steps.slice(0, index).map((s) => `steps.${s.name}.output`);
-  return `Can use fixed values, ${input}, ${prior.join(', ')}, cursor and run.`;
+  const prior = steps.slice(0, index).map((s) => stepOutputPath(s.name));
+  return `Can use fixed values, ${item}${input}, ${prior.join(', ')}, cursor and run.`;
 }
 
 interface PendingSwitch {
@@ -539,6 +543,7 @@ function CursorEditor({
 }) {
   const cursor = step.cursor;
   const otherHasCursor = steps.some((s, i) => i !== index && s.cursor);
+  const perItem = isForEach(step);
   return (
     <div className="pse-section">
       <div className="pse-section-head">
@@ -546,7 +551,7 @@ function CursorEditor({
           <input
             type="checkbox"
             checked={!!cursor}
-            disabled={!cursor && otherHasCursor}
+            disabled={!cursor && (otherHasCursor || perItem)}
             onChange={(e) =>
               onSteps(setStepKey(steps, index, 'cursor', e.target.checked ? { param: '', path: '' } : undefined))
             }
@@ -554,6 +559,9 @@ function CursorEditor({
           <span className="pse-section-title">Cursor</span>
         </label>
         {!cursor && otherHasCursor && <span className="pse-hint">another step already owns the cursor</span>}
+        {!cursor && !otherHasCursor && perItem && (
+          <span className="pse-hint">not available while the step runs once per item</span>
+        )}
       </div>
       {cursor && (
         <div className="pse-grid-3">
@@ -592,6 +600,105 @@ function CursorEditor({
   );
 }
 
+/** "Run once per item" (forEach) for connector and function steps. */
+function ForEachEditor({
+  step, index, steps, onSteps, inputSchema,
+}: {
+  step: Step;
+  index: number;
+  steps: Step[];
+  onSteps: (steps: Step[]) => void;
+  inputSchema?: Record<string, unknown>;
+}) {
+  const on = isForEach(step);
+  const view = readForEach(step);
+  // An empty concurrency means the server default; maxItems is required.
+  const concurrencyInvalid = !!view.concurrency.trim() && !isCountText(view.concurrency);
+  // The list is read before any item exists, so `item` isn't offered there.
+  const listSuggestions = expressionSuggestions(steps, index, inputSchema, false);
+  const set = (key: string, value: unknown) => onSteps(setForEachOption(steps, index, key, value));
+  const blocked = !on && !!step.cursor;
+
+  return (
+    <div className="pse-section">
+      <div className="pse-section-head">
+        <label className="pse-check">
+          <input
+            type="checkbox"
+            checked={on}
+            disabled={blocked}
+            // Turning it off and on again brings back what was there: the
+            // step itself remembers it (see toggleForEach).
+            onChange={(e) => onSteps(toggleForEach(steps, index, e.target.checked))}
+          />
+          <span className="pse-section-title">Run once per item</span>
+        </label>
+        {blocked && <span className="pse-hint">not available while the step has a cursor</span>}
+      </div>
+      {on && (
+        <>
+          <span className="pse-hint">
+            The input below is built for each item, with item (the current item) and index (its
+            position, from 0). The step's output is a list with one result per item, in list order.
+          </span>
+          <Field label="List to go through" hint="An expression that gives a list; if it gives nothing (null), no items run">
+            <ExpressionInput
+              value={view.items}
+              onChange={(v) => set('items.$', v)}
+              suggestions={listSuggestions}
+              placeholder="steps.fetch.output.body.ids"
+              invalid={!view.items.trim()}
+            />
+          </Field>
+          <div className="pse-foreach-options">
+            {/* Text, not type="number": a number input reports '' for an entry
+                it can't parse, which would read as "cleared". A wrong entry is
+                kept on the step and reported with the step's other issues. */}
+            <Field label="Maximum items" hint="A longer list fails the step">
+              <input
+                className={`pse-input pse-narrow${isCountText(view.maxItems) ? '' : ' pse-invalid'}`}
+                inputMode="numeric"
+                value={view.maxItems}
+                onChange={(e) => set('maxItems', countFromText(e.target.value))}
+              />
+            </Field>
+            <Field label="Items at a time" hint="Empty uses the server default">
+              <input
+                className={`pse-input pse-narrow${concurrencyInvalid ? ' pse-invalid' : ''}`}
+                inputMode="numeric"
+                value={view.concurrency}
+                placeholder="default"
+                onChange={(e) => set('concurrency', countFromText(e.target.value))}
+              />
+            </Field>
+            <Field label="If an item fails">
+              <select
+                className="pse-input"
+                value={view.onItemError}
+                onChange={(e) => set('onItemError', e.target.value as OnItemError)}
+              >
+                <option value="fail">Stop and fail the step</option>
+                <option value="skip">Leave it out and go on</option>
+              </select>
+            </Field>
+          </div>
+          <label className="pse-check">
+            <input
+              type="checkbox"
+              checked={view.distinct}
+              onChange={(e) => set('distinct', e.target.checked)}
+            />
+            <span className="pse-label">Skip repeated items (keeps the first)</span>
+          </label>
+          {view.extra.length > 0 && (
+            <span className="pse-hint">Also kept as is (edit in JSON view): {view.extra.join(', ')}</span>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 function RetryEditor({
   step, index, steps, onSteps,
 }: {
@@ -604,7 +711,7 @@ function RetryEditor({
   const attempts = retry.maxAttempts ?? 1;
   return (
     <div className="pse-inline-fields">
-      <Field label="Retry attempts">
+      <Field label="Retry attempts" hint={isForEach(step) ? 'for each item' : undefined}>
         <input
           className="pse-input pse-narrow"
           type="number"
@@ -673,6 +780,7 @@ function StepBody({
               />
             </Field>
           </div>
+          <ForEachEditor step={step} index={index} steps={steps} onSteps={onSteps} inputSchema={inputSchema} />
           <InputEditor step={step} index={index} steps={steps} onSteps={onSteps} inputSchema={inputSchema} />
           <CursorEditor step={step} index={index} steps={steps} onSteps={onSteps} />
           <div className="pse-inline-fields">
@@ -704,6 +812,7 @@ function StepBody({
               placeholder="gmail/extract-messages"
             />
           </Field>
+          <ForEachEditor step={step} index={index} steps={steps} onSteps={onSteps} inputSchema={inputSchema} />
           <InputEditor step={step} index={index} steps={steps} onSteps={onSteps} inputSchema={inputSchema} />
           <CursorEditor step={step} index={index} steps={steps} onSteps={onSteps} />
           <RetryEditor step={step} index={index} steps={steps} onSteps={onSteps} />

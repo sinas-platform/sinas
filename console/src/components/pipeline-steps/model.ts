@@ -36,8 +36,8 @@ export const STEP_TYPES: StepTypeInfo[] = [
 /** Step-level keys the visual editor models per type; anything else is shown
  * as preserved "extra" keys and only editable in per-step JSON mode. */
 const MODELED_KEYS: Record<StepType, string[]> = {
-  connector: ['name', 'type', 'connector', 'operation', 'input', 'input.$', 'cursor', 'retry', 'allowStatuses'],
-  function: ['name', 'type', 'function', 'input', 'input.$', 'cursor', 'retry'],
+  connector: ['name', 'type', 'connector', 'operation', 'input', 'input.$', 'cursor', 'retry', 'allowStatuses', 'forEach'],
+  function: ['name', 'type', 'function', 'input', 'input.$', 'cursor', 'retry', 'forEach'],
   agent: ['name', 'type', 'agent', 'input', 'input.$', 'message', 'message.$'],
   query: ['name', 'type', 'query', 'input', 'input.$', 'retry'],
   load: ['name', 'type', 'connection', 'table', 'primaryKey.$', 'items.$', 'retry'],
@@ -119,6 +119,132 @@ export function setStepKey(steps: Step[], index: number, key: string, value: any
   else step[key] = value;
   next[index] = step;
   return next;
+}
+
+// ---------------------------------------------------------------------------
+// forEach: run a connector/function step once per item of a list
+//
+// Shape: `forEach: {items.$, maxItems, concurrency?, distinct?, onItemError?}`.
+// The step's input is evaluated per item with `item` and `index` bound; the
+// output is an array of per-item results. forEach and cursor can't share a
+// step. Keys the form doesn't know stay in the object untouched.
+// ---------------------------------------------------------------------------
+
+export const FOREACH_STEP_TYPES: StepType[] = ['connector', 'function'];
+export const ON_ITEM_ERROR = ['fail', 'skip'] as const;
+export type OnItemError = (typeof ON_ITEM_ERROR)[number];
+const FOREACH_KEYS = ['items.$', 'maxItems', 'concurrency', 'distinct', 'onItemError'];
+/** maxItems a newly enabled forEach starts with (the backend requires one). */
+export const DEFAULT_MAX_ITEMS = 100;
+
+export function supportsForEach(step: Step): boolean {
+  return FOREACH_STEP_TYPES.includes(step.type);
+}
+
+/** True when the step runs once per item (forEach present on a step type
+ * that allows it). */
+export function isForEach(step: Step): boolean {
+  return supportsForEach(step) && 'forEach' in step && step.forEach !== undefined;
+}
+
+export interface ForEachView {
+  items: string;
+  /** Text for the number fields: '' when absent or not a number. */
+  maxItems: string;
+  concurrency: string;
+  distinct: boolean;
+  onItemError: OnItemError;
+  /** forEach keys the form doesn't edit; kept as they are. */
+  extra: string[];
+}
+
+/** What the form shows for a step's forEach. Tolerates a malformed value
+ * (the backend reports it); a non-object reads as empty. */
+export function readForEach(step: Step): ForEachView {
+  const fe = isPlainObject(step.forEach) ? step.forEach : {};
+  // A number shows as itself; text is an entry that isn't a whole number yet
+  // (see countFromText) and shows as typed so it can be corrected.
+  const num = (v: unknown) => (typeof v === 'number' ? String(v) : typeof v === 'string' ? v : '');
+  return {
+    items: typeof fe['items.$'] === 'string' ? fe['items.$'] : '',
+    maxItems: num(fe.maxItems),
+    concurrency: num(fe.concurrency),
+    distinct: fe.distinct === true,
+    onItemError: fe.onItemError === 'skip' ? 'skip' : 'fail',
+    extra: Object.keys(fe).filter((k) => !FOREACH_KEYS.includes(k)),
+  };
+}
+
+/** A whole number from a number field; undefined for '' or anything else. */
+export function parseCount(text: string): number | undefined {
+  const trimmed = text.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  return parseInt(trimmed, 10);
+}
+
+/** What a count field stores for its text: nothing for an empty field (the
+ * key is removed), the number for a whole number, and otherwise the text as
+ * typed. A half-typed or wrong entry (`1.5`, `-`) therefore never removes
+ * the key and falls back to a default; it stays on the step, where
+ * validation (here and on the server) refuses it until it's corrected. */
+export function countFromText(text: string): number | string | undefined {
+  if (!text.trim()) return undefined;
+  return parseCount(text) ?? text;
+}
+
+/** True when a count field's text is a whole number of at least 1. */
+export function isCountText(text: string): boolean {
+  return (parseCount(text) ?? 0) >= 1;
+}
+
+/** Set one forEach option, keeping every other key (and key order); an
+ * undefined value removes the key. Defaults are written as absent:
+ * `distinct: false` and `onItemError: 'fail'` remove the key. */
+export function setForEachOption(steps: Step[], index: number, key: string, value: unknown): Step[] {
+  const current = steps[index].forEach;
+  const fe: Record<string, unknown> = isPlainObject(current) ? { ...current } : {};
+  const isDefault = (key === 'distinct' && value === false) || (key === 'onItemError' && value === 'fail');
+  if (value === undefined || isDefault) delete fe[key];
+  else fe[key] = value;
+  return setStepKey(steps, index, 'forEach', fe);
+}
+
+/** Where a turned-off forEach waits until it's turned back on. A symbol key
+ * on the step object itself: edits copy it along (object spread copies
+ * symbol keys), moves carry it with the step, it never reaches the saved
+ * JSON (JSON.stringify skips symbols), and it's gone once the step is
+ * deleted or replaced (type change, JSON edit) — so a step that later takes
+ * the same name or position never inherits it. */
+const FOREACH_OFF: unique symbol = Symbol('forEach turned off');
+
+type Remembering = Step & { [FOREACH_OFF]?: unknown };
+
+/** Turn per-item running off (the step remembers its forEach) or on
+ * (restoring what it remembers, else a starter). A step with forEach can't
+ * keep a cursor, so turning it on is refused while the step has one. */
+export function toggleForEach(steps: Step[], index: number, on: boolean): Step[] {
+  const step: Remembering = steps[index];
+  if (!on) {
+    if (step.forEach === undefined) return steps;
+    const next: Remembering = { ...step };
+    delete next.forEach;
+    next[FOREACH_OFF] = step.forEach;
+    return replaceStep(steps, index, next);
+  }
+  if (!supportsForEach(step) || step.cursor) return steps;
+  const remembered = step[FOREACH_OFF];
+  const value = isPlainObject(remembered) ? remembered : { 'items.$': '', maxItems: DEFAULT_MAX_ITEMS };
+  // Placed before the input it applies to, as it's usually written. Only
+  // string keys are copied, so the remembered value is used up here.
+  const keys = Object.keys(step).filter((k) => k !== 'forEach');
+  const at = keys.findIndex((k) => k === 'input' || k === 'input.$');
+  const next = {} as Step;
+  keys.forEach((k, i) => {
+    if (i === at) next.forEach = value;
+    next[k] = step[k];
+  });
+  if (at === -1) next.forEach = value;
+  return replaceStep(steps, index, next);
 }
 
 // ---------------------------------------------------------------------------
@@ -419,6 +545,13 @@ function fieldPath(root: string, name: string): string {
   return IDENT_RE.test(name) ? `${root}.${name}` : `${root}.${JSON.stringify(name)}`;
 }
 
+/** A JMESPath reference to a step's output. Step names may contain `-`,
+ * which a bare JMESPath identifier can't, so those are quoted:
+ * `steps."get-messages".output`. */
+export function stepOutputPath(name: string): string {
+  return `${fieldPath('steps', name)}.output`;
+}
+
 export interface SuggestionGroup {
   label: string;
   options: string[];
@@ -430,17 +563,35 @@ const OUTPUT_FIELDS: Partial<Record<StepType, string[]>> = {
   load: ['upserted'],
 };
 
-/** Insertable references for the expression picker at step `index`. */
-export function expressionSuggestions(steps: Step[], index: number, inputSchema?: any): SuggestionGroup[] {
-  const groups: SuggestionGroup[] = [
+/** What one forEach result holds, per step type. */
+const FOREACH_OUTPUT_FIELDS: Partial<Record<StepType, string[]>> = {
+  connector: ['body', 'statusCode', 'index'],
+  function: ['output', 'index'],
+};
+
+/** Insertable references for the expression picker at step `index`. The
+ * current item (`item`, `index`) is offered for a forEach step's input;
+ * pass `withItem: false` for expressions evaluated before the items exist
+ * (the forEach list itself). */
+export function expressionSuggestions(
+  steps: Step[], index: number, inputSchema?: any, withItem = true
+): SuggestionGroup[] {
+  const groups: SuggestionGroup[] = [];
+  const current = steps[index];
+  if (withItem && current && isForEach(current)) {
+    groups.push({ label: 'Current item', options: ['item', 'index'] });
+  }
+  groups.push(
     { label: 'Run input', options: ['input', ...inputSchemaFields(inputSchema).map((f) => fieldPath('input', f.name))] },
-  ];
+  );
   const prior = steps.slice(0, index).filter((s) => s.name);
   if (prior.length) {
     groups.push({
       label: 'Earlier steps',
       options: prior.flatMap((s) => {
-        const out = `steps.${s.name}.output`;
+        const out = stepOutputPath(s.name);
+        // A forEach step's output is a list of per-item results.
+        if (isForEach(s)) return [out, ...(FOREACH_OUTPUT_FIELDS[s.type] ?? []).map((f) => `${out}[].${f}`)];
         return [out, ...(OUTPUT_FIELDS[s.type] ?? []).map((f) => `${out}.${f}`)];
       }),
     });
@@ -487,6 +638,10 @@ const REF_FIELD: Partial<Record<StepType, string>> = {
   query: 'query',
 };
 
+function isPositiveInt(v: unknown): boolean {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 1;
+}
+
 export function validateSteps(steps: Step[]): StepIssue[] {
   const issues: StepIssue[] = [];
   const names = steps.map((s) => s.name);
@@ -509,6 +664,28 @@ export function validateSteps(steps: Step[]): StepIssue[] {
       if (!step['items.$']) issues.push({ index: i, message: 'items expression is required' });
       if (!step['primaryKey.$']) issues.push({ index: i, message: 'primaryKey expression is required' });
     }
+    if (isForEach(step)) {
+      const fe = step.forEach;
+      if (!isPlainObject(fe)) {
+        issues.push({ index: i, message: 'Run once per item needs a list and a maximum' });
+      } else {
+        if (typeof fe['items.$'] !== 'string' || !fe['items.$'].trim()) {
+          issues.push({ index: i, message: 'Choose the list to go through' });
+        }
+        if (!isPositiveInt(fe.maxItems)) {
+          issues.push({ index: i, message: 'Maximum items must be a whole number of at least 1' });
+        }
+        if ('concurrency' in fe && !isPositiveInt(fe.concurrency)) {
+          issues.push({ index: i, message: 'Items at a time must be a whole number of at least 1' });
+        }
+        if ('onItemError' in fe && !(ON_ITEM_ERROR as readonly string[]).includes(fe.onItemError)) {
+          issues.push({ index: i, message: "If an item fails must be 'fail' or 'skip'" });
+        }
+      }
+      if (step.cursor) {
+        issues.push({ index: i, message: 'A step that runs once per item can’t have a cursor; put it on the step that fetches the list' });
+      }
+    }
     const cursorSteps = steps.filter((s) => s.cursor);
     if (cursorSteps.length > 1 && step.cursor && cursorSteps[0] !== step) {
       issues.push({ index: i, message: 'Only one step may declare cursor config' });
@@ -519,6 +696,11 @@ export function validateSteps(steps: Step[]): StepIssue[] {
 
 /** One-line summary for a collapsed step card. */
 export function stepSummary(step: Step): string {
+  const base = baseSummary(step);
+  return isForEach(step) ? `${base} · per item` : base;
+}
+
+function baseSummary(step: Step): string {
   switch (step.type) {
     case 'connector':
       return [step.connector, step.operation].filter(Boolean).join(' · ') || 'not configured';
