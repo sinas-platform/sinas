@@ -452,7 +452,8 @@ async def test_a_run_that_cannot_be_queued_completes_its_entry_with_the_error(db
     async def boom(*args, **kwargs):
         raise RuntimeError("queue down")
 
-    async def fake_complete(pid, tool_call_id, content, *, user_token, resume_channel_id=None):
+    async def fake_complete(pid, tool_call_id, content, *, user_token, resume_channel_id=None, screen=True):
+        assert screen is False  # Sinas' own notice: nothing for on_tool_result hooks
         completed.append((pid, tool_call_id, json.loads(content)))
         return {"status": "completed", "resumed": True}
 

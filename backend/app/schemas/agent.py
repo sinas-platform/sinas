@@ -66,7 +66,7 @@ class HookConfig(BaseModel):
         description="Behavior on timeout: 'block' stops the pipeline, 'passthrough' continues"
     )
 
-    model_config = {"populate_by_name": True}
+    model_config = {"populate_by_name": True, "extra": "forbid"}
 
 
 class AgentHooks(BaseModel):
@@ -74,6 +74,12 @@ class AgentHooks(BaseModel):
 
     on_user_message: list[HookConfig] = Field(default_factory=list)
     on_assistant_message: list[HookConfig] = Field(default_factory=list)
+    # Every tool result, before the model sees it: a sync hook may replace
+    # it or block it (the model then gets a short notice instead).
+    on_tool_result: list[HookConfig] = Field(default_factory=list)
+
+    # A misspelt hook list would never run: refused, not dropped.
+    model_config = {"extra": "forbid"}
 
 
 def _refuse_adaptable(data: Any) -> Any:

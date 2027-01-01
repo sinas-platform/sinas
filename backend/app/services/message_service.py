@@ -28,7 +28,7 @@ from app.services.component_tools import ComponentToolConverter
 from app.services.connector_tools import ConnectorToolConverter
 from app.utils.schema import validate_with_coercion
 from app.services.content_tokens import strip_base64_data, refresh_message_tokens  # noqa: F401 — re-exported
-from app.services.hook_service import run_hooks, HookResult
+from app.services.hook_service import run_hooks, HookResult, ToolResultScreen
 from app.services.tool_result_store import save_tool_result
 from app.services import workbench_refs
 from app.services.deferred_completions import ROUND_SUSPENDED, SUSPENSION_EVENT_TYPES
@@ -1391,6 +1391,21 @@ class MessageService:
 
         tool_results: dict[str, tuple[str, str, str]] = {}
 
+        # The agent's on_tool_result hooks see every result a tool run
+        # produced before it is stored — the stored row is what the model
+        # reads back, so a replaced or blocked result never reaches it.
+        # Sinas' own notices (rejected, interrupted, timed out) aren't
+        # screened: no outside text comes in through them.
+        result_screen = await ToolResultScreen.for_chat(self.db, chat_id, user_id)
+
+        async def _screened(res: tuple[str, str, str], tc: dict[str, Any]) -> tuple[str, str, str]:
+            if result_screen is None:
+                return res
+            content = await result_screen.screen(
+                res[0], res[1], tc["function"].get("arguments", ""), res[2]
+            )
+            return (res[0], res[1], content)
+
         # Execute parallel tools concurrently
         if parallel_calls:
             for tc in parallel_calls:
@@ -1424,22 +1439,24 @@ class MessageService:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
+                finished = []
                 for task in done:
                     tc = pending_tasks.pop(task)
                     try:
                         res = task.result()
-                        tool_results[tc["id"]] = res
-                        # Save immediately before yielding
-                        self.db.add(Message(chat_id=chat_id, role="tool", content=res[2], tool_call_id=res[0], name=res[1]))
-                        await self.db.commit()
-                        yield {"type": "tool_end", "tool_call_id": tc["id"], "name": tc["function"]["name"], "result": res[2]}
                     except Exception as e:
                         print(f"❌ Tool {tc['function']['name']} failed: {e}", flush=True)
-                        error_content = json.dumps({"error": str(e)})
-                        tool_results[tc["id"]] = (tc["id"], tc["function"]["name"], error_content)
-                        self.db.add(Message(chat_id=chat_id, role="tool", content=error_content, tool_call_id=tc["id"], name=tc["function"]["name"]))
-                        await self.db.commit()
-                        yield {"type": "tool_end", "tool_call_id": tc["id"], "name": tc["function"]["name"], "result": error_content}
+                        res = (tc["id"], tc["function"]["name"], json.dumps({"error": str(e)}))
+                    finished.append((tc, res))
+                # Results that finished together are screened together; the
+                # tools still running go on meanwhile.
+                screened = await asyncio.gather(*(_screened(res, tc) for tc, res in finished))
+                for (tc, _), res in zip(finished, screened):
+                    tool_results[tc["id"]] = res
+                    # Save immediately before yielding
+                    self.db.add(Message(chat_id=chat_id, role="tool", content=res[2], tool_call_id=res[0], name=res[1]))
+                    await self.db.commit()
+                    yield {"type": "tool_end", "tool_call_id": tc["id"], "name": tc["function"]["name"], "result": res[2]}
 
                 # Check if we've exceeded the deadline
                 if asyncio.get_event_loop().time() >= deadline and pending_tasks:
@@ -1470,6 +1487,7 @@ class MessageService:
                 self.skill_converter, self.component_converter,
                 self.collection_converter, self.create_chat_with_agent,
             )
+            res = await _screened(res, tc)
             # Save immediately before yielding
             self.db.add(Message(chat_id=chat_id, role="tool", content=res[2], tool_call_id=res[0], name=res[1]))
             await self.db.commit()
@@ -1764,6 +1782,7 @@ class MessageService:
                                 str(row.id), tool_call_id,
                                 json.dumps({"job_id": job_id, "error": f"Background run could not be queued: {e}"}),
                                 user_token=user_token,
+                                screen=False,  # Sinas' own notice
                             )
                             yield {
                                 "type": "background_job_failed",

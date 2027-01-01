@@ -217,6 +217,54 @@ async def suspend_round(
     return row
 
 
+async def _screened_content(pending_completion_id: str, tool_call_id: str, content: str) -> str:
+    """`content` as the agent's on_tool_result hooks leave it — before the
+    locked write, so a slow hook never holds the checkpoint row. A
+    completion that turns out not to be pending is left alone (the locked
+    write below no-ops it anyway)."""
+    from app.core.database import AsyncSessionLocal
+    from app.models.chat import Message
+    from app.models.pending_completion import PendingCompletion
+    from app.services.hook_service import ToolResultScreen
+
+    try:
+        async with AsyncSessionLocal() as db:
+            row = (
+                await db.execute(
+                    select(PendingCompletion).where(PendingCompletion.id == pending_completion_id)
+                )
+            ).scalar_one_or_none()
+            entry = (row.pending or {}).get(tool_call_id) if row else None
+            if entry is None:
+                return content
+            screen = await ToolResultScreen.for_chat(db, row.chat_id, row.user_id)
+            if screen is None:
+                return content
+            tool_name = get_completer(entry_kind(entry)).tool_message_name(entry) or ""
+            # The call's arguments, from the assistant message that made it.
+            arguments: Any = {}
+            calls = await db.execute(
+                select(Message.tool_calls)
+                .where(
+                    Message.chat_id == row.chat_id,
+                    Message.role == "assistant",
+                    Message.tool_calls.isnot(None),
+                )
+                .order_by(Message.created_at.desc())
+                .limit(10)
+            )
+            for tool_calls in calls.scalars():
+                call = next((tc for tc in tool_calls or [] if tc.get("id") == tool_call_id), None)
+                if call is not None:
+                    arguments = (call.get("function") or {}).get("arguments", "")
+                    tool_name = (call.get("function") or {}).get("name") or tool_name
+                    break
+    except Exception:
+        logger.exception("Could not prepare on_tool_result hooks for %s", tool_call_id)
+        return content
+    return await screen.screen(tool_call_id, tool_name, arguments, content)
+
+
 async def complete(
     pending_completion_id: str,
     tool_call_id: str,
@@ -224,6 +272,7 @@ async def complete(
     *,
     user_token: str,
     resume_channel_id: Optional[str] = None,
+    screen: bool = True,
 ) -> dict[str, Any]:
     """Record one finished completion; when it is the last, resume the round.
 
@@ -240,12 +289,19 @@ async def complete(
     arriving over the API long after the original stream closed (mirrors the
     approval flow's reconnect contract).
 
+    `screen`: run the agent's on_tool_result hooks over `content` first (a
+    sub-agent's reply, a background run's output, an answer); False for
+    the notices Sinas writes itself (a deadline passing).
+
     Returns {"status": "completed" | "not_found" | "unknown_tool_call",
     "resumed": bool, "channel_id": the resume channel when resumed}.
     """
     from app.core.database import AsyncSessionLocal
     from app.models.chat import Message
     from app.models.pending_completion import PendingCompletion
+
+    if screen:
+        content = await _screened_content(pending_completion_id, tool_call_id, content)
 
     async with AsyncSessionLocal() as db:
         result = await db.execute(
@@ -504,6 +560,7 @@ async def expire_due(now: Optional[datetime] = None) -> int:
             tool_call_id,
             completer.timeout_content(tool_call_id, entry),
             user_token="",
+            screen=False,
         )
         if outcome["status"] == "completed":
             resolved += 1

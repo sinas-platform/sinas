@@ -32,7 +32,7 @@ Agents are configurable AI assistants. Each agent has an LLM provider, a system 
 | `enabled_connectors` | Connectors available as tools. List of `{"connector": "namespace/name", "operations": [...], "parameters": {"op_name": {"param": "value"}}}`. Parameters support Jinja2 templates and are locked (hidden from LLM). Supports wildcards: the entry's operations and parameters apply to every connector it matches. |
 | `enabled_mcp_servers` | [MCP servers](/build-resources/mcp-servers) whose tools the agent gets. `"namespace/name"` or `{"server": "namespace/name", "tools": ["glob", ...]}`. Supports wildcards: the entry's tool globs apply to every server it matches. |
 | `enabled_pipelines` | [Pipelines](/build-resources/pipelines) available as tools — only those marked `asTool`. Supports wildcards. Each becomes one semantic tool whose parameters are the pipeline's `inputSchema`. |
-| `hooks` | Message lifecycle hooks. `{"on_user_message": [...], "on_assistant_message": [...]}` |
+| `hooks` | Message lifecycle hooks. `{"on_user_message": [...], "on_assistant_message": [...], "on_tool_result": [...]}` |
 | `system_tools` | Platform capabilities. List of strings or config objects. See [System Tools](#system-tools). |
 | `tool_approvals` | Permission mode: which tool calls run unattended and which stop for the user's approval. `{"default": "auto"\|"ask", "rules": [{"match": "<glob over tool name>", "action": "auto"\|"ask"}]}`, first matching rule wins. Config key: `toolApprovals`. See [Way of Working](/build-resources/way-of-working#tool-approvals). |
 | `retention_days` | How long chats with this agent are kept after their last activity before they are archived and deleted: `null` = the deployment default, `0` = keep forever (`"never"` in config), `N` = N days. Only applies when the operator has switched [chat retention](/admin/chat-retention) on. Changing it takes `sinas.retention.update:all`. Config key: `retentionDays`. |
@@ -94,15 +94,49 @@ enabledStores:
 
 Wildcards expand at tool discovery time, and every call is checked again at execution time against the agent's current list and the user's permissions, so a call can't reach anything discovery would not have offered.
 
-**Message hooks:** Functions that run before/after agent messages. Each hook has:
+**Message hooks:** Functions that run at fixed points of a chat:
+
+| Hook | Runs on |
+|---|---|
+| `on_user_message` | each message the user sends, before the agent sees it |
+| `on_assistant_message` | each final reply of the agent, before it is stored |
+| `on_tool_result` | each tool result, before the model sees it |
+
+Each hook has:
 - `function`: reference to a function (`namespace/name`)
 - `async`: if true, fire-and-forget (no impact on latency)
-- `on_timeout`: `block` (stop pipeline) or `passthrough` (continue) — sync hooks only
+- `on_timeout`: `block` or `passthrough` (continue) when the hook times out or fails — sync hooks only
 
-Hook functions receive `{"message": {"role": "...", "content": "..."}, "chat_id": "...", "agent": {"namespace": "...", "name": "..."}, "user_id": "..."}` and can return:
+Hooks of one list run in order, each on what the one before left. Hook functions receive `{"message": {"role": "...", "content": "..."}, "chat_id": "...", "agent": {"namespace": "...", "name": "..."}, "session_key": "...", "user_id": "..."}` and can return:
 - `{"content": "..."}` to mutate the message
 - `{"block": true, "reply": "..."}` to stop the pipeline
 - `null` to pass through unchanged
+
+A hook list other than these three, or an entry with an unknown field or an `on_timeout` other than `block` / `passthrough`, is refused when the agent is saved (through the API, config apply or a package), so a misspelt hook never silently does nothing. Hooks are a package author's: an overlay can't change them.
+
+**Tool result hooks:** Most outside text reaches an agent through its tools — a connector read, a function's output, an MCP server, a web page, another agent's reply. `on_tool_result` hooks see each of those results before the model does, so a screening function (a prompt-injection classifier, a redactor) can check them as it checks what the user sends.
+
+They run on every result a tool produced: function, query, connector, MCP and system tools; parallel and sequential calls; streamed and non-streamed sends and queued turns; the round an approval resumes; and results that arrive later — an `ask_user` answer, a background run the agent waited on, a sub-agent's reply. Notices Sinas writes itself (a call the user rejected, an interrupted round, a call or question that timed out) aren't screened.
+
+The payload is the one above with `"message": {"role": "tool", "content": "<the result>"}` and the call the result answers:
+
+```json
+{
+  "message": {"role": "tool", "content": "{\"subject\": \"Invoice\", \"body\": \"...\"}"},
+  "tool": {"name": "mail__read_message", "tool_call_id": "call_abc", "arguments": {"id": "42"}},
+  "chat_id": "...", "agent": {"namespace": "support", "name": "triage"},
+  "session_key": null, "user_id": "..."
+}
+```
+
+What a sync hook returns decides what the model sees:
+- `null` or `{}`: the result, unchanged
+- `{"content": "..."}`: this text instead (wrap it, redact it); a non-text value is sent as JSON
+- `{"block": true, "reply": "..."}`: the `reply` instead of the result (`Tool result blocked by hook` without one). Only this result is withheld: the chat goes on and the model can react to the notice.
+
+With `on_timeout: block`, a hook that times out or fails withholds the result the same way (`Tool result blocked: hook 'ns/name' timed out`); with `passthrough` the result goes on as if that hook had passed it. An async hook gets the same payload but can't change the result.
+
+The chat history stores what the model saw — the replaced text or the notice — so later turns, the chat's messages in the API and console, and the `tool_end` stream event all show the screened result, never the original. The tool's raw output stays where the run itself is recorded (a function's execution, the tool call's trace span).
 
 ```yaml
 agents:
@@ -116,6 +150,10 @@ agents:
         - function: default/pii-filter
           async: false
           onTimeout: passthrough
+      onToolResult:
+        - function: default/injection-screen
+          async: false
+          onTimeout: block
 ```
 
 **Management endpoints:**
