@@ -227,7 +227,11 @@ async def apply_startup_config(db, config_file: str) -> ConfigApplyResponse:
             owner_user_id = str(any_user.id)
 
     if not owner_user_id:
-        raise RuntimeError("No users found in database — cannot apply config")
+        raise RuntimeError(
+            "No users found in database — cannot apply config. Set SUPERADMIN_EMAIL "
+            "(Helm: superadminEmail) so the first boot has an admin to own what the "
+            "config creates; the backend creates that user at its startup"
+        )
 
     with open(config_file) as f:
         config_yaml = f.read()

@@ -77,7 +77,70 @@ spec:
       valueFromEnv: GOOGLE_CLIENT_SECRET   # the variable, set in the backend's environment
 ```
 
-An apply through the API, the console or the CLI refuses a config with `valueFromEnv`, and no apply ever reads one of Sinas's own settings. See [Values from the environment](/build-resources/secrets#values-from-the-environment-valuefromenv).
+An LLM provider's key works the same way, with `apiKeyFromEnv` on the provider in place of `apiKey` ([LLM Providers](/configure/llm-providers#key-from-the-environment-apikeyfromenv)). An apply through the API, the console or the CLI refuses a config with `valueFromEnv` or `apiKeyFromEnv`, and no apply ever reads one of Sinas's own settings. See [Values from the environment](/build-resources/secrets#values-from-the-environment-valuefromenv).
+
+**A whole deployment from one file, with no secret in it:**
+
+LLM providers, sign-in, roles and users, applied at startup. The provider's key and the identity provider's client secret come from the backend's environment; the file holds only the variables' names, so it can live in git or a ConfigMap.
+
+```yaml
+apiVersion: sinas.co/v1
+kind: SinasConfig
+metadata:
+  name: platform
+spec:
+  llmProviders:
+    - name: openai
+      type: openai
+      apiKeyFromEnv: OPENAI_API_KEY        # the key, from the backend's environment
+      models: [gpt-4o, gpt-4o-mini]
+      defaultModel: gpt-4o
+      isDefault: true
+
+  secrets:
+    - name: SSO_CLIENT_SECRET
+      valueFromEnv: SSO_CLIENT_SECRET      # the identity provider's client secret
+      description: OIDC client secret
+
+  roles:
+    - name: Analysts
+      description: Chat with every agent
+      permissions:
+        - key: sinas.agents/*/*.read:all
+          value: true
+        - key: sinas.agents/*/*.chat:all
+          value: true
+
+  identityProviders:
+    - name: company-sso
+      displayName: Company SSO
+      issuer: https://login.example.com
+      clientId: sinas
+      clientSecret: SSO_CLIENT_SECRET      # the secret above, by name
+      groupsClaim: groups
+      allowedDomains: [example.com]
+      autoProvision: true
+      roleMappings:
+        - group: sinas-analysts
+          roles: [Analysts]
+
+  users:
+    - email: ops@example.com
+      roles: [Admins]
+```
+
+```bash
+# The backend's environment (on Kubernetes: extraEnv with secretKeyRef)
+CONFIG_FILE=/etc/sinas/config/sinas-config.yaml
+AUTO_APPLY_CONFIG=true
+SUPERADMIN_EMAIL=admin@example.com   # Helm: superadminEmail; not a user the file declares
+OPENAI_API_KEY=...
+SSO_CLIENT_SECRET=...
+```
+
+What a startup apply creates is owned by the first admin, so a fresh database needs one before the first apply: set `SUPERADMIN_EMAIL` (Helm: `superadminEmail`), and the backend creates that admin at startup. Use an address the file doesn't declare under `users` (config manages only users it created). Without any user, the apply fails with "No users found" and the boot stops; on the very first start in the split profile the scheduler may stop once if it runs before the backend has created the admin, and succeeds on its restart.
+
+Each boot applies it again: unchanged values change nothing, and a rotated `OPENAI_API_KEY` or `SSO_CLIENT_SECRET` is applied as an update on the next start. A provider, role or identity provider someone already made by hand under the same name is taken over by the file; a user is not (config manages only the users it created, so an existing user of that email is left as it is, with a warning). On Kubernetes, put the document in the chart's `config:` value, or in a Secret with `config.existingSecret` ([Startup config](/getting-started/kubernetes#startup-config)).
 
 **Apply via API:**
 

@@ -68,7 +68,7 @@ class SecretApplier(ResourceApplier[SecretSpec]):
             )
         rest = {k: v for k, v in declared.items() if k != "valueFromEnv"}
         try:
-            value = resolve_value_from_env(str(declared.get("name")), env_name)
+            value = resolve_value_from_env(f"Secret '{declared.get('name')}'", env_name)
         except ValueFromEnvError as e:
             raise ApplierError(str(e)) from None
         return {**rest, "value": value}

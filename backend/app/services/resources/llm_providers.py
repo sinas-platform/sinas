@@ -7,6 +7,10 @@ declare isActive. Packages never declare providers.
 A pricingProvider the deployment ratecard has no models for is applied (the
 ratecard changes) with a warning from config apply; the console shows the
 same from the ratecard view.
+
+`apiKeyFromEnv` (config only) takes the key from the backend's environment
+on the startup apply, as a secret's `valueFromEnv` does
+(app/core/secret_env.py); every other apply refuses it.
 """
 
 from __future__ import annotations
@@ -17,9 +21,15 @@ from typing import Any, Iterable, Optional
 from sqlalchemy import select
 
 from app.core.encryption import encryption_service
+from app.core.secret_env import ValueFromEnvError, resolve_value_from_env
 from app.models.llm_provider import LLMProvider
 from app.schemas.spec.llm_provider import LLMProviderSpec, ModelPricing
-from app.services.resources.base import ApplyContext, ApplyResult, ResourceApplier
+from app.services.resources.base import (
+    ApplierError,
+    ApplyContext,
+    ApplyResult,
+    ResourceApplier,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +63,28 @@ class LLMProviderApplier(ResourceApplier[LLMProviderSpec]):
 
     def config_key(self, item: Any) -> str:
         return item.name
+
+    def declared_from_config(self, declared: dict[str, Any], ctx: ApplyContext) -> dict[str, Any]:
+        """`apiKeyFromEnv` becomes the key, read from this process's
+        environment: on the startup apply only. From here on it is a key like
+        any other (encrypted, redacted in changes and history), so an
+        unchanged variable leaves the provider unchanged and a rotated one is
+        an update."""
+        env_name = declared.get("apiKeyFromEnv")
+        if env_name is None:
+            return declared
+        resource = f"LLM provider '{declared.get('name')}'"
+        if not ctx.allow_value_from_env:
+            raise ApplierError(
+                f"{resource}: apiKeyFromEnv is only read by the startup apply "
+                "(CONFIG_FILE with AUTO_APPLY_CONFIG)."
+            )
+        rest = {k: v for k, v in declared.items() if k != "apiKeyFromEnv"}
+        try:
+            key = resolve_value_from_env(resource, env_name, "apiKeyFromEnv")
+        except ValueFromEnvError as e:
+            raise ApplierError(str(e)) from None
+        return {**rest, "apiKey": key}
 
     async def find(self, ctx: ApplyContext, key: str) -> LLMProvider | None:
         return (

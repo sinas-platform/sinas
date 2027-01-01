@@ -1,5 +1,6 @@
-"""`valueFromEnv` on a config secret: its value read from the backend's own
-environment when the startup apply (CONFIG_FILE + AUTO_APPLY_CONFIG) runs.
+"""`valueFromEnv` on a config secret (and `apiKeyFromEnv` on a config LLM
+provider): the value read from the backend's own environment when the
+startup apply (CONFIG_FILE + AUTO_APPLY_CONFIG) runs.
 
 What a deployment declares as code (identity providers, connectors) often
 needs a credential. With `valueFromEnv` the file names an environment
@@ -110,31 +111,35 @@ class ValueFromEnvError(ValueError):
     secret and the variable, never a value."""
 
 
-def check_env_name(env_name: str) -> None:
+def check_env_name(env_name: str, field: str = "valueFromEnv") -> None:
     """Refuse a name that isn't a variable name, or that is one of Sinas's
-    own. Raises ValueFromEnvError."""
+    own. `field` is the config field that names it, for the message.
+    Raises ValueFromEnvError."""
     if not re.match(ENV_NAME_PATTERN, env_name):
         raise ValueFromEnvError(
-            f"valueFromEnv '{env_name}' is not an environment variable name: use letters, "
+            f"{field} '{env_name}' is not an environment variable name: use letters, "
             "digits and _, not starting with a digit."
         )
     if is_denied(env_name):
         raise ValueFromEnvError(
-            f"valueFromEnv '{env_name}' names one of Sinas's own settings, which are never "
-            "readable through config. Give the secret its own variable."
+            f"{field} '{env_name}' names one of Sinas's own settings, which are never "
+            "readable through config. Give the value its own variable."
         )
 
 
-def resolve_value_from_env(secret_name: str, env_name: str) -> str:
+def resolve_value_from_env(
+    resource: str, env_name: str, field: str = "valueFromEnv"
+) -> str:
     """The value of `env_name` in this process's environment, for the startup
-    apply. Refuses Sinas's own settings and a variable that is unset or
-    empty. Raises ValueFromEnvError."""
-    check_env_name(env_name)
+    apply. `resource` names what it is for ("Secret 'x'", "LLM provider 'y'")
+    and `field` the config field, for the messages. Refuses Sinas's own
+    settings and a variable that is unset or empty. Raises ValueFromEnvError."""
+    check_env_name(env_name, field)
     value = os.environ.get(env_name)
     if not value:
         state = "is not set" if value is None else "is empty"
         raise ValueFromEnvError(
-            f"Secret '{secret_name}': environment variable '{env_name}' (valueFromEnv) {state} "
+            f"{resource}: environment variable '{env_name}' ({field}) {state} "
             "in the process that applies the config."
         )
     return value

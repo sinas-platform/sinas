@@ -279,17 +279,12 @@ def probe_overrides(docs: list[dict]) -> None:
             assert f"-lt {HEARTBEAT_MAX_AGE_OVERRIDE} ]" in cmd, (name, kind, cmd)
 
 
-def config_file(docs: list[dict]) -> None:
-    """config: set — a ConfigMap holds the document; only the workload that
-    runs the startup apply (scheduler; backend under allInOne) mounts it and
-    gets CONFIG_FILE + AUTO_APPLY_CONFIG once each, with a checksum
-    annotation so a changed document rolls it."""
-    cms = by_kind(docs, "ConfigMap")
-    found = [d for n, d in cms.items() if n.endswith("-sinas-config")]
-    assert len(found) == 1, sorted(cms)
-    cm = found[0]
-    document = yaml.safe_load(cm["data"]["sinas-config.yaml"])
-    assert document["kind"] == "SinasConfig", document
+def _config_mounted(docs: list[dict], volume_ok: Callable[[dict], bool], rolls: bool) -> None:
+    """Only the workload that runs the startup apply (scheduler; backend
+    under allInOne) mounts the document at /etc/sinas/config and gets
+    CONFIG_FILE + AUTO_APPLY_CONFIG once each; `volume_ok` checks its
+    volume's source. `rolls`: it carries the checksum annotation that rolls
+    it on a changed document (inline only)."""
     specs = pod_specs(docs)
     target = "scheduler" if "scheduler" in specs else "backend"
     for workload, spec, c in sinas_containers(docs):
@@ -303,12 +298,45 @@ def config_file(docs: list[dict]) -> None:
             assert env["CONFIG_FILE"]["value"] == "/etc/sinas/config/sinas-config.yaml", env["CONFIG_FILE"]
             assert env["AUTO_APPLY_CONFIG"]["value"] == "true", env["AUTO_APPLY_CONFIG"]
             assert mounts["sinas-config"]["mountPath"] == "/etc/sinas/config", mounts
-            assert volumes["sinas-config"]["configMap"]["name"] == cm["metadata"]["name"], volumes
-            assert len(annotations.get("checksum/sinas-config", "")) == 64, annotations
+            assert volume_ok(volumes["sinas-config"]), volumes["sinas-config"]
+            if rolls:
+                assert len(annotations.get("checksum/sinas-config", "")) == 64, annotations
+            else:
+                assert "checksum/sinas-config" not in annotations, annotations
         else:
             assert "CONFIG_FILE" not in names and "AUTO_APPLY_CONFIG" not in names, workload
             assert "sinas-config" not in mounts and "sinas-config" not in volumes, workload
             assert "checksum/sinas-config" not in annotations, workload
+
+
+def config_file(docs: list[dict]) -> None:
+    """config: set inline — a ConfigMap holds the document, mounted on the
+    startup-apply workload (see _config_mounted), which rolls on a change."""
+    cms = by_kind(docs, "ConfigMap")
+    found = [d for n, d in cms.items() if n.endswith("-sinas-config")]
+    assert len(found) == 1, sorted(cms)
+    cm = found[0]
+    document = yaml.safe_load(cm["data"]["sinas-config.yaml"])
+    assert document["kind"] == "SinasConfig", document
+    _config_mounted(
+        docs, lambda v: v.get("configMap", {}).get("name") == cm["metadata"]["name"], rolls=True
+    )
+
+
+def config_existing_secret(docs: list[dict]) -> None:
+    """config.existingSecret: sinas-config, existingSecretKey: boot.yaml —
+    no ConfigMap; the Secret's key is mounted under the same file name, so
+    CONFIG_FILE is the same path. No checksum (the render can't see it)."""
+    cms = by_kind(docs, "ConfigMap")
+    assert not [n for n in cms if n.endswith("-sinas-config")], sorted(cms)
+    _config_mounted(
+        docs,
+        lambda v: v.get("secret") == {
+            "secretName": "sinas-config",
+            "items": [{"key": "boot.yaml", "path": "sinas-config.yaml"}],
+        },
+        rolls=False,
+    )
 
 
 def docs_by_name(docs: list[dict]) -> dict[str, dict]:
@@ -341,6 +369,7 @@ CHECKS: dict[str, Callable[[list[dict]], None]] = {
     "probes": probes,
     "probe-overrides": probe_overrides,
     "config-file": config_file,
+    "config-existing-secret": config_existing_secret,
     "extra-volumes": extra_volumes,
 }
 

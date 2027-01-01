@@ -1212,28 +1212,66 @@ readiness:
 
 {{/*
 ──── Declarative config (`config:`) ────────────────────────────────────
-A SinasConfig document (a map, or a YAML string) rendered to a ConfigMap and
-applied at startup by whichever process runs the scheduler's startup: the
-scheduler Deployment in the split profile, the backend (all-in-one) under
-allInOne. That pod mounts it and gets CONFIG_FILE + AUTO_APPLY_CONFIG, each
-left to extraEnv when extraEnv sets it itself (no duplicate entries). Secret
-values never go in it: declare `valueFromEnv` on the secret and put the
-variable in extraEnv (valueFrom.secretKeyRef) — the startup apply is the
-one apply that reads it.
+A SinasConfig document applied at startup by whichever process runs the
+scheduler's startup: the scheduler Deployment in the split profile, the
+backend (all-in-one) under allInOne. Either inline (a map, or a YAML string)
+rendered to a ConfigMap, or `config.existingSecret` (+ existingSecretKey,
+default config.yaml): a Secret the operator manages, holding the document.
+Exactly one. Either way that pod mounts it at the same path and gets
+CONFIG_FILE + AUTO_APPLY_CONFIG, each left to extraEnv when extraEnv sets it
+itself (no duplicate entries). Secret values never go in the document:
+declare `valueFromEnv` on a secret (`apiKeyFromEnv` on an LLM provider) and
+put the variable in extraEnv (valueFrom.secretKeyRef) — the startup apply is
+the one apply that reads it.
 */}}
+
+{{/* The Secret holding the document, or "" for an inline document. Fails
+     the render on a value that is both, or neither. */}}
+{{- define "sinas.configExistingSecret" -}}
+{{- $c := .Values.config }}
+{{- if kindIs "map" $c }}
+{{- $name := $c.existingSecret | default "" }}
+{{- if not (kindIs "string" $name) }}
+{{- fail (printf "config.existingSecret must be a Secret name, got %s %v" (kindOf $name) $name) }}
+{{- end }}
+{{- if $name }}
+{{- $rest := omit $c "existingSecret" "existingSecretKey" }}
+{{- if $rest }}
+{{- fail (printf "config: set either an inline SinasConfig document or config.existingSecret, not both (config.existingSecret is %q and config also has %s)" $name (keys $rest | sortAlpha | join ", ")) }}
+{{- end }}
+{{- $name }}
+{{- else if hasKey $c "existingSecretKey" }}
+{{- fail "config.existingSecretKey is set without config.existingSecret: name the Secret that holds the SinasConfig document" }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- define "sinas.configExistingSecretKey" -}}
+{{- (.Values.config).existingSecretKey | default "config.yaml" }}
+{{- end }}
+
+{{/* The inline document, keys reserved for existingSecret left out. */}}
+{{- define "sinas.configInline" -}}
+{{- $c := .Values.config }}
+{{- if kindIs "map" $c }}
+{{- $c = omit $c "existingSecret" "existingSecretKey" }}
+{{- end }}
+{{- if and $c (not (include "sinas.configExistingSecret" .)) }}true{{- end }}
+{{- end }}
+
 {{- define "sinas.configOn" -}}
-{{- if .Values.config }}true{{- end }}
+{{- if or (include "sinas.configInline" .) (include "sinas.configExistingSecret" .) }}true{{- end }}
 {{- end }}
 
 {{- define "sinas.configDir" -}}/etc/sinas/config{{- end }}
 {{- define "sinas.configFileName" -}}sinas-config.yaml{{- end }}
 
-{{/* The document as rendered into the ConfigMap. */}}
+{{/* The inline document as rendered into the ConfigMap. */}}
 {{- define "sinas.configContent" -}}
 {{- if kindIs "string" .Values.config }}
 {{- .Values.config }}
 {{- else }}
-{{- toYaml .Values.config }}
+{{- toYaml (omit .Values.config "existingSecret" "existingSecretKey") }}
 {{- end }}
 {{- end }}
 
@@ -1267,18 +1305,30 @@ one apply that reads it.
 {{- end }}
 {{- end }}
 
+{{/* The Secret's key is mounted under the same file name as the
+     ConfigMap's, so CONFIG_FILE is one path either way. */}}
 {{- define "sinas.configVolume" -}}
 {{- if and (include "sinas.configOn" .root) (eq .workload (include "sinas.configWorkload" .root)) }}
 - name: sinas-config
+{{- with (include "sinas.configExistingSecret" .root) }}
+  secret:
+    secretName: {{ . | quote }}
+    items:
+      - key: {{ include "sinas.configExistingSecretKey" $.root | quote }}
+        path: {{ include "sinas.configFileName" $.root }}
+{{- else }}
   configMap:
     name: {{ .root.Release.Name }}-sinas-config
 {{- end }}
 {{- end }}
+{{- end }}
 
-{{/* Pod annotations of that workload: a changed config rolls the pod, so
-     the new document is applied (the startup apply runs once per boot). */}}
+{{/* Pod annotations of that workload: a changed inline config rolls the
+     pod, so the new document is applied (the startup apply runs once per
+     boot). A document in an existing Secret is outside the render: restart
+     the pod after changing it. */}}
 {{- define "sinas.configPodAnnotations" -}}
-{{- if and (include "sinas.configOn" .root) (eq .workload (include "sinas.configWorkload" .root)) }}
+{{- if and (include "sinas.configInline" .root) (eq .workload (include "sinas.configWorkload" .root)) }}
 annotations:
   checksum/sinas-config: {{ include "sinas.configContent" .root | sha256sum }}
 {{- end }}

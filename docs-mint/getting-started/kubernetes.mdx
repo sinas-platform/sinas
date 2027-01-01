@@ -206,6 +206,56 @@ extraEnv:
 ([Secrets](/build-resources/secrets#values-from-the-environment-valuefromenv)).
 The full Google setup is on [Single Sign-On](/admin/sso#as-code-with-no-secret-in-the-file).
 
+An LLM provider's key comes from the environment the same way: `apiKeyFromEnv`
+on the provider, and the variable in `extraEnv`:
+
+```yaml
+config:
+  apiVersion: sinas.co/v1
+  kind: SinasConfig
+  metadata: {name: platform}
+  spec:
+    llmProviders:
+      - name: openai
+        type: openai
+        apiKeyFromEnv: OPENAI_API_KEY
+        models: [gpt-4o, gpt-4o-mini]
+        defaultModel: gpt-4o
+extraEnv:
+  - name: OPENAI_API_KEY
+    valueFrom:
+      secretKeyRef: {name: llm-keys, key: openai}
+```
+
+A complete deployment in one file (LLM provider, OIDC sign-in, a role and a
+user) is in [Config Manager](/admin/config-manager#auto-apply-on-startup).
+
+### Config from an existing Secret
+
+To keep the document out of the values altogether (it lists users and
+roles, or it is generated elsewhere), put it in a Secret you manage and name
+it with `config.existingSecret`:
+
+```bash
+kubectl create secret generic sinas-config --from-file=config.yaml=platform.yaml
+```
+
+```yaml
+config:
+  existingSecret: sinas-config
+  existingSecretKey: config.yaml   # the default
+```
+
+The key is mounted at the same path as the inline document, and the pod gets
+the same `CONFIG_FILE` and `AUTO_APPLY_CONFIG`; no ConfigMap is rendered.
+The chart can't see the Secret's contents, so there is no checksum: after
+changing it, restart the pod that applies it
+(`kubectl rollout restart deployment/scheduler`, or `deployment/backend`
+with `allInOne`). Set either an inline document or `config.existingSecret`:
+both at once fails the render, as does `existingSecretKey` without
+`existingSecret`. Credentials still come from the environment
+(`valueFromEnv`, `apiKeyFromEnv`), whichever holds the document.
+
 `extraVolumes` / `extraVolumeMounts` add volumes to every Sinas backend pod
 (backend, queue workers, scheduler, cdc-worker), e.g. a CA bundle or a file a
 setting points at:
@@ -1181,6 +1231,7 @@ On upgrade:
 | `fileStorage.storageClass` / `accessMode` / `existingClaim` | — / `ReadWriteOnce` / — | Shared file storage; required in the split profile ([File storage](#file-storage)) |
 | `fileStorage.allowEphemeral` | `false` | Accept per-pod `emptyDir` file storage in the split profile (evaluation only) |
 | `config` | `{}` | SinasConfig document applied at startup ([Startup config](#startup-config)) |
+| `config.existingSecret` / `existingSecretKey` | — / `config.yaml` | Read that document from a Secret you manage instead ([Config from an existing Secret](#config-from-an-existing-secret)) |
 | `extraEnv` | `[]` | Extra environment variables for every Sinas pod (`value` or `valueFrom`) |
 | `extraVolumes` / `extraVolumeMounts` | `[]` | Extra volumes for every Sinas backend pod ([Startup config](#startup-config)) |
 | `secrets.existingSecret` | — | Read `SECRET_KEY` / `ENCRYPTION_KEY` from a pre-created Secret ([details](#secrets-from-an-existing-secret)) |
