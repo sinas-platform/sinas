@@ -156,6 +156,11 @@ Backend environment — shared by backend, all workers, scheduler, cdc-worker
   value: {{ include "sinas.sandboxSA" . | quote }}
 - name: K8S_SANDBOX_INSTALL_DEPENDENCIES
   value: {{ .Values.executor.installDependencies | quote }}
+## Agents whose codeExecution has `internet: false` run in pods labelled
+## sinas.network=none; the backend refuses them unless the deny-all-egress
+## NetworkPolicy for that label is in place (networkpolicy.yaml).
+- name: K8S_SANDBOX_OFFLINE_NETWORK_POLICY
+  value: {{ .Values.networkPolicy.enabled | quote }}
 - name: K8S_RELEASE_NAME
   value: {{ .Release.Name | quote }}
 - name: K8S_TRUSTED_WORKERS

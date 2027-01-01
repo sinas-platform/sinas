@@ -16,7 +16,13 @@ Differences from the Docker runtimes, by nature of the platform:
 - Network isolation is not created here: the Helm chart ships a NetworkPolicy
   selecting `sinas.type=sandbox-executor` pods (internet egress only, no
   cluster-internal traffic). The Docker `sandbox_network` has no per-pod
-  equivalent to create on the fly.
+  equivalent to create on the fly. Pods that must run without network
+  access (an agent's codeExecution with `internet: false`) are labelled
+  `sinas.network=none`; the chart's offline policy denies them all egress,
+  DNS included, and the internet policy leaves them out. Since this app
+  can't see a policy being enforced, it refuses offline pods unless
+  `k8s_sandbox_offline_network_policy` says one is in place, and it skips
+  the in-pod dependency install for them (pip would need the network).
 - No pids_limit (a kubelet-level setting, not per-pod).
 - Credentials come from the surrounding pod's ServiceAccount, which needs
   create/get/delete + exec on pods in the sandbox namespace. Sandbox pods
@@ -39,10 +45,13 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.services.executor.base import OfflineSandboxUnavailable
 
 logger = logging.getLogger(__name__)
 
 _POD_LABELS = {"sinas.type": "sandbox-executor", "sinas.ephemeral": "true"}
+# What the chart's offline NetworkPolicy selects on (deny all egress).
+OFFLINE_LABEL = ("sinas.network", "none")
 _DEPS_INSTALL_TIMEOUT = 300  # seconds for the in-pod pip install
 _clients: tuple[Any, Any] | None = None  # (CoreV1Api, stream_fn)
 
@@ -88,8 +97,13 @@ def _k8s_quantity(docker_size: str) -> str:
     return s
 
 
-def _pod_manifest(name: str, image: str, deadline_seconds: int) -> dict[str, Any]:
-    """Hardened single-use pod. Mirrors `_ephemeral_runtime._run_config`."""
+def _pod_manifest(
+    name: str, image: str, deadline_seconds: int, *, internet: bool = True
+) -> dict[str, Any]:
+    """Hardened single-use pod. Mirrors `_ephemeral_runtime._run_config`.
+
+    internet=False labels the pod for the chart's deny-all-egress policy.
+    """
     spec: dict[str, Any] = {
         "restartPolicy": "Never",
         "automountServiceAccountToken": False,
@@ -141,6 +155,8 @@ def _pod_manifest(name: str, image: str, deadline_seconds: int) -> dict[str, Any
         spec["serviceAccountName"] = settings.k8s_sandbox_service_account
 
     labels = dict(_POD_LABELS)
+    if not internet:
+        labels[OFFLINE_LABEL[0]] = OFFLINE_LABEL[1]
     if settings.k8s_release_name:
         # Present so chart-authored affinity rules (either direction) have
         # something to match on — this app doesn't decide spread vs. pack,
@@ -262,15 +278,36 @@ def _wait_ready_blocking(name: str, namespace: str, timeout: float) -> None:
     )
 
 
+def require_offline_policy() -> None:
+    """Refuse an offline pod unless a deny-all-egress policy is declared."""
+    if not settings.k8s_sandbox_offline_network_policy:
+        raise OfflineSandboxUnavailable(
+            "This agent's code must run without internet access, and this deployment "
+            "can't guarantee that for sandbox pods: no NetworkPolicy denying their egress "
+            "is declared (K8S_SANDBOX_OFFLINE_NETWORK_POLICY; the Helm chart sets it with "
+            "networkPolicy.enabled). The code was not run."
+        )
+
+
 async def create_sandbox_pod(
-    db: AsyncSession, *, execution_id: str, name_prefix: str = "sinas-sbx"
+    db: AsyncSession,
+    *,
+    execution_id: str,
+    name_prefix: str = "sinas-sbx",
+    internet: bool = True,
 ) -> tuple[str, str]:
     """Create a hardened single-use sandbox pod and wait until it is ready.
 
     Returns (name, namespace). The caller is responsible for
     `delete_sandbox_pod` — including on failure paths after this returns.
+
+    internet=False: refused (OfflineSandboxUnavailable) unless the deny-all
+    egress policy is declared; the pod skips the dependency install.
     """
     from app.services.sandbox_image import _dependency_specs
+
+    if not internet:
+        require_offline_policy()
 
     image = settings.k8s_sandbox_image or settings.function_container_image
     namespace = resolve_namespace()
@@ -278,7 +315,7 @@ async def create_sandbox_pod(
 
     specs = (
         await _dependency_specs(db)
-        if settings.k8s_sandbox_install_dependencies
+        if settings.k8s_sandbox_install_dependencies and internet
         else []
     )
     deadline_seconds = (
@@ -287,7 +324,7 @@ async def create_sandbox_pod(
         + settings.function_timeout
         + 60
     )
-    manifest = _pod_manifest(name, image, deadline_seconds)
+    manifest = _pod_manifest(name, image, deadline_seconds, internet=internet)
 
     api, _ = _get_clients()
 

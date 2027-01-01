@@ -116,6 +116,9 @@ spec:
 ## traffic, so it can never reach postgres/redis/clickhouse or other
 ## namespaces. No ingress at all (the executor talks to the pod via the
 ## kubelet exec API, which NetworkPolicy does not affect).
+## Offline sandbox pods (sinas.network=none) are left out: policies add up,
+## so selecting them here would hand them the internet the offline policy
+## below denies.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -126,6 +129,10 @@ spec:
   podSelector:
     matchLabels:
       sinas.type: sandbox-executor
+    matchExpressions:
+      - key: sinas.network
+        operator: NotIn
+        values: ["none"]
   policyTypes:
     - Ingress
     - Egress
@@ -149,6 +156,28 @@ spec:
               - 10.0.0.0/8
               - 172.16.0.0/12
               - 192.168.0.0/16
+---
+## Offline sandbox pods: an agent's codeExecution with `internet: false`.
+## No egress at all — no internet, no DNS, nothing in the cluster — and no
+## ingress. Requests, results and workbench files travel over the kubelet
+## exec API, which NetworkPolicy does not affect. The backend only creates
+## these pods when this policy is rendered (K8S_SANDBOX_OFFLINE_NETWORK_POLICY).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-sandbox-offline
+  labels:
+    {{- include "sinas.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      sinas.type: sandbox-executor
+      sinas.network: none
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
 ---
 ## Trusted worker pods (executor.trusted="k8s_shared"): admin-approved code.
 ## Wider than sandbox — may call the Sinas API and the internet — but still

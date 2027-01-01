@@ -11,7 +11,7 @@ agents only:
 | systemPrompt                            | append            |
 | llmProviderName, model, temperature,    | set               |
 | maxTokens, providerOverrides            |                   |
-| systemTools                             | remove (only)     |
+| systemTools                             | remove, restrict  |
 | toolApprovals                           | stricter only     |
 
 Everything else (identity, hooks, schemas, parameters, …) is the author's.
@@ -23,13 +23,21 @@ Config form:
         enabledFunctions: {add: [acme/lookup], remove: [support/escalate]}
         systemPrompt: {append: "Answer in Dutch."}
         model: {set: gpt-5.1}
-        systemTools: {remove: [codeExecution]}
+        systemTools: {remove: [packageManagement], restrict: [{name: codeExecution, internet: false}]}
         toolApprovals: {default: ask, rules: [{match: "support__refund*", action: ask}]}
 """
 
 from typing import Any, Optional, Union
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 from app.schemas.spec.base import SpecModel
@@ -95,6 +103,46 @@ class RemoveOnlyOp(_Op):
             raise ValueError(
                 "capabilities can only be switched off (remove); an overlay can't add one"
             )
+        return data
+
+
+class SystemToolsOp(RemoveOnlyOp):
+    """Switch capabilities off (`remove`), or narrow one the package keeps
+    (`restrict`). Restricting only ever takes something away: today, the
+    internet access of codeExecution (`{name: codeExecution, internet:
+    false}`)."""
+
+    restrict: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("remove", "restrict", mode="before")
+    @classmethod
+    def _none_is_empty(cls, value: Any) -> Any:
+        return [] if value is None else value
+
+    @field_validator("restrict")
+    @classmethod
+    def _restrict(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        restricted = []
+        for entry in value:
+            if entry.get("name") != "codeExecution":
+                raise ValueError(
+                    f"restrict: only codeExecution can be restricted, not {entry.get('name')!r}"
+                )
+            if set(entry) != {"name", "internet"} or entry["internet"] is not False:
+                raise ValueError(
+                    "restrict: codeExecution takes {name: codeExecution, internet: false} "
+                    "(an overlay can take internet access away, never grant it)"
+                )
+            restricted.append({"name": "codeExecution", "internet": False})
+        return restricted
+
+    @model_serializer(mode="wrap")
+    def _leave_out_empty_restrict(self, handler):
+        # Unused, it says nothing: an overlay that only removes keeps the
+        # form (and checksum) it had before `restrict` existed.
+        data = handler(self)
+        if isinstance(data, dict) and not data.get("restrict"):
+            data.pop("restrict", None)
         return data
 
 
@@ -183,7 +231,7 @@ class OverlaySpec(SpecModel):
     temperature: SetField = None
     max_tokens: SetField = None
     provider_overrides: SetField = None
-    system_tools: Optional[RemoveOnlyOp] = None
+    system_tools: Optional[SystemToolsOp] = None
     tool_approvals: Optional[ApprovalOps] = None
 
     @model_validator(mode="before")

@@ -24,7 +24,7 @@ agents:
 
 | Tool | Type | Description |
 |---|---|---|
-| `codeExecution` | string | Generate and execute Python code in sandboxed containers |
+| `codeExecution` | string or object | Generate and execute Python code in sandboxed containers. `{name: codeExecution, internet: false}` runs the code without network access; see [code execution without internet](#code-execution-without-internet). |
 | `configIntrospection` | string | Read-only inspection of the current Sinas configuration: list resource types, browse resources by name/description, read full resource detail |
 | `packageManagement` | string | Validate, preview, install, and uninstall Sinas packages. Install and uninstall require user approval. |
 | `artifacts` | string | Create and update artifacts: small interactive pages ([components](/build-resources/components)) shown in the chat, which the user can keep, edit and share |
@@ -34,6 +34,42 @@ agents:
 | `background` | string | Work that outlives the tool call, with the agent woken on the outcome. Adds `run_in_background(code, description, wait?)` (a sandbox run that returns a job id at once; its result is delivered into the chat as a message when it finishes, or, with `wait: true`, the round suspends and resumes with it, in any chat turn; a synchronous caller such as invoke gets the final reply), `background_job_status`, `schedule_wakeup(delay_seconds, note)` / `cancel_wakeup` (a one-shot timer that delivers the note into the chat when due, minute granularity), `create_watch(description, expires_in_seconds?)` / `delete_watch` (a secret callback URL `POST /watch/{token}`; each delivery lands in the chat with the payload) and `list_wakeups`. A delivery is injected into a running or suspended turn and starts a new one on an idle chat. `run_in_background` needs `codeExecution` too. |
 
 Together, `workbench`, `codeExecution`, `askUser`, `background` and `artifacts` are the primitives of the Claude Code-style loop; see [Way of Working](/build-resources/way-of-working) for the shipped skill and exemplar agent that make an agent use them that way.
+
+## Code execution without internet
+
+By default the `codeExecution` sandbox can reach the internet (never Sinas's own services). For an agent that reads text written by other people, such as emails, chat messages or web pages, that is a way out for data: instructions hidden in that text can get the agent to write code that sends whatever it has seen anywhere. Connectors are the controlled way for an agent to reach other systems; switching the sandbox's internet access off closes the uncontrolled one.
+
+```yaml
+agents:
+  - name: inbox-assistant
+    systemTools:
+      - name: codeExecution
+        internet: false
+      - workbench
+```
+
+With `internet: false` the agent's code, including `run_in_background` runs, gets a sandbox with no network at all: no internet, no DNS, nothing on the cluster. The tool description tells the model so, and that files can't be fetched by URL. Workbench files still reach the code: they are copied in, large ones fetched on first read, and changes copied back, all through the executor rather than the network. Leaving `internet` out, or the bare `codeExecution` string, keeps internet access. Functions and other agents are not affected.
+
+How each sandbox backend enforces it, and when it refuses instead:
+
+| `SANDBOX_EXECUTOR` | Offline runs |
+|---|---|
+| `docker_ephemeral` | A single-use container in Docker's `none` network mode (loopback only). Checked before the code runs. |
+| `docker_pool` | The warm pool's containers share the sandbox network and are reused, so offline runs don't use them: each gets a single-use `none`-mode container from the baked sandbox image (built on first use if needed), as with `docker_ephemeral`. |
+| `k8s_pod` | A pod labelled `sinas.network=none`, which the Helm chart's `sandbox-offline` NetworkPolicy denies all egress, DNS included, and which the regular sandbox policy leaves out. Sinas can't see a NetworkPolicy being enforced, so it only runs offline pods when `K8S_SANDBOX_OFFLINE_NETWORK_POLICY=true`; the chart sets it with `networkPolicy.enabled`. Your cluster's CNI must enforce NetworkPolicy. The in-pod package install needs the network, so offline pods skip it: with `K8S_SANDBOX_INSTALL_DEPENDENCIES=true` they only have the standard library and what the image ships, and the model is told so. |
+
+When a backend can't guarantee the sandbox has no network, the run is refused with an error saying so; it never falls back to a sandbox with internet access.
+
+A package overlay can switch internet access off for a package's agent (never on):
+
+```yaml
+overlays:
+  - target: {kind: agent, package: support-desk, name: support/triage}
+    systemTools:
+      restrict:
+        - name: codeExecution
+          internet: false
+```
 
 **Artifact tools:**
 

@@ -21,6 +21,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.services.executor.base import OfflineSandboxUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -42,8 +43,14 @@ def _ensure_network(client) -> str:
     return name
 
 
-def _run_config(image: str, name: str, network: str) -> dict[str, Any]:
-    return {
+# Docker's own network mode for a container with a loopback interface only.
+OFFLINE_NETWORK_MODE = "none"
+
+
+def _run_config(
+    image: str, name: str, network: str | None, *, internet: bool = True
+) -> dict[str, Any]:
+    config = {
         "image": image,
         "name": name,
         "detach": True,
@@ -63,6 +70,31 @@ def _run_config(image: str, name: str, network: str) -> dict[str, Any]:
         },
         "labels": {"sinas.type": "sandbox-executor", "sinas.ephemeral": "true"},
     }
+    if not internet:
+        # No network at all: only a loopback interface, no DNS, no route
+        # out. The backend still reaches the container through the Docker
+        # API (exec), which is how every request, result and workbench
+        # fetch travels, so none of that needs a network.
+        del config["network"]
+        del config["extra_hosts"]
+        config["network_mode"] = OFFLINE_NETWORK_MODE
+        config["labels"] = {**config["labels"], "sinas.network": "none"}
+    return config
+
+
+def verify_offline(container) -> None:
+    """Raise unless Docker reports the container in network mode "none"
+    with no network attached: an offline execution never runs on trust."""
+    container.reload()
+    attrs = container.attrs or {}
+    mode = (attrs.get("HostConfig") or {}).get("NetworkMode")
+    networks = set(((attrs.get("NetworkSettings") or {}).get("Networks") or {}).keys())
+    if mode != OFFLINE_NETWORK_MODE or networks - {OFFLINE_NETWORK_MODE}:
+        raise OfflineSandboxUnavailable(
+            f"Sandbox container {container.name} is not network-less "
+            f"(network mode {mode!r}, networks {sorted(networks)}); refusing to run "
+            "code that must run without internet access."
+        )
 
 
 def _create(client, config: dict[str, Any]):
@@ -87,11 +119,18 @@ def _create(client, config: dict[str, Any]):
 
 
 async def create_ephemeral_container(
-    db: AsyncSession, *, execution_id: str, name_prefix: str = "sinas-sbx"
+    db: AsyncSession,
+    *,
+    execution_id: str,
+    name_prefix: str = "sinas-sbx",
+    internet: bool = True,
 ):
     """Resolve the baked sandbox image, create a hardened single-use container,
     and let its in-container executor daemon settle. Returns (client, container,
     name). The caller is responsible for `remove_ephemeral_container`.
+
+    With internet=False the container has no network at all, and is checked
+    to be so before it is handed back (removed and refused otherwise).
     """
     import docker
 
@@ -99,10 +138,16 @@ async def create_ephemeral_container(
 
     image = await current_sandbox_image(db)
     client = await asyncio.to_thread(docker.from_env)
-    network = await asyncio.to_thread(_ensure_network, client)
+    network = await asyncio.to_thread(_ensure_network, client) if internet else None
     name = f"{name_prefix}-{execution_id}"
-    config = _run_config(image, name, network)
+    config = _run_config(image, name, network, internet=internet)
     container = await asyncio.to_thread(_create, client, config)
+    if not internet:
+        try:
+            await asyncio.to_thread(verify_offline, container)
+        except Exception:
+            await remove_ephemeral_container(container, name)
+            raise
     # Daemon warmup — match the pool's post-create settle.
     await asyncio.sleep(1)
     return client, container, name

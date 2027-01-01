@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Optional, Union
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_serializer, model_validator
 
 
 class EnabledSkillConfig(BaseModel):
@@ -52,8 +52,29 @@ class SystemToolConfig(BaseModel):
     connections: Optional[list[str]] = Field(
         None, description="Allowed database connection names (for databaseIntrospection)"
     )
+    internet: Optional[bool] = Field(
+        None,
+        description=(
+            "codeExecution only: false runs the agent's code in a sandbox without any "
+            "network access. Left out (or the bare 'codeExecution' string): internet access."
+        ),
+    )
 
     # Extensible: add more optional config fields for future system tools here
+
+    @model_validator(mode="after")
+    def _internet_only_for_code_execution(self) -> "SystemToolConfig":
+        if self.internet is not None and self.name != "codeExecution":
+            raise ValueError(f"{self.name}: 'internet' only applies to codeExecution")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _leave_out_unset_internet(self, handler):
+        # Unset, it says nothing: stored entries keep the shape they always had.
+        data = handler(self)
+        if isinstance(data, dict) and data.get("internet") is None:
+            data.pop("internet", None)
+        return data
 
 
 class HookConfig(BaseModel):
@@ -163,7 +184,8 @@ class AgentCreate(BaseModel):
         description=(
             "Opt-in Sinas platform tools. Simple string for tools with no config, "
             "or {name, ...config} for tools that need parameters. "
-            "Supported: 'codeExecution', 'packageManagement', 'artifacts', 'configIntrospection', "
+            "Supported: 'codeExecution' ({name: 'codeExecution', internet: false} runs "
+            "the code without network access), 'packageManagement', 'artifacts', 'configIntrospection', "
             "'databaseIntrospection' (requires connections list), 'workbench' "
             "(per-chat persistent working tree)."
         ),

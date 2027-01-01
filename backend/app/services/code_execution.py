@@ -11,6 +11,7 @@ import uuid
 from typing import Any, Optional
 
 from app.core.config import settings
+from app.services.executor.base import OfflineSandboxUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +21,17 @@ _BASE_DESCRIPTION = (
     "process data, test algorithms, or perform any computational task. The code runs "
     "in an isolated container with internet access. "
     "To access user-uploaded files, fetch them by URL using urllib.request or requests. "
+    "The last expression in your code will be captured as the result."
+)
+
+# For agents whose codeExecution has `internet: false`: the sandbox has no
+# network at all, so the model must not be told to fetch files by URL.
+_OFFLINE_DESCRIPTION = (
+    "Execute Python code in a sandboxed environment. Use this to run calculations, "
+    "process data, test algorithms, or perform any computational task. The code runs "
+    "in an isolated container WITHOUT network access: there is no internet and no DNS, "
+    "so URLs (including links to uploaded files) cannot be fetched and nothing can be "
+    "downloaded or installed. Work with the data you put in the code itself. "
     "The last expression in your code will be captured as the result."
 )
 
@@ -46,11 +58,19 @@ _CODE_EXECUTION_TOOL_TEMPLATE = {
 }
 
 
-async def get_tool_definition(db) -> dict[str, Any]:
+def _offline_skips_packages() -> bool:
+    """Offline k8s pods skip the in-pod dependency install (pip needs the
+    network), so the approved packages aren't there unless baked in."""
+    return settings.sandbox_executor == "k8s_pod" and settings.k8s_sandbox_install_dependencies
+
+
+async def get_tool_definition(db, internet: bool = True) -> dict[str, Any]:
     """Return the OpenAI-format tool definition for code execution.
 
     Dynamically injects the list of approved packages so the LLM knows
-    exactly what is available.
+    exactly what is available. internet=False describes the network-less
+    sandbox an agent with `{"name": "codeExecution", "internet": false}`
+    runs in.
     """
     from sqlalchemy import select
     from app.models.dependency import Dependency
@@ -64,19 +84,42 @@ async def get_tool_definition(db) -> dict[str, Any]:
     except Exception:
         package_names = []
 
-    if package_names:
+    base = _BASE_DESCRIPTION if internet else _OFFLINE_DESCRIPTION
+    if package_names and not (not internet and _offline_skips_packages()):
         pkg_list = ", ".join(sorted(package_names))
-        tool["function"]["description"] = (
-            _BASE_DESCRIPTION
-            + f" Installed packages: {pkg_list}."
-        )
+        tool["function"]["description"] = base + f" Installed packages: {pkg_list}."
     else:
         tool["function"]["description"] = (
-            _BASE_DESCRIPTION
-            + " Only the Python standard library is available."
+            base + " Only the Python standard library is available."
         )
 
     return tool
+
+
+async def _agent_allows_internet(chat_id: Optional[str]) -> bool:
+    """Whether the chat's agent lets its codeExecution reach the internet.
+
+    Raises when the chat's agent can't be read: the caller refuses the run
+    rather than guess (an offline agent must never run online by accident).
+    """
+    if not chat_id or chat_id == "None":
+        return True  # no chat, no agent: nothing asks for an offline sandbox
+    from sqlalchemy import select as _select
+
+    from app.core.database import AsyncSessionLocal as _SessionLocal
+    from app.models.agent import Agent as _Agent
+    from app.models.chat import Chat as _Chat
+    from app.services.system_tool_helpers import code_execution_internet
+
+    async with _SessionLocal() as _db:
+        system_tools = (
+            await _db.execute(
+                _select(_Agent.system_tools)
+                .join(_Chat, _Chat.agent_id == _Agent.id)
+                .where(_Chat.id == chat_id)
+            )
+        ).scalar_one_or_none()
+    return code_execution_internet(system_tools or [])
 
 
 async def execute(
@@ -84,6 +127,7 @@ async def execute(
     timeout: Optional[int] = None,
     user_id: Optional[str] = None,
     chat_id: Optional[str] = None,
+    internet: Optional[bool] = None,
 ) -> dict[str, Any]:
     """
     Execute Python code in a sandbox container (untrusted execution).
@@ -92,6 +136,14 @@ async def execute(
     - docker_pool: a reusable container from the warm pool.
     - docker_ephemeral: a fresh single-use container from the baked image.
     - k8s_pod: a fresh single-use Kubernetes pod.
+
+    internet=False runs the code without any network access; None (the
+    default) takes it from the chat's agent (`{"name": "codeExecution",
+    "internet": false}`). Offline runs never use the warm pool (its
+    containers sit on the sandbox network): on docker_pool and
+    docker_ephemeral they get a network-less single-use container, on
+    k8s_pod a pod the chart's deny-all-egress policy selects. A backend
+    that can't guarantee no network refuses the run instead.
 
     Returns:
         {"stdout": str, "stderr": str, "result": any, "duration_ms": int}
@@ -115,6 +167,17 @@ async def execute(
             "error": "Code execution is disabled on this deployment.",
         }
     start_time = time.time()
+
+    if internet is None:
+        try:
+            internet = await _agent_allows_internet(chat_id)
+        except Exception as e:
+            logger.error(f"Could not read the agent's codeExecution settings for chat {chat_id}: {e}")
+            msg = (
+                "Could not read this agent's codeExecution settings, so the code was not run "
+                "(it may have to run without internet access)."
+            )
+            return {"stdout": "", "stderr": msg, "result": None, "duration_ms": 0, "error": msg}
 
     # Workbench sync (copy-in): when the chat's agent opted into the
     # workbench, materialize its tree into this execution and persist
@@ -270,7 +333,7 @@ async def execute(
         try:
             async with AsyncSessionLocal() as db:
                 name, namespace = await create_sandbox_pod(
-                    db, execution_id=execution_id
+                    db, execution_id=execution_id, internet=internet
                 )
             try:
                 wire = await run_payload_in_pod(
@@ -285,7 +348,11 @@ async def execute(
             return _error(e)
 
     # Ephemeral: a fresh single-use container from the baked image (no pool).
-    if settings.sandbox_executor == "docker_ephemeral":
+    # Offline runs on a pool deployment take this path too: pool containers
+    # are reused on the sandbox network, a network-less one is made per run.
+    if settings.sandbox_executor == "docker_ephemeral" or (
+        not internet and settings.sandbox_executor == "docker_pool"
+    ):
         from app.core.database import AsyncSessionLocal
         from app.services.executor._ephemeral_runtime import (
             create_ephemeral_container,
@@ -295,7 +362,7 @@ async def execute(
         try:
             async with AsyncSessionLocal() as db:
                 _client, container, name = await create_ephemeral_container(
-                    db, execution_id=execution_id
+                    db, execution_id=execution_id, internet=internet
                 )
             try:
                 return await _finalize_workbench(
@@ -308,6 +375,15 @@ async def execute(
                 await remove_ephemeral_container(container, name)
         except Exception as e:
             return _error(e)
+
+    if not internet:
+        # Fail closed: no other backend can promise a network-less sandbox.
+        return _error(
+            OfflineSandboxUnavailable(
+                "This agent's code must run without internet access, which the "
+                f"{settings.sandbox_executor!r} sandbox can't guarantee. The code was not run."
+            )
+        )
 
     # Default: a reusable container from the warm pool.
     from app.services.container_pool import container_pool
