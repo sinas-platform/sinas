@@ -330,6 +330,92 @@ class TestOverlayCrud:
         assert "Adapt it (/api/v1/overlays)" in r.json()["detail"]
 
 
+class TestTargetLayers:
+    """GET /api/v1/overlays/target: what the console's Adapt and Layers start
+    from (the package's values, the effective ones, the locks)."""
+
+    async def test_base_effective_locks_and_overlay(self, client, db, admin_user, names):
+        await _install(db, admin_user, names)
+        ns, h = names["ns"], auth_headers(admin_user)
+        params = {"package": names["pkg"], "key": f"{ns}/reviewer"}
+        r = await client.get("/api/v1/overlays/target", params=params, headers=h)
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["target"]["package_name"] == names["pkg"] and body["target"]["kind"] == "agents"
+        assert body["package_version"] == "1.0.0"
+        assert body["overlay_id"] is None and body["owned_by_package"] is True
+        assert body["locked"] == []
+        assert "enabledFunctions" in body["adaptable"] and "toolApprovals" in body["adaptable"]
+        assert body["base"]["enabled_functions"] == [f"{ns}/lookup"]
+        assert body["base"]["system_prompt"] == "Review."
+        assert body["effective"] == body["base"]
+
+        r = await client.post("/api/v1/overlays", headers=h, json={
+            "target": {"package": names["pkg"], "key": f"{ns}/reviewer"},
+            "systemPrompt": {"append": "Be brief."}, "model": {"set": "m2"},
+        })
+        assert r.status_code == 201, r.text
+        body = (await client.get("/api/v1/overlays/target", params=params, headers=h)).json()
+        assert body["overlay_id"] == r.json()["id"]
+        assert body["base"]["model"] is None and body["effective"]["model"] == "m2"
+        assert body["effective"]["system_prompt"].startswith("Review.")
+        assert body["effective"]["system_prompt"].endswith("Be brief.")
+
+    async def test_locks(self, client, db, admin_user, names):
+        await _install(db, admin_user, names)
+        ns, h = names["ns"], auth_headers(admin_user)
+        guarded = (await client.get("/api/v1/overlays/target", headers=h, params={
+            "package": names["pkg"], "key": f"{ns}/guarded",
+        })).json()
+        assert guarded["locked"] == ["model", "systemPrompt"]
+        sealed = (await client.get("/api/v1/overlays/target", headers=h, params={
+            "package": names["pkg"], "key": f"{ns}/sealed",
+        })).json()
+        assert sealed["locked"] == sealed["adaptable"]
+
+    async def test_not_installed_and_permission(self, client, db, admin_user, test_user, names):
+        await _install(db, admin_user, names)
+        ns = names["ns"]
+        r = await client.get("/api/v1/overlays/target", headers=auth_headers(admin_user), params={
+            "package": "no-such-install", "key": f"{ns}/reviewer",
+        })
+        assert r.status_code == 200
+        assert r.json()["base"] is None and r.json()["package_version"] is None
+        assert r.json()["owned_by_package"] is False
+        params = {"package": names["pkg"], "key": f"{ns}/reviewer"}
+        stranger = await _user_with(db, "sinas.functions/*/*.read:all")
+        r = await client.get("/api/v1/overlays/target", params=params, headers=auth_headers(stranger))
+        assert r.status_code == 403
+        adapter = await _user_with(db, f"sinas.agents/{ns}/reviewer.adapt:all")
+        r = await client.get("/api/v1/overlays/target", params=params, headers=auth_headers(adapter))
+        assert r.status_code == 200
+
+
+    async def test_the_audit_log_records_the_permission_that_granted(
+        self, client, db, admin_user, names, monkeypatch
+    ):
+        from app.api.v1.endpoints import overlays as endpoint
+
+        await _install(db, admin_user, names)
+        ns = names["ns"]
+        recorded: list[tuple[str, bool]] = []
+        real = endpoint.set_permission_used
+
+        def record(request, perm, has_perm=True):
+            recorded.append((perm, has_perm))
+            return real(request, perm, has_perm=has_perm)
+
+        monkeypatch.setattr(endpoint, "set_permission_used", record)
+        params = {"package": names["pkg"], "key": f"{ns}/reviewer"}
+        reader = await _user_with(db, f"sinas.agents/{ns}/reviewer.read:all")
+        r = await client.get("/api/v1/overlays/target", params=params, headers=auth_headers(reader))
+        assert r.status_code == 200
+        assert recorded[-1] == (f"sinas.agents/{ns}/reviewer.read:all", True)
+        adapter = await _user_with(db, f"sinas.agents/{ns}/reviewer.adapt:all")
+        r = await client.get("/api/v1/overlays/target", params=params, headers=auth_headers(adapter))
+        assert recorded[-1] == (f"sinas.agents/{ns}/reviewer.adapt:all", True)
+
+
 # --------------------------------------------------------------- what an overlay can't do
 
 

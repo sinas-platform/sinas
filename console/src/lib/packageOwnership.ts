@@ -23,9 +23,13 @@ export function packageOf(row: OwnedRow | null | undefined): string | null {
   return managedBy && managedBy.startsWith('pkg:') ? managedBy.slice(4) || null : null;
 }
 
-/** Why edit and delete are off on a package's resource (a tooltip or banner). */
-export function packageOwnedHint(install: string): string {
-  return `Belongs to package "${install}": it can't be edited or deleted here. Detach it from the package to manage it by hand.`;
+/** Why edit and delete are off on a package's resource (a tooltip or banner).
+ * `adaptable`: the kind can be adapted with an overlay (agents). */
+export function packageOwnedHint(install: string, options: { adaptable?: boolean } = {}): string {
+  const head = `Belongs to package "${install}": it can't be edited or deleted here.`;
+  return options.adaptable
+    ? `${head} Adapt it to change it for your organization (the package keeps updating it), or detach it from the package to manage it by hand.`
+    : `${head} Detach it from the package to manage it by hand.`;
 }
 
 /** The confirmation shown before detaching. */

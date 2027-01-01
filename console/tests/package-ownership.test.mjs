@@ -20,6 +20,8 @@ test('only a package manager owns a row', () => {
 
 test('the hint and confirmation name the package', () => {
   assert.match(m.packageOwnedHint('support-desk'), /package "support-desk".*Detach/s);
+  assert.doesNotMatch(m.packageOwnedHint('support-desk'), /Adapt/);
+  assert.match(m.packageOwnedHint('support-desk', { adaptable: true }), /Adapt it.*detach it/s);
   const confirm = m.detachConfirmMessage('agent', 'support/triage', 'support-desk');
   assert.match(confirm, /^Detach agent "support\/triage" from package "support-desk"\?/);
   assert.match(confirm, /no longer updates it/);

@@ -10,6 +10,7 @@ import { AccessSetting, JsonObjectSetting, NameListSetting, WildcardPatterns } f
 import { isWildcardRef } from '../lib/wildcardRefs';
 import { packageOf, packageOwnedHint } from '../lib/packageOwnership';
 import { PackageOwnership } from '../components/packages/PackageOwnership';
+import { AgentAdaptation } from '../components/packages/AgentAdaptation';
 import { useAuth } from '../lib/auth-context';
 import {
   MAX_RETENTION_DAYS,
@@ -258,6 +259,26 @@ export function AgentDetail() {
 
   const owner = packageOf(agent);
 
+  // What an adaptation (overlay) of a package's agent can add: what exists.
+  const refsOf = (items: any[] | undefined) =>
+    (items ?? []).filter((x: any) => x?.namespace && x?.name).map((x: any) => `${x.namespace}/${x.name}`);
+  const adaptSuggestions: Record<string, string[]> = {
+    enabled_functions: refsOf(functions as any[]),
+    enabled_connectors: refsOf(connectors as any[]),
+    enabled_queries: refsOf(queries as any[]),
+    enabled_skills: refsOf(skills as any[]),
+    enabled_pipelines: refsOf(pipelines as any[]),
+    enabled_agents: refsOf(agents as any[]).filter((r) => r !== `${namespace}/${name}`),
+    enabled_mcp_servers: refsOf(mcpServers as any[]),
+    enabled_stores: refsOf(stores as any[]),
+    enabled_collections: refsOf(collections as any[]),
+    enabled_components: refsOf(components as any[]),
+  };
+  const adaptConnectorOperations: Record<string, string[]> = Object.fromEntries(
+    ((connectors as any[]) ?? []).map((c: any) => [`${c.namespace}/${c.name}`, (c.operations ?? []).map((o: any) => o.name)]),
+  );
+  const adaptProviders = ((llmProviders as any[]) ?? []).filter((p: any) => p.is_active).map((p: any) => p.name as string);
+
   const handleDelete = () => {
     if (confirm('Are you sure you want to delete this assistant? This action cannot be undone.')) {
       deleteMutation.mutate();
@@ -307,7 +328,16 @@ export function AgentDetail() {
         </button>
       </div>
 
-      <PackageOwnership row={agent} kind="agents" resourceKey={`${agent.namespace}/${agent.name}`} label="agent" />
+      <PackageOwnership row={agent} kind="agents" resourceKey={`${agent.namespace}/${agent.name}`} label="agent" adaptable />
+
+      {owner && (
+        <AgentAdaptation
+          agent={agent}
+          suggestions={adaptSuggestions}
+          connectorOperations={adaptConnectorOperations}
+          providers={adaptProviders}
+        />
+      )}
 
       {agent && (
         <ApiUsage

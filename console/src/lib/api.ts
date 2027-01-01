@@ -3,6 +3,7 @@ import { chatListParams, type ChatListFilter, type ChatListPage } from './chatPa
 import { configApplyBody, type ConfigApplyOptions, type ConfigApplyResponse } from './configApply';
 import { usageCallsParams, type UsageCallsOptions } from './usage';
 import type { APIKeyUpdate } from './apiKeyEdit';
+import type { Overlay, OverlayTargetInfo } from './overlays';
 import type {
   AdminCreateResetLinkResponse,
   RetentionPreview,
@@ -1097,6 +1098,36 @@ class APIClient {
   async detachFromPackage(installName: string, kind: string, key: string): Promise<any> {
     const response = await this.configClient.post(`/packages/${encodeURIComponent(installName)}/detach`, { kind, key });
     return response.data;
+  }
+
+  // Overlays: adapting a package's agent (shown in place, so no global toast
+  // for what the editor explains next to the fields).
+  async getOverlayTarget(installName: string, key: string, kind = 'agents'): Promise<OverlayTargetInfo> {
+    const response = await this.configClient.get('/overlays/target', {
+      params: { package: installName, key, kind },
+      quietStatuses: [403],
+    } as QuietRequestConfig);
+    return response.data;
+  }
+
+  async getOverlay(id: string): Promise<Overlay> {
+    const response = await this.configClient.get(`/overlays/${id}`);
+    return response.data;
+  }
+
+  async createOverlay(body: Record<string, any>): Promise<Overlay> {
+    const response = await this.configClient.post('/overlays', body, { quietStatuses: [400, 403, 409, 422] } as QuietRequestConfig);
+    return response.data;
+  }
+
+  async updateOverlay(id: string, body: Record<string, any>): Promise<Overlay> {
+    const response = await this.configClient.put(`/overlays/${id}`, body, { quietStatuses: [400, 403, 409, 422] } as QuietRequestConfig);
+    return response.data;
+  }
+
+  /** Reset to package: the overlay goes, the agent is the package's again. */
+  async deleteOverlay(id: string): Promise<void> {
+    await this.configClient.delete(`/overlays/${id}`);
   }
 
   async uninstallPackage(name: string): Promise<any> {

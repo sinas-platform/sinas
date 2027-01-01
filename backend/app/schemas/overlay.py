@@ -23,6 +23,30 @@ class OverlayStatusResponse(BaseModel):
     checked_at: datetime
 
 
+class OverlayTargetInfoResponse(BaseModel):
+    """What adapting a package's resource starts from (the console's Adapt
+    and Layers): the package's values and the effective ones for the
+    adaptable fields, which fields the package locks, and the overlay if
+    there is one."""
+
+    target: OverlayTargetResponse
+    # The install's version, or None when the package isn't installed.
+    package_version: Optional[str] = None
+    # The package's values for the adaptable fields (canonical names), as it
+    # declares them (variables substituted). None: it doesn't ship the target
+    # (or isn't installed).
+    base: Optional[dict[str, Any]] = None
+    # The same fields as the resource has them now (overlay included). None:
+    # no such resource.
+    effective: Optional[dict[str, Any]] = None
+    # Whether the resource is the package's (else an overlay is dormant).
+    owned_by_package: bool = False
+    # Every adaptable field (config names), and those the package locks.
+    adaptable: list[str]
+    locked: list[str]
+    overlay_id: Optional[uuid.UUID] = None
+
+
 class OverlayResponse(BaseModel):
     id: uuid.UUID
     target: OverlayTargetResponse
