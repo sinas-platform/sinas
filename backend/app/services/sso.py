@@ -285,6 +285,10 @@ async def verify_id_token(
             access_token=access_token,
             options={
                 "leeway": CLOCK_SKEW_SECONDS,
+                # at_hash binds the ID token to an access token: checked when one
+                # is presented, nothing to bind when none is (the signature,
+                # issuer, audience, expiry and nonce still are).
+                "verify_at_hash": access_token is not None,
                 "require_exp": True,
                 "require_iat": True,
                 "require_iss": True,

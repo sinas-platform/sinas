@@ -377,6 +377,7 @@ async def _exchange_id_token(
             detail="No active identity provider in Sinas accepts this ID token (issuer and client).",
         )
     name = provider.name  # a rollback below expires the row
+    session = timedelta(hours=provider.session_hours)  # the provider's cap, as the console's sign-in
     try:
         doc = await sso_service.discovery(provider.issuer)
         claims = await sso_service.verify_id_token(
@@ -404,26 +405,28 @@ async def _exchange_id_token(
     if exchange.custom_fields:
         # Shallow merge, as the plain exchange: the caller's keys win.
         user.custom_fields = {**(user.custom_fields or {}), **exchange.custom_fields}
+    # The membership is checked after the caller's fields are merged, for the
+    # caller's context and for the one the provider's mappings gave alike:
+    # sign_in checked the latter against the fields before the merge.
+    context = context or outcome.context or None
     if context:
         problem = membership_problem(context, user.custom_fields)
         if problem:
             await db.rollback()
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=problem)
-    else:
-        context = outcome.context or None
     logger.info(
         f"Token exchange via {name}: user {user.id} signed in"
         + (" (provisioned)" if outcome.provisioned else "")
         + (" (linked by verified email)" if outcome.linked_by_email else "")
     )
     access_token, refresh_token, user_resp = await _issue_tokens(
-        db, user, context=context, identity_provider=name
+        db, user, context=context, max_lifetime=session, identity_provider=name
     )
     return TokenExchangeResponse(
         access_token=access_token,
         refresh_token=refresh_token,
         token_type="bearer",
-        expires_in=settings.access_token_expire_minutes * 60,
+        expires_in=int(min(timedelta(minutes=settings.access_token_expire_minutes), session).total_seconds()),
         user=user_resp,
         provisioned=outcome.provisioned,
     )

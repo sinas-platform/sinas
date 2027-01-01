@@ -159,3 +159,52 @@ async def test_an_id_token_needs_its_nonce_and_a_plain_exchange_its_identity(cli
     assert r.status_code == 422
     r = await client.post("/auth/token/exchange", json={"provider": "partner"}, headers=auth_headers(exchanger))
     assert r.status_code == 422
+
+
+# ── Review round (Greptile on #360) ───────────────────────────────────────────
+
+
+async def test_an_id_token_with_at_hash_needs_no_access_token(client, db, idp, exchanger):
+    """at_hash binds the ID token to an access token; with none presented there's nothing to bind."""
+    await _provider(db)
+    token = _id_token(idp, _claims(f"h-{_uid()}@acme.com"), at_hash="bm90LWFuLWFjY2Vzcy10b2tlbg")
+    r = await _exchange(client, exchanger, token)
+    assert r.status_code == 200, r.text
+
+
+async def test_an_access_token_that_doesnt_match_at_hash_is_refused(client, db, idp, exchanger):
+    await _provider(db)
+    token = _id_token(idp, _claims(f"h2-{_uid()}@acme.com"), at_hash="bm90LWFuLWFjY2Vzcy10b2tlbg")
+    r = await _exchange(client, exchanger, token, access_token="some-other-access-token")
+    assert r.status_code == 403, r.text
+
+
+async def test_the_session_lasts_the_providers_session_hours_at_most(client, db, idp, exchanger):
+    import hashlib
+    from datetime import UTC, datetime, timedelta
+
+    from app.models.user import RefreshToken
+
+    await _provider(db, session_hours=1)
+    r = await _exchange(client, exchanger, _id_token(idp, _claims(f"s-{_uid()}@acme.com")))
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["expires_in"] <= 3600
+    digest = hashlib.sha256(body["refresh_token"].encode()).hexdigest()
+    row = (await db.execute(select(RefreshToken).where(RefreshToken.token_hash == digest))).scalar_one()
+    assert row.expires_at - datetime.now(UTC) <= timedelta(hours=1, seconds=5)
+
+
+async def test_membership_is_checked_after_the_callers_fields_are_merged(client, db, idp, exchanger, monkeypatch):
+    """The provider's session context is checked again once the caller's fields are in: a caller can't keep a
+    context the merged memberships no longer allow."""
+    monkeypatch.setattr(settings, "attribution_memberships", "orgId:orgs")
+    await _provider(db, claim_mappings=[
+        {"claim": "org_id", "field": "orgId", "target": "session"},
+        {"claim": "orgs", "field": "orgs"},
+    ])
+    claims = _claims(f"m-{_uid()}@acme.com", org_id="org-2", orgs=["org-2"])
+    ok = await _exchange(client, exchanger, _id_token(idp, claims))
+    assert ok.status_code == 200, ok.text
+    refused = await _exchange(client, exchanger, _id_token(idp, claims), custom_fields={"orgs": ["org-9"]})
+    assert refused.status_code == 403, refused.text
