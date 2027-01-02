@@ -30,6 +30,8 @@ class DatabaseTriggerApplier(ResourceApplier[DatabaseTriggerSpec]):
     config_section = "databaseTriggers"
     spec_model = DatabaseTriggerSpec
     model = DatabaseTrigger
+    # Operator state: left out of a config, an existing one keeps its switch.
+    keep_unless_declared = ("is_active",)
     reference_fields = ("connection_name", "target_type", "target_namespace", "target_name")
     # Paused or running is the operator's call: a config or package re-applied
     # without isActive leaves it as is (and Pause/Resume works on a package's).
@@ -150,6 +152,22 @@ class DatabaseTriggerApplier(ResourceApplier[DatabaseTriggerSpec]):
         row.poll_interval_seconds = spec.poll_interval_seconds
         row.batch_size = spec.batch_size
         row.is_active = spec.is_active
+        if current is not None and current.model_dump(exclude={"is_active"}) != spec.model_dump(
+            exclude={"is_active"}
+        ):
+            # What a pipeline is given changed: a change set that failed its
+            # inputSchema stopped users with a setup error, and this may be
+            # the fix (as a pipeline edit does). Both the old and new target.
+            from app.services.pipeline_runner import reset_config_failures_of, setup_input_source
+
+            source = setup_input_source("CDC", row.id)  # only the users this trigger stopped
+            targets = {
+                (s.target_namespace, s.target_name)
+                for s in (current, spec)
+                if s.target_type == "pipeline"
+            }
+            for namespace, name in targets:
+                await reset_config_failures_of(ctx.db, namespace, name, source)
         if row.id is not None and any(
             before[field] != getattr(row, field) for field in _BOOKMARK_FIELDS
         ):

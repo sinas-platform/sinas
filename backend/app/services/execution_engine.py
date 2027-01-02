@@ -6,7 +6,7 @@ import logging
 import time
 import traceback
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 import jsonschema
@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.models.execution import Execution, ExecutionStatus
+from app.models.execution import Execution, ExecutionStatus, TriggerType
 from app.models.function import Function
 from app.services.clickhouse_logger import clickhouse_logger
 from app.services.executor.base import (
@@ -40,8 +40,17 @@ class FunctionExecutionError(Exception):
 
     transient = False
     dead_letter = False
+    # A short machine-readable reason, when the cause has one.
+    code: str | None = None
     # The engine recorded the failure itself (row FAILED, callback, batch).
     recorded = False
+
+
+class ExecutionAlreadyCancelled(FunctionExecutionError):
+    """A re-delivered job of an execution that was cancelled: not run; the
+    queue reports it as cancelled, not failed."""
+
+    recorded = True
 
 
 # The two kinds of failed attempt, each with its own retry budget.
@@ -240,6 +249,7 @@ class FunctionExecutor:
         db: AsyncSession,
         timeout: int | None = None,
         user_custom_fields: dict[str, Any] | None = None,
+        extra_context: dict[str, Any] | None = None,
     ) -> ExecutionResult:
         """
         Execute function in shared worker pool (separate worker containers).
@@ -268,6 +278,7 @@ class FunctionExecutor:
             chat_id=chat_id,
             db=db,
             timeout=timeout,
+            extra_context=extra_context,
         )
 
         return exec_result
@@ -306,6 +317,45 @@ class FunctionExecutor:
 
         self.functions_cache[cache_key] = function
         return function
+
+    @staticmethod
+    def _already_finished(execution: Optional[Execution]) -> Optional[tuple[Any]]:
+        """None when the execution may run (no row yet, PENDING or RUNNING).
+        For one that already ran:
+        COMPLETED → a 1-tuple with its stored output, the run's result;
+        AWAITING_INPUT → a 1-tuple with the awaiting-input payload: the run
+        paused for input, and only resume_execution may continue it (a
+        re-delivered queue job running it from the start would repeat its
+        side effects and orphan the paused run);
+        FAILED → a FunctionExecutionError marked recorded (its bookkeeping
+        was done when it ended), dead-lettered again only if it was then;
+        CANCELLED → ExecutionAlreadyCancelled."""
+        if execution is None or execution.status not in (
+            ExecutionStatus.COMPLETED, ExecutionStatus.FAILED, ExecutionStatus.CANCELLED,
+            ExecutionStatus.AWAITING_INPUT,
+        ):
+            return None
+        execution_id = execution.execution_id
+        logger.warning(
+            f"Execution {execution_id} is already {execution.status.value}; not running it again"
+        )
+        if execution.status is ExecutionStatus.COMPLETED:
+            return (execution.output_data,)
+        if execution.status is ExecutionStatus.AWAITING_INPUT:
+            # What the paused run returned (execute_function, below).
+            return ({
+                "status": "awaiting_input",
+                "execution_id": execution_id,
+                "prompt": execution.input_prompt,
+            },)
+        if execution.status is ExecutionStatus.CANCELLED:
+            raise ExecutionAlreadyCancelled(f"Execution {execution_id} was cancelled")
+        err = FunctionExecutionError(execution.error or f"Execution {execution_id} already failed")
+        err.recorded = True
+        # Its job went to the DLQ then (the note says so) but the entry may
+        # not have been written (Redis full): write it now.
+        err.dead_letter = "moved to the dead-letter queue" in (execution.error or "")
+        raise err
 
     async def execute_function(
         self,
@@ -399,6 +449,15 @@ class FunctionExecutor:
                 )
                 execution = result.scalar_one_or_none()
 
+                # A finished execution never runs again, whatever re-delivers
+                # its job: a function may have side effects. (A queue job is
+                # re-run when its finish could not be recorded, e.g. Redis
+                # full at that moment.) Inside this try, so a database blip
+                # here is retried like any other before the run.
+                finished = self._already_finished(execution)
+                if finished is not None:
+                    return finished[0]
+
                 if not execution:
                     # Create new execution record
                     execution = Execution(
@@ -462,6 +521,20 @@ class FunctionExecutor:
                     # outer handler resets the row to PENDING and re-raises so
                     # the queue worker can defer-and-retry instead of failing.
                     async with shared_pool_admission(depth, execution_id):
+                        # A perUser pipeline's function step gets the run
+                        # user's token for the pipeline's connector, fetched
+                        # (refreshed if need be) once a slot is free, right
+                        # before the code runs. Shared-pool code only: it is
+                        # admin-approved, sandboxed code is not.
+                        extra_context: dict[str, Any] = {}
+                        if trigger_type == TriggerType.PIPELINE.value:
+                            from app.services.pipeline_runner import function_connector_token
+
+                            connector_token = await function_connector_token(
+                                db, run_id=trigger_id, user_id=user_id
+                            )
+                            if connector_token is not None:
+                                extra_context["connector_token"] = connector_token
                         dispatched = self.trusted_executor is not None
                         exec_result = await self._execute_in_shared_pool(
                             function=function,
@@ -475,6 +548,7 @@ class FunctionExecutor:
                             chat_id=chat_id,
                             db=db,
                             timeout=function_timeout,
+                            extra_context=extra_context or None,
                         )
                     elapsed = time.time() - start_time
                     print(f"⏱️  [TIMING] Shared pool execution completed in {elapsed:.3f}s")
@@ -655,6 +729,9 @@ class FunctionExecutor:
                 execution.completed_at = datetime.utcnow()
 
                 err = FunctionExecutionError(f"Function execution failed: {e}")
+                # A machine-readable reason the waiting caller can act on
+                # (e.g. a pipeline step's `connector_auth`).
+                err.code = getattr(e, "code", None)
                 err.transient = transient
                 err.dead_letter = dead_letter
                 err.recorded = True

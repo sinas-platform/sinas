@@ -6,11 +6,12 @@ import type { ToolApprovals } from '../lib/toolApprovals';
  * setting. The backend validates keys and values (providers/factory.py
  * AGENT_OVERRIDABLE); anything else is rejected.
  */
-export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type EffortLevel = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export interface ProviderOverrides {
   prompt_caching?: boolean;
-  /** Anthropic `output_config.effort` — how much the model thinks and spends. */
+  /** How much the model thinks, on every provider type: `reasoning_effort`
+   *  (OpenAI-style APIs), `output_config.effort` (Anthropic), `think` (Ollama). */
   effort?: EffortLevel;
 }
 
@@ -1437,6 +1438,8 @@ export interface FileVersion {
   size_bytes: number;
   hash_sha256: string;
   uploaded_by: string | null;
+  actor_type: 'user' | 'agent';
+  agent_id: string | null;
   created_at: string;
 }
 
@@ -1907,6 +1910,26 @@ export interface PipelineRun {
   started_at: string;
   completed_at?: string | null;
   duration_ms?: number | null;
+}
+
+// One user's run state on a perUser pipeline (GET /pipelines/{ns}/{name}/users).
+export interface PipelineUserState {
+  user_id: string;
+  user_email?: string | null;
+  // failing: failed runs, but still runs; backing_off: transient failures,
+  // scheduled runs wait until retry_after; disabled: auth/config failures
+  // reached the threshold, no runs until reconnect / setup fix / reset.
+  state: 'ok' | 'failing' | 'backing_off' | 'disabled';
+  error_class?: 'auth' | 'config' | 'transient' | null;
+  consecutive_failures: number;
+  permanent_failures: number;
+  disable_after_failures?: number | null;
+  failing_since?: string | null;
+  disabled_at?: string | null;
+  retry_after?: string | null;
+  last_error?: string | null;
+  cursor_value?: string | null;
+  updated_at?: string | null;
 }
 
 export interface PipelineRunOutcome {

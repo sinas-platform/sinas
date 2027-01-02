@@ -226,6 +226,14 @@ class TestDeploymentRatecard:
         assert "gpt-4o" in card
         assert "MODEL_PRICES_FILE" in llm_pricing.deployment_layers()["file"].error
 
+    async def test_first_load_on_a_freshly_booted_host(self, db, monkeypatch):
+        """Monotonic time counts from boot: under a minute in, the first
+        lookup still loads the ratecard rather than taking the empty one
+        for a fresh load."""
+        monkeypatch.setattr(llm_pricing.time, "monotonic", lambda: 5.0)
+        monkeypatch.setattr(settings, "model_prices_json", json.dumps(LITELLM))
+        assert "gpt-4o" in await llm_pricing.deployment_ratecard(db)
+
     async def test_cached_for_a_minute(self, db, monkeypatch):
         monkeypatch.setattr(settings, "model_prices_json", json.dumps(LITELLM))
         assert "gpt-4o" in await llm_pricing.deployment_ratecard(db)

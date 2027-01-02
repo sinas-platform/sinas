@@ -4,6 +4,7 @@ import { configApplyBody, type ConfigApplyOptions, type ConfigApplyResponse } fr
 import { usageCallsParams, type UsageCallsOptions } from './usage';
 import type { APIKeyUpdate } from './apiKeyEdit';
 import type { Overlay, OverlayTargetInfo } from './overlays';
+import { resolveApiBase } from './apiBase';
 import type {
   AdminCreateResetLinkResponse,
   RetentionPreview,
@@ -100,6 +101,7 @@ import type {
   PipelineUpdate,
   PipelineRun,
   PipelineRunOutcome,
+  PipelineUserState,
   WorkbenchFile,
   WorkbenchFileContent,
   InstalledPackage,
@@ -127,24 +129,15 @@ import type {
  * the page). */
 type QuietRequestConfig = AxiosRequestConfig & { quietStatuses?: number[] };
 
-// Auto-detect API base URL based on environment.
-// - VITE_API_URL overrides (point a dev console at any backend)
-// - localhost on the console's own ports (Vite dev, nginx :51245) → the
-//   conventional backend at :8000
-// - localhost on ANY OTHER port → same origin: the backend itself served
-//   the console (lite profile, kubectl port-forward). Blanket-routing all
-//   of localhost to :8000 sent a lite console's API calls to whatever
-//   other instance held that port — silently the wrong deployment.
-// - real domains → same hostname, default port (console may sit on its
-//   own port behind Caddy while the API is on 443)
-const CONSOLE_OWN_PORTS = ['51245', ''];
+/** The System page's polled endpoints: a failing backend shows in place on
+ * the page (and the page polls slower), not as a toast every few seconds. */
+const SYSTEM_POLL_QUIET = { quietStatuses: [500, 502, 503, 504] } as QuietRequestConfig;
+
+// API base URL: VITE_API_URL overrides (point a dev console at any backend);
+// otherwise derived from where the console was loaded (lib/apiBase.ts).
 export const API_BASE_URL = import.meta.env.VITE_API_URL
   ? import.meta.env.VITE_API_URL
-  : window.location.hostname === 'localhost'
-    ? (import.meta.env.DEV || CONSOLE_OWN_PORTS.includes(window.location.port)
-        ? 'http://localhost:8000'
-        : window.location.origin)
-    : `${window.location.protocol}//${window.location.hostname}`;
+  : resolveApiBase(window.location, import.meta.env.DEV);
 
 /**
  * Build a component render URL using a signed render token.
@@ -1361,6 +1354,16 @@ class APIClient {
     return response.data;
   }
 
+  async listPipelineUserStates(namespace: string, name: string, failing: boolean = true): Promise<PipelineUserState[]> {
+    const response = await this.runtimeClient.get(`/pipelines/${namespace}/${name}/users`, { params: { failing } });
+    return response.data;
+  }
+
+  async resetPipelineUserState(namespace: string, name: string, userId: string): Promise<PipelineUserState> {
+    const response = await this.runtimeClient.post(`/pipelines/${namespace}/${name}/users/${userId}/reset`);
+    return response.data;
+  }
+
   async replayPipelineRun(runId: string): Promise<{ run_id: string; status: string }> {
     const response = await this.runtimeClient.post(`/pipelines/runs/${runId}/replay`);
     return response.data;
@@ -1407,7 +1410,9 @@ class APIClient {
 
   // Workers
   async listWorkers(): Promise<any[]> {
-    const response = await this.configClient.get('/workers');
+    // Polled by the System page, which shows failures in place: no toast
+    // per poll (the same below for its other polled endpoints).
+    const response = await this.configClient.get('/workers', SYSTEM_POLL_QUIET);
     return response.data;
   }
 
@@ -1418,8 +1423,10 @@ class APIClient {
     scalable?: boolean;
     note?: string | null;
     unavailable_reason?: string | null;
+    cluster_unavailable?: boolean;
+    retry_after_seconds?: number | null;
   }> {
-    const response = await this.configClient.get('/workers/count');
+    const response = await this.configClient.get('/workers/count', SYSTEM_POLL_QUIET);
     return response.data;
   }
 
@@ -1485,6 +1492,7 @@ class APIClient {
   async getSystemHealth(includeStats: boolean = false): Promise<any> {
     const response = await this.configClient.get('/system/health', {
       params: { include_stats: includeStats },
+      ...SYSTEM_POLL_QUIET,
     });
     return response.data;
   }
@@ -1505,7 +1513,7 @@ class APIClient {
   }
 
   async getContainerStats(): Promise<any> {
-    const response = await this.configClient.get('/containers/stats');
+    const response = await this.configClient.get('/containers/stats', SYSTEM_POLL_QUIET);
     return response.data;
   }
 

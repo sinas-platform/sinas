@@ -83,3 +83,9 @@ class PipelineApplier(ResourceApplier[PipelineSpec]):
             row.consecutive_failures = 0
             row.error_message = None
         row.is_active = spec.is_active
+        if current is not None and row.per_user is not None:
+            # The change may fix what stopped users with a setup error: let
+            # their next run say (runtime state, not config).
+            from app.services.pipeline_runner import reset_config_failures
+
+            await reset_config_failures(ctx.db, row.id)

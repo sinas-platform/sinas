@@ -181,6 +181,10 @@ class ApplyContext:
     # Overlays being written in this apply, by overlay key: layered() uses
     # these instead of what's stored (None: the overlay is going away).
     pending_overlays: dict[str, Any] = field(default_factory=dict)
+    # The startup apply only (CONFIG_FILE + AUTO_APPLY_CONFIG): a secret's
+    # `valueFromEnv` is read from the process environment. Every other
+    # channel refuses it (app/core/secret_env.py).
+    allow_value_from_env: bool = False
     _actor_email: Optional[str] = field(default=None, repr=False)
 
     def declared(self, kind: str, key: str, *, active: bool = False) -> bool:
@@ -321,7 +325,8 @@ def ownership_decision(
     fields, e.g. isActive): `apply` lets that through without detaching.
     Detaching is an explicit action of its own (ResourceApplier.detach,
     POST /packages/{install}/detach). A config-managed row still detaches on
-    a manual edit: a config file is the operator's own declaration.
+    a manual edit (a config file is the operator's own declaration), except
+    when only its on/off switch changed: that write keeps its manager.
 
     A package never adopts a manual row on its own: once adopted,
     uninstalling the package (or an upgrade that drops it) deletes something
@@ -390,6 +395,13 @@ class ResourceApplier(Generic[TSpec]):
     # Operator state a config sets only when it says so: left out of the
     # YAML, an existing resource keeps its value (see apply's `keep`).
     keep_unless_declared: ClassVar[tuple[str, ...]] = ()
+    # The on/off switch, wherever a kind has one. A package's value is where
+    # its resource starts, not what it must stay: an install or upgrade keeps
+    # an existing row's switch, and switching a row on or off by hand leaves
+    # it with its package (or config), whose later updates still reach it.
+    # Nothing else: dependency versions, approval flags, secret values and
+    # the like still follow the package, and a hand edit of them detaches.
+    SWITCH_FIELDS: ClassVar[tuple[str, ...]] = ("is_active",)
     # Kinds with an `is_default` that at most one row may have: the name of
     # the lock that serializes promotions (see lock_singleton).
     singleton_lock: ClassVar[Optional[str]] = None
@@ -401,7 +413,18 @@ class ResourceApplier(Generic[TSpec]):
     # then has to come before this kind's row lock on every entry point.
     takes_package_lock: ClassVar[bool] = False
 
+    @property
+    def switch_fields(self) -> tuple[str, ...]:
+        """SWITCH_FIELDS this kind's spec has."""
+        return tuple(f for f in self.SWITCH_FIELDS if f in self.spec_model.model_fields)
+
     # ---- hooks -------------------------------------------------------------
+
+    def declared_from_config(self, declared: dict[str, Any], ctx: ApplyContext) -> dict[str, Any]:
+        """A config entry (its model_dump, unset fields left out) as the spec
+        it declares. Override for config-only fields the spec doesn't have
+        (a secret's valueFromEnv)."""
+        return declared
 
     def key_of(self, spec: TSpec) -> str:
         raise NotImplementedError
@@ -531,6 +554,10 @@ class ResourceApplier(Generic[TSpec]):
 
         current = await self.current_spec(ctx, row) if row is not None else None
         keep = set(keep)
+        if current is not None and ctx.origin == "package":
+            # A package declares where its resource starts (a source's poll
+            # ships switched off); the operator's switch since then stays.
+            keep |= set(self.switch_fields)
         if current is not None and keep:
             spec = spec.model_copy(update={field: getattr(current, field) for field in keep})
         if current is not None:
@@ -620,6 +647,10 @@ class ResourceApplier(Generic[TSpec]):
                 )
             decision = "write"  # and the row keeps its manager (_stamp: api)
         adopting = decision == "adopt"
+        if decision == "write_detach" and changes and set(changes) <= set(self.switch_fields):
+            # Only switched on or off by hand: the row stays with its package
+            # or config, whose later updates still reach it.
+            decision = "write"
 
         if not changes and not adopting:
             # Nothing about the resource changes. A config/package apply may

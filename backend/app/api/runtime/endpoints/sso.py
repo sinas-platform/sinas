@@ -174,6 +174,7 @@ async def sso_callback(
         )
         if sso.needs_userinfo(provider, claims):
             claims = await sso.with_userinfo(doc, claims, tokens.access_token)
+        claims = await sso.with_access_token(doc, claims, tokens.access_token)
         outcome = await sso.sign_in(db, provider, doc["issuer"], claims)
         await db.commit()
     except sso.SsoError as e:

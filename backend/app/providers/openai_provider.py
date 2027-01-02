@@ -1,14 +1,20 @@
 """OpenAI LLM provider implementation."""
+import inspect
 import json
 from collections.abc import AsyncIterator
 from typing import Any, Optional, TypeVar
 
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
+from openai.resources.chat.completions import AsyncCompletions
 
-from .base import BaseLLMProvider, reasoning_text
+from .base import BaseLLMProvider, for_sdk_call, reasoning_text, request_body
 from .clients import guard_client, secret_id, shared_client
 
 C = TypeVar("C", bound=AsyncOpenAI)
+
+# The fields `chat.completions.create` takes as keywords; any other goes in
+# `extra_body` (base.for_sdk_call).
+CHAT_CREATE_PARAMS = frozenset(inspect.signature(AsyncCompletions.create).parameters) - {"self"}
 
 
 def openai_client(client_class: type[C] = AsyncOpenAI, *, http_client: Any = None, **options: Any) -> C:
@@ -63,10 +69,9 @@ class OpenAIProvider(BaseLLMProvider):
             params["tools"] = tools
             params["tool_choice"] = "auto"
 
-        # Add any additional kwargs
-        params.update(kwargs)
-
-        return params
+        # The provider's extra_params, the agent's effort, then the caller's
+        # kwargs, each over the one before.
+        return self._with_defaults(params, kwargs)
 
     async def complete(
         self,
@@ -88,7 +93,7 @@ class OpenAIProvider(BaseLLMProvider):
         )
         self._add_context_headers(params)
 
-        response = await self.client.chat.completions.create(**params)
+        response = await self.client.chat.completions.create(**for_sdk_call(params, CHAT_CREATE_PARAMS))
 
         message = response.choices[0].message
 
@@ -129,7 +134,7 @@ class OpenAIProvider(BaseLLMProvider):
         params["stream"] = True
         self._add_context_headers(params)
 
-        stream = await self.client.chat.completions.create(**params)
+        stream = await self.client.chat.completions.create(**for_sdk_call(params, CHAT_CREATE_PARAMS))
 
         async for chunk in stream:
             usage = self.extract_usage(chunk) if getattr(chunk, "usage", None) else None
@@ -271,14 +276,14 @@ class OpenAIProvider(BaseLLMProvider):
         for req in requests:
             # The request body only: the trace context goes on the calls
             # that upload and create the batch, as headers.
-            body = self._prepare_params(
+            body = request_body(self._prepare_params(
                 model=req["model"],
                 messages=req["messages"],
                 temperature=req.get("temperature", 0.7),
                 max_tokens=req.get("max_tokens"),
                 tools=None,
                 kwargs={},
-            )
+            ))
             lines.append(json.dumps({
                 "custom_id": req["custom_id"],
                 "method": "POST",

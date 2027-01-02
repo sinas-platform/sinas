@@ -135,7 +135,7 @@ def test_06_custom_fields_merge_on_exchange(ctx):
     assert fields["admin_note"] == "keep", f"Admin key clobbered: {fields}"
 
 
-def test_07_email_fallback_links_identity(ctx):
+def test_07_email_never_links_an_existing_user(ctx):
     global _linked_user_id
     email2 = f"test_exchange2_{_SUFFIX}@example.com"
     r = ctx.client.post(
@@ -143,24 +143,38 @@ def test_07_email_fallback_links_identity(ctx):
     )
     assert r.status_code in (200, 201), r.text
     _linked_user_id = r.json()["id"]
+    subject = f"other_{_SUFFIX}"
 
+    # An unlinked identity with an existing user's email reaches nobody:
+    # 404 without auto_provision, 409 with it (the email is taken).
     r = ctx.client.post(
         "/auth/token/exchange",
         headers=_exchange_headers(),
-        json={"provider": _PROVIDER, "subject": f"other_{_SUFFIX}", "email": email2},
+        json={"provider": _PROVIDER, "subject": subject, "email": email2},
+    )
+    assert r.status_code == 404, r.text
+    r = ctx.client.post(
+        "/auth/token/exchange",
+        headers=_exchange_headers(),
+        json={"provider": _PROVIDER, "subject": subject, "email": email2, "auto_provision": True},
+    )
+    assert r.status_code == 409, r.text
+
+    # An admin links the identity explicitly; then the exchange resolves it.
+    r = ctx.client.post(
+        f"/api/v1/users/{_linked_user_id}/identities",
+        headers=ctx.admin_headers(),
+        json={"provider": _PROVIDER, "subject": subject},
+    )
+    assert r.status_code in (200, 201), r.text
+    r = ctx.client.post(
+        "/auth/token/exchange",
+        headers=_exchange_headers(),
+        json={"provider": _PROVIDER, "subject": subject},
     )
     assert r.status_code == 200, r.text
     assert r.json()["user"]["id"] == _linked_user_id
     assert r.json()["provisioned"] is False
-
-    # Identity is now linked: same exchange without email resolves the user
-    r = ctx.client.post(
-        "/auth/token/exchange",
-        headers=_exchange_headers(),
-        json={"provider": _PROVIDER, "subject": f"other_{_SUFFIX}"},
-    )
-    assert r.status_code == 200, r.text
-    assert r.json()["user"]["id"] == _linked_user_id
 
 
 def test_08_exchange_denied_without_permission(ctx):

@@ -1,6 +1,8 @@
 """Runtime pipeline endpoints — manual runs, run history, replay."""
 import asyncio
 import logging
+import uuid
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import select
@@ -10,13 +12,15 @@ from app.core.auth import get_current_user_with_permissions, set_permission_used
 from app.core.database import get_db
 from app.core.permissions import check_permission
 from app.models.execution import TriggerType
-from app.models.pipeline import Pipeline, PipelineRun
+from app.models.pipeline import Pipeline, PipelineCursor, PipelineRun
+from app.models.user import User
 from app.schemas.pipeline import (
     PipelineFanOutResponse,
     PipelineRunEnqueuedResponse,
     PipelineRunRecord,
     PipelineRunRequest,
     PipelineRunResponse,
+    PipelineUserState,
 )
 # Shared depth resolution with the runtime function endpoints (PR #81 semantics).
 from app.api.runtime.endpoints.functions import _resolve_child_depth
@@ -239,3 +243,159 @@ async def list_pipeline_runs(
 
     runs = (await db.execute(stmt)).scalars().all()
     return [PipelineRunRecord.model_validate(r) for r in runs]
+
+
+def _user_state(
+    row: Optional[PipelineCursor], pipeline: Pipeline, user_id, email: Optional[str],
+    *, private: bool = True,
+) -> PipelineUserState:
+    """`row` None: the user has no state yet (never ran, or never failed).
+    `private` False leaves out what only someone who may read the user's
+    runs should see (email, cursor, error text)."""
+    threshold = (pipeline.per_user or {}).get("disableAfterFailures")
+    kind = row.failure_kind if row is not None else None
+    current = pipeline_runner.user_failure_state(row, threshold)
+    state = PipelineUserState(
+        user_id=user_id,
+        user_email=email,
+        state=current,
+        error_class=kind if kind in ("auth", "config", "transient") else None,
+        consecutive_failures=(row.consecutive_failures or 0) if row is not None else 0,
+        permanent_failures=(row.permanent_failures or 0) if row is not None else 0,
+        disable_after_failures=threshold,
+        failing_since=row.failing_since if row is not None else None,
+        # Only a stopped user has a stop date (a raised threshold may leave one).
+        disabled_at=(
+            row.disabled_at if row is not None and current == pipeline_runner.USER_STATE_DISABLED
+            else None
+        ),
+        retry_after=row.retry_after if row is not None else None,
+        last_error=row.last_error if row is not None else None,
+        cursor_value=row.cursor_value if row is not None else None,
+        updated_at=row.updated_at if row is not None else None,
+    )
+    if not private:
+        state.user_email = state.last_error = state.cursor_value = None
+    return state
+
+
+async def _load_per_user_pipeline(db: AsyncSession, namespace: str, name: str) -> Pipeline:
+    pipeline = await _load_pipeline(db, namespace, name)
+    if not pipeline.per_user:
+        raise HTTPException(status_code=400, detail=f"Pipeline '{namespace}/{name}' is not a perUser pipeline")
+    return pipeline
+
+
+def _read_scope(request: Request, permissions: dict, namespace: str, name: str) -> str:
+    """"all" / "own" by the caller's read permission on the pipeline; 403
+    without either. Whose state is read is the row filter's job, not the
+    pipeline owner's (a connected user reads their own state on a pipeline
+    an admin owns)."""
+    ref = f"sinas.pipelines/{namespace}/{name}"
+    if check_permission(permissions, f"{ref}.read:all"):
+        set_permission_used(request, f"{ref}.read:all")
+        return "all"
+    if check_permission(permissions, f"{ref}.read:own"):
+        set_permission_used(request, f"{ref}.read:own")
+        return "own"
+    set_permission_used(request, f"{ref}.read:own", has_perm=False)
+    raise HTTPException(status_code=403, detail="Not authorized to read this pipeline")
+
+
+def _state_query(pipeline: Pipeline):
+    return (
+        select(PipelineCursor, User.email)
+        .join(User, User.id == PipelineCursor.user_id, isouter=True)
+        .where(PipelineCursor.pipeline_id == pipeline.id)
+    )
+
+
+@router.get("/pipelines/{namespace}/{name}/users", response_model=list[PipelineUserState])
+async def list_pipeline_user_states(
+    namespace: str,
+    name: str,
+    request: Request,
+    failing: bool = Query(default=False, description="Only users with failed runs"),
+    db: AsyncSession = Depends(get_db),
+    current_user_data: tuple = Depends(get_current_user_with_permissions),
+):
+    """Per-user state of a perUser pipeline: failures, their class, and
+    whether the user is backing off or disabled, since when. read:all lists
+    every user; read:own only the caller. Most failing first."""
+    user_id, permissions = current_user_data
+    pipeline = await _load_per_user_pipeline(db, namespace, name)
+    scope = _read_scope(request, permissions, namespace, name)
+
+    stmt = _state_query(pipeline).order_by(
+        PipelineCursor.permanent_failures.desc(),
+        PipelineCursor.consecutive_failures.desc(),
+        PipelineCursor.updated_at.desc(),
+    )
+    if scope == "own":
+        stmt = stmt.where(PipelineCursor.user_id == user_id)
+    if failing:
+        stmt = stmt.where(PipelineCursor.consecutive_failures > 0)
+    return [
+        _user_state(row, pipeline, row.user_id, email)
+        for row, email in (await db.execute(stmt)).all()
+    ]
+
+
+@router.get("/pipelines/{namespace}/{name}/users/me", response_model=PipelineUserState)
+async def get_my_pipeline_user_state(
+    namespace: str,
+    name: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user_data: tuple = Depends(get_current_user_with_permissions),
+):
+    """The caller's own state on a perUser pipeline (read:own). A user with
+    no failures, or who never ran, is {"state": "ok"}."""
+    user_id, permissions = current_user_data
+    pipeline = await _load_per_user_pipeline(db, namespace, name)
+    _read_scope(request, permissions, namespace, name)
+    found = (
+        await db.execute(_state_query(pipeline).where(PipelineCursor.user_id == user_id))
+    ).one_or_none()
+    if found is None:
+        email = (await db.execute(select(User.email).where(User.id == user_id))).scalar_one_or_none()
+        return _user_state(None, pipeline, uuid.UUID(str(user_id)), email)
+    row, email = found
+    return _user_state(row, pipeline, row.user_id, email)
+
+
+@router.post("/pipelines/{namespace}/{name}/users/{target_user_id}/reset", response_model=PipelineUserState)
+async def reset_pipeline_user_state(
+    namespace: str,
+    name: str,
+    target_user_id: uuid.UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user_data: tuple = Depends(get_current_user_with_permissions),
+):
+    """Clear a user's failure state on a perUser pipeline so the next fire
+    runs for them (backing off or disabled alike). The cursor is kept.
+    Your own: run:own; another user's: run:all. The answer carries the
+    user's email, cursor and error only for a caller who may read them
+    (yourself, or read:all)."""
+    user_id, permissions = current_user_data
+    pipeline = await _load_per_user_pipeline(db, namespace, name)
+
+    own = str(target_user_id) == str(user_id)
+    perm = f"sinas.pipelines/{namespace}/{name}.run:{'own' if own else 'all'}"
+    if not check_permission(permissions, perm):
+        set_permission_used(request, perm, has_perm=False)
+        raise HTTPException(status_code=403, detail="Not authorized to reset this user's runs")
+    set_permission_used(request, perm)
+
+    if not await pipeline_runner.reset_pipeline_user_state(db, pipeline, str(target_user_id)):
+        raise HTTPException(status_code=404, detail="No run state for this user on this pipeline")
+    await db.commit()
+    logger.info(
+        f"Pipeline {namespace}/{name}: failure state of user {target_user_id} reset by {user_id}"
+    )
+    row, email = (
+        await db.execute(_state_query(pipeline).where(PipelineCursor.user_id == target_user_id))
+    ).one()
+    private = own or check_permission(permissions, f"sinas.pipelines/{namespace}/{name}.read:all")
+    return _user_state(row, pipeline, row.user_id, email, private=private)

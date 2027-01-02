@@ -5,10 +5,12 @@ Validates declarative configuration before application
 from typing import Any, Optional
 
 import yaml
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.schemas.config import SinasConfig
+from app.services.config_schema_errors import schema_errors, strip_legacy_fields
 
 
 def _is_variable_placeholder(ref: str) -> bool:
@@ -66,6 +68,7 @@ class ConfigParser:
         db: Optional[AsyncSession] = None,
         strict: bool = True,
         extra_names: Optional[dict[str, Any]] = None,
+        allow_value_from_env: bool = False,
     ) -> tuple[Optional[SinasConfig], ConfigValidation]:
         """
         Parse and validate SINAS configuration
@@ -78,6 +81,11 @@ class ConfigParser:
                 by config kind ({"skills": {"gmail/search", ...}}): what the
                 packages planned before this one declare, in a preview
                 (docs/design/package-dependencies.md)
+            allow_value_from_env: the startup apply only (scheduler). Any
+                other caller gets a config with a secret's `valueFromEnv`
+                (or an LLM provider's `apiKeyFromEnv`) refused, as an error
+                and no config, so nothing (`force` included) goes on to
+                apply it.
 
         Returns:
             Tuple of (parsed config, validation result)
@@ -91,14 +99,57 @@ class ConfigParser:
             validation.errors.append(ConfigValidationError("root", f"Invalid YAML: {str(e)}"))
             return None, validation
 
-        # Parse into Pydantic model
+        # Parse into Pydantic model. Every problem is its own error, naming
+        # the resource it is in: an unknown key included (the config models
+        # forbid them), which used to be dropped without a word.
+        # Fields an older Sinas exported that this one no longer has: a
+        # warning, so a 0.4 export (or a file built from one) still applies.
+        validation.warnings.extend(strip_legacy_fields(config_dict))
         try:
-            config = SinasConfig(**config_dict)
+            config = SinasConfig.model_validate(config_dict)
+        except PydanticValidationError as e:
+            for path, message in schema_errors(e, config_dict):
+                validation.errors.append(ConfigValidationError(path, message))
+            return None, validation
         except Exception as e:
             validation.errors.append(
                 ConfigValidationError("root", f"Schema validation failed: {str(e)}")
             )
             return None, validation
+
+        # valueFromEnv / apiKeyFromEnv read the backend's environment: only
+        # the startup apply may (app/core/secret_env.py). A request-driven
+        # apply that could would let a caller copy any variable into a
+        # secret or a provider key.
+        if not allow_value_from_env:
+            refused = [
+                (
+                    f"spec.secrets[{i}].valueFromEnv",
+                    f"Secret '{secret.name}': valueFromEnv",
+                    "the value",
+                )
+                for i, secret in enumerate(config.spec.secrets)
+                if secret.valueFromEnv is not None
+            ] + [
+                (
+                    f"spec.llmProviders[{i}].apiKeyFromEnv",
+                    f"LLM provider '{provider.name}': apiKeyFromEnv",
+                    "the key",
+                )
+                for i, provider in enumerate(config.spec.llmProviders)
+                if provider.apiKeyFromEnv is not None
+            ]
+            for path, what, value in refused:
+                validation.errors.append(
+                    ConfigValidationError(
+                        path,
+                        f"{what} is only read by the startup apply (CONFIG_FILE with "
+                        "AUTO_APPLY_CONFIG); an apply through the API can't use it. Set "
+                        f"{value} in the console or the API instead.",
+                    )
+                )
+            if refused:
+                return None, validation
 
         # Add warnings for SinasPackage with environment-specific resources
         if config.kind == "SinasPackage" and config.spec.overlays:

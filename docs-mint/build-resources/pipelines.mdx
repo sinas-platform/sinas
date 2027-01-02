@@ -77,8 +77,17 @@ comes from depends on what fired the run:
 Declare the fields a pipeline expects with `inputSchema` (JSON Schema, checked
 when it declares `properties`; defaults are not filled in). A run whose input
 doesn't match fails before the first step, with the validation
-error on the run record; it is also the tool's parameter schema when the
-pipeline is exposed as a tool.
+error on the run record. When a caller supplied the input (manual, API,
+webhook, agent tool call), the failure describes that run's input, not the
+pipeline or the user's credential, so it leaves the failure counts alone
+(`disableAfterFailures`, backoff). Input the setup supplies (a schedule's
+`inputData`, a database trigger's change set) is part of the setup: a mismatch
+there is a `config_error` and counts, so a broken schedule still reaches
+`disableAfterFailures`. Changing the schedule's `inputData` or target, or the
+database trigger, lets the users its own input stopped run again; users that
+another schedule or trigger stopped, or a setup error of the pipeline itself,
+stay stopped. Changing the pipeline lets all of them run again. The schema is also the tool's parameter
+schema when the pipeline is exposed as a tool.
 
 ```yaml
 inputSchema:
@@ -192,7 +201,7 @@ connector's own limits count each item.
 **What is recorded.** The step summary in the run record has counts and
 codes only: `itemCount`, `distinctCount`, `succeededCount`, `skippedCount`,
 `concurrency`, `durationMs`, and, when items failed, `errorCodes` (e.g.
-`{"http_status": 2}`) and `statusCodes` (e.g. `{"404": 2}`). Item inputs,
+`{"upstream_status": 2}`) and `statusCodes` (e.g. `{"404": 2}`). Item inputs,
 outputs and response bodies are never recorded, and a failed item's error
 names its code and status only, without the body summary a single connector
 step's error carries. Two things to keep in mind:
@@ -325,11 +334,97 @@ connected user** — users with a stored OAuth token for the connector
 (`oauth2_authorization_code`), or a private Secret override for secret-based
 auth types. Each run executes as that user (their tokens, their permissions),
 with its own cursor and failure isolation: one user's revoked credential never
-blocks other users. With `disableAfterFailures: N`, a user is skipped after N
-consecutive failures until they reconnect or update their secret.
+blocks other users. Each failed run is classed by why it failed:
+
+- **Transient** — the service unreachable, connection errors, timeouts, DNS,
+  rate limits (429), 5xx, or anything not recognised as one of the two below.
+  These never stop a user. Their scheduled runs back off instead: 1 minute
+  after the first failure, then 2, 4, 8 … up to an hour between runs, and the
+  first success clears it. A short outage, such as a laptop asleep, recovers by
+  itself. Webhook, CDC and manual runs still run during a backoff, so their
+  events aren't lost.
+- **Auth** — the service refused the user's credential: a connector answering
+  401/403 (not a rate limit) or having no usable token, or a step error that
+  says so (`HTTP 401`, `invalid_auth`, `Bad credentials`, `token_revoked`,
+  `invalid_grant`, …). A token endpoint that is down or busy is transient.
+- **Config** — the setup is wrong: a missing connector, operation, query,
+  agent or secret, a bad input mapping, or an agent whose model provider isn't
+  set up.
+
+With `disableAfterFailures: N`, a user is stopped after N auth or config
+failures since their last success; transient ones don't count. A stopped user
+runs again when they reconnect or update their secret, when the pipeline is
+changed (for a config failure), or when they are reset. Changing N applies at
+once: lowering it stops users already at the new N (dated from the next
+firing that skips them), raising it lets users below it run again.
+
+A function step can say which kind its failure is by putting a marker in its
+error message: `[sinas:auth]`, `[sinas:config]` or `[sinas:transient]`, for
+example `raise RuntimeError("[sinas:auth] the account was disconnected")`.
+Without a marker the runner reads the error text as above.
+
+Each user's state is readable over the API:
+
+- `GET /pipelines/{ns}/{name}/users/me` — the caller's own state (`read:own`),
+  for a service to show its user, e.g. "Stopped since 26 Dec · Reconnect".
+- `GET /pipelines/{ns}/{name}/users?failing=true` — every user with failures
+  (`read:all`; with `read:own`, only the caller).
+- `POST /pipelines/{ns}/{name}/users/{user_id}/reset` — clear a user's failures
+  so the next run includes them (your own with `run:own`, another user's with
+  `run:all`).
+
+```jsonc
+{
+  "user_id": "…", "user_email": "ana@example.com",
+  "state": "disabled",              // ok | failing | backing_off | disabled
+  "error_class": "auth",            // auth | config | transient (last failure)
+  "consecutive_failures": 12,       // failed runs since the last success
+  "permanent_failures": 10,         // auth/config ones: what the threshold counts
+  "disable_after_failures": 10,
+  "failing_since": "2026-12-26T13:06:00Z",
+  "disabled_at": "2026-12-26T13:15:00Z",
+  "retry_after": null,              // backing_off: next scheduled run not before
+  "last_error": "Step 'poll': … invalid_auth",
+  "cursor_value": "…", "updated_at": "…"
+}
+```
+
+The console lists the users needing attention on the pipeline's page.
 
 `load` steps in perUser pipelines write a `user_id` column and upsert on
 `(user_id, pk)`, since source IDs are only unique per account.
+
+### The user's token in function steps
+
+When `perUser.connector` uses `oauth2_authorization_code`, a `function` step
+whose function runs in the shared pool (`sharedPool: true`, which takes the
+`sinas.functions.shared_pool:all` permission to set) gets the run user's
+access token for that connector in its `context`:
+
+```python
+def handler(input_data, context):
+    token = context.get("connector_token")
+    # {"connector": "mail/mail-api",
+    #  "access_token": "...",
+    #  "expires_at": "2026-12-23T15:04:05+00:00"}   # or None when unknown
+```
+
+- It is the token of the user the run executes as, never another user's, and
+  only for the pipeline's own `perUser.connector`.
+- It is fetched right before the function runs, refreshed first if it has
+  expired. It is valid for at least another minute; a long-running function
+  should check `expires_at`.
+- It is not in the step's input, the run record, the execution record or the
+  queue job, and Sinas never logs it. What the function returns or raises is
+  stored as usual, so never return or raise the token.
+- A user with no token that works (not connected, or expired and the refresh
+  refused) fails the step with `errorCode: connector_auth`, as a connector step
+  would, so the user counts toward `disableAfterFailures` and the pipeline
+  never runs a source function without its credential. A token endpoint that
+  doesn't answer (no answer, 429, 5xx) fails it with `upstream_unreachable`
+  instead: transient, so the step is retried and the user backs off.
+- Pipelines that aren't perUser, perUser connectors with another auth type,
+  and sandboxed functions get no `connector_token`.
 
 ## Triggers and manual runs
 
@@ -372,12 +467,16 @@ tool latency is acceptable.
 - Per-step `retry: {maxAttempts, backoff}` (agent steps are never auto-retried;
   `forEach` steps retry each item separately). Connector timeouts and
   network errors count as step failures, so `retry` applies to them.
+  A step that fails with `connector_auth` (the credential was refused, or there
+  is no working token), `config_error` (the setup is wrong) or
+  `budget_exceeded` is not retried: a retry can't fix any of them.
 - The first step to exhaust retries fails the run; later steps are skipped and
   the cursor is held.
 - The run record stores the input, per-step summaries (with linked execution or
   chat IDs), and the error — replayable via the API.
 - `disableAfterFailures: N` at the pipeline level deactivates a persistently
-  failing shared pipeline; the perUser variant skips only the affected user.
+  failing shared pipeline; the perUser variant stops only the affected user,
+  and only for auth or config failures (see above).
 
 ## Permissions
 

@@ -73,7 +73,7 @@ identityProviders:
         field: plan
 ```
 
-- **claim** is a path into the verified ID token's claims, filled in from the userinfo response when the ID token lacks one: `org_id`, `organization.id` (inside `organization`), or a namespaced claim like `https://example.com/org_id`, found as one key.
+- **claim** is a path into the verified ID token's claims, filled in from the userinfo response and then from the access token when the ID token lacks one (see [Where claims come from](#where-claims-come-from)): `org_id`, `organization.id` (inside `organization`), or a namespaced claim like `https://example.com/org_id`, found as one key.
 - **field** is the custom field name: letters, digits and `_`, not starting with a digit. One mapping per field.
 - **target** is `user` (the default: a custom field, as described here) or `session`: the value goes into this login's [session context](/admin/llm-gateway-attribution#several-organizations-per-user-session-context) instead, carried by the tokens of this login only. Use it for a claim that says what the session is for, such as the organization chosen at sign-in (WorkOS `org_id`, Auth0 `org_id`), and a `user` mapping for the list of organizations the user belongs to, for the membership check:
 
@@ -95,7 +95,7 @@ Where common providers put an organization:
 
 | Provider | Claim | Notes |
 |---|---|---|
-| WorkOS (AuthKit) | `org_id` | The organization chosen at sign-in. WorkOS documents it on the access token; check a decoded ID token (or the userinfo response) of your environment, and add it through a JWT template if it's missing there. Sinas reads only the ID token and userinfo. |
+| WorkOS (AuthKit) | `org_id` | The organization chosen at sign-in. WorkOS puts it on the access token only; Sinas reads it from there. |
 | Auth0 | `org_id`, `org_name` | With Auth0 Organizations, on the ID token of an organization login. Any other value through a Post Login Action: `api.idToken.setCustomClaim("https://example.com/org_id", ...)`, mapped as `https://example.com/org_id`. |
 | Keycloak | `organization` | Keycloak 26 Organizations, with the `organization` client scope: a list of aliases (a one-item list is copied as its item). Or any user attribute through a **User Attribute** mapper with **Add to ID token** on, e.g. claim `org_id`. |
 | Entra ID | `tid` | The tenant id, for multi-tenant apps. Directory extension attributes appear as `extn.<name>` (or `extension_<app id>_<name>`) once added under *Token configuration*. |
@@ -168,7 +168,8 @@ Use AuthKit as the OpenID Connect provider:
 1. In the WorkOS dashboard, create an OAuth application for Sinas and add the redirect URI from the Sinas console.
 2. The issuer is your AuthKit domain (e.g. `https://acme.authkit.app`); check that `<issuer>/.well-known/openid-configuration` answers.
 3. Copy the client ID, and the client secret into a shared Secret.
-4. WorkOS sends organization roles as role slugs. Set **Groups claim** to the claim that holds them in your environment (commonly `roles`); if they're only in the userinfo response, Sinas reads them from there.
+4. WorkOS sends organization roles as role slugs in the `roles` claim of the access token (not the ID token). Set **Groups claim** to `roles`; Sinas reads it from the access token.
+5. Map the organization with a claim mapping on `org_id`, also from the access token.
 
 Connections to customer directories (SAML, Google Workspace, Entra ID) are then managed in WorkOS; Sinas only ever sees OpenID Connect.
 
@@ -178,7 +179,17 @@ Register a web application with the redirect URI from the console and use its is
 
 - **Entra ID**: `https://login.microsoftonline.com/<tenant id>/v2.0`. Group claims hold group object ids; enable them under *Token configuration*. Entra doesn't send `email_verified`, so existing Sinas users can't be linked by email: create them through SSO, or link their identity by hand.
 - **Okta**: `https://<your org>.okta.com` (or an authorization server's issuer); add a `groups` claim to the ID token.
-- **Google**: `https://accounts.google.com`. No groups; use **Email domain is** rules.
+- **Google**: `https://accounts.google.com`. No groups; use **Email domain is** rules. A complete example, declared as code: [below](#as-code-with-no-secret-in-the-file).
+
+## Where claims come from
+
+Sinas reads a claim (the email, the groups, a claim mapping) from, in order:
+
+1. **The ID token**, always verified: signature, issuer, audience, expiry and nonce.
+2. **The userinfo response**, fetched only when the ID token lacks a claim Sinas needs, and refused if it is about another subject.
+3. **The access token**, when it is a JWT signed by the same issuer for the same subject and not expired. Some providers put organization or role claims only there (WorkOS). Its audience isn't checked: an access token is meant for an API, not for Sinas. An opaque access token, or one Sinas can't verify (Entra ID's tokens for Microsoft Graph, for one), is skipped without failing the sign-in.
+
+An earlier source always wins: a later one only fills in claims the earlier ones left out.
 
 ## Declarative config and API
 
@@ -193,6 +204,70 @@ DELETE /api/v1/identity-providers/{name}
 ```
 
 The login flow itself is public: `GET /auth/oidc/providers`, `POST /auth/oidc/discover`, `GET /auth/oidc/{name}/start`, `GET /auth/oidc/{name}/callback`, `POST /auth/oidc/exchange`.
+
+## As code, with no secret in the file
+
+A deployment can declare its sign-in in the config it applies at startup, with the client secret coming from the environment: the secret declares `valueFromEnv` instead of a value, and the provider names that secret. Neither the file nor git ever holds the value.
+
+Google sign-in for one Workspace domain (Google sends no groups claim, so roles go by email domain):
+
+```yaml
+apiVersion: sinas.co/v1
+kind: SinasConfig
+metadata:
+  name: platform
+spec:
+  secrets:
+    - name: GOOGLE_CLIENT_SECRET
+      valueFromEnv: GOOGLE_CLIENT_SECRET     # read from the backend's environment at startup
+      description: Google OAuth client secret
+  identityProviders:
+    - name: google
+      displayName: Google
+      issuer: https://accounts.google.com
+      clientId: 1234567890-abc.apps.googleusercontent.com
+      clientSecret: GOOGLE_CLIENT_SECRET     # the shared Secret above
+      allowedDomains: [example.com]          # only these addresses may sign in
+      autoProvision: true
+      defaultRole: Users
+      roleMappings:
+        - emailDomain: example.com
+          roles: [Users]
+```
+
+In Google Cloud: **APIs & Services → Credentials → Create credentials → OAuth client ID**, type *Web application*, with the redirect URI `https://<your sinas domain>/auth/oidc/google/callback`. Put the client secret in a Kubernetes Secret, then give the chart the document and the variable:
+
+```bash
+kubectl create secret generic google-oauth -n sinas --from-literal=client-secret='<client secret>'
+```
+
+```yaml
+# values.yaml
+config:                                    # the document above, as a map (or a YAML string)
+  apiVersion: sinas.co/v1
+  kind: SinasConfig
+  metadata: {name: platform}
+  spec:
+    secrets:
+      - name: GOOGLE_CLIENT_SECRET
+        valueFromEnv: GOOGLE_CLIENT_SECRET
+    identityProviders:
+      - name: google
+        # ... as above
+extraEnv:
+  - name: GOOGLE_CLIENT_SECRET
+    valueFrom:
+      secretKeyRef:
+        name: google-oauth
+        key: client-secret
+```
+
+The chart renders `config` to a ConfigMap and mounts it on the pod that runs the startup apply (the scheduler, or the one Sinas pod with `allInOne`), with `CONFIG_FILE` and `AUTO_APPLY_CONFIG=true`; a changed document restarts that pod. See [Startup config](/getting-started/kubernetes#startup-config). With Docker Compose, mount the file into the `scheduler` service (`sinas` in Sinas lite) and set `CONFIG_FILE`, `AUTO_APPLY_CONFIG=true` and the variable in its environment, e.g. in the `.env` the services read (kept out of git).
+
+- **Startup only.** Only the startup apply reads `valueFromEnv`. Applying the same file through the API, the console or the CLI fails validation; there, leave the secret's value out and set it in the console.
+- **Not Sinas's own settings.** `valueFromEnv` never reads a variable Sinas itself uses (`DATABASE_*`, `SECRET_KEY`, `ENCRYPTION_KEY`, `PLATFORM_API_KEY`, `SUPERADMIN_PASSWORD`, `REDIS_URL`, any backend setting): give the client secret its own variable. The full rule is on [Secrets](/build-resources/secrets#values-from-the-environment-valuefromenv).
+- **Rotating** the secret: update the Kubernetes Secret and restart the pod that applies the config. The new value shows as an update in Change History, as a stand-in, never the value; an unchanged one leaves everything unchanged.
+- A provider applied from config belongs to that config. Editing it in the console detaches it, and the next startup apply takes it back with the file's version: change the file instead.
 
 <Note>
 Signing out of the console ends the Sinas session, not the session at the identity provider: "Sign in with …" may then sign you straight back in. Provisioning and deprovisioning pushed by the provider (SCIM) and provider-initiated sign-in are not supported yet.

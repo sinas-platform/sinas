@@ -26,6 +26,8 @@ class ScheduleApplier(ResourceApplier[ScheduleSpec]):
     config_section = "schedules"
     spec_model = ScheduleSpec
     model = ScheduledJob
+    # Operator state: left out of a config, an existing one keeps its switch.
+    keep_unless_declared = ("is_active",)
     # is_active too: switching a schedule on needs its target active (see
     # check_new_references), which an earlier, disabled save didn't check.
     reference_fields = ("schedule_type", "target_namespace", "target_name", "is_active")
@@ -76,6 +78,30 @@ class ScheduleApplier(ResourceApplier[ScheduleSpec]):
     def write_fields(self, row: ScheduledJob, spec: ScheduleSpec) -> None:
         for field in self._FIELDS:
             setattr(row, field, getattr(spec, field))
+
+    async def write_row(
+        self, row: ScheduledJob, spec: ScheduleSpec, ctx: ApplyContext,
+        current: Optional[ScheduleSpec] = None,
+    ) -> None:
+        self.write_fields(row, spec)
+        if current is None or not any(
+            getattr(spec, f) != getattr(current, f) for f in ("input_data", *self._TARGET_FIELDS)
+        ):
+            return
+        # What a pipeline is given changed: a schedule input that failed its
+        # inputSchema stopped users with a setup error, and this may be the
+        # fix. Clear them on the pipeline it fed and the one it feeds now;
+        # their next run says (runtime state, as a pipeline edit does).
+        from app.services.pipeline_runner import reset_config_failures_of, setup_input_source
+
+        source = setup_input_source("SCHEDULE", row.id)  # only the users this schedule stopped
+        targets = {
+            (s.target_namespace, s.target_name)
+            for s in (current, spec)
+            if s.schedule_type == "pipeline"
+        }
+        for namespace, name in targets:
+            await reset_config_failures_of(ctx.db, namespace, name, source)
 
     async def check_new_references(
         self, spec: ScheduleSpec, ctx: ApplyContext, current: Optional[ScheduleSpec]
