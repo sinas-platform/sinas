@@ -60,7 +60,7 @@ Depending on how the function is invoked, `input_data` is populated differently:
 | **AGENT / API / MANUAL / SCHEDULE** | Values matching your input schema, provided by the caller |
 | **WEBHOOK** | Webhook `default_values` merged with request body/query params |
 | **CDC** | `{"table": "schema.table", "operation": "CHANGE", "rows": [...], "poll_column": str, "count": int, "timestamp": str}` |
-| **HOOK** | `{"message": {"role": "user"\|"assistant", "content": "..."}, "chat_id": str, "agent": {"namespace": str, "name": str}, "session_key": str\|null, "user_id": str}` |
+| **HOOK** | `{"message": {"role": "user"\|"assistant"\|"tool_call"\|"tool", "content": "..."}, "chat_id": str, "agent": {"namespace": str, "name": str}, "session_key": str\|null, "user_id": str}`; an `on_tool_call` / `on_tool_result` hook also gets `"tool": {"name": str, "tool_call_id": str, "arguments": dict}` |
 | **Collection content filter** | `{"content_base64": str, "namespace": str, "collection": str, "filename": str, "content_type": str, "size_bytes": int, "user_metadata": dict, "user_id": str}` |
 | **Collection post-upload** | `{"file_id": str, "namespace": str, "collection": str, "filename": str, "version": int, "file_path": str, "user_id": str, "metadata": dict}` |
 
@@ -72,7 +72,9 @@ Functions used as message hooks (configured in agent's `hooks` field) can return
 |---|---|
 | `None` or `{}` | Pass through unchanged |
 | `{"content": "..."}` | Mutate the message content |
-| `{"block": true, "reply": "..."}` | Block the pipeline, return reply to client (sync hooks only) |
+| `{"block": true, "reply": "..."}` | Block the pipeline, return reply to client (sync hooks only). For `on_tool_call` / `on_tool_result`: only that call or result is replaced by `reply`; the chat goes on |
+| `{"arguments": {...}}` | `on_tool_call` only: run the call with these arguments |
+| `{"ask": true, "reason": "..."}` | `on_tool_call`: ask the user to approve the call first. `on_tool_result`: hold the result for the user to approve or decline. See [agents](/build-resources/agents) |
 
 Async hooks run fire-and-forget. For `on_assistant_message` async hooks, the return value retroactively updates the stored message (not the already-streamed response).
 

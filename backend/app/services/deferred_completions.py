@@ -20,6 +20,10 @@ Kinds today:
   agent job's terminal handler via `delegation.on_child_complete`.
 - ``human_input`` — the `ask_user` system tool; completed by
   `POST /chats/{id}/pending-input/{tool_call_id}`.
+- ``tool_result_review`` — a tool result an on_tool_result hook holds for
+  the person's decision; asked and answered like an ask_user question
+  (approve / decline, or the tool approval endpoint). Approve: the result
+  as the hooks left it; decline or no decision by the deadline: a notice.
 
 Invariants the resume path must keep (verified by tests):
 - every tool_call in the suspended assistant message ends up with a tool
@@ -62,6 +66,10 @@ ROUND_MOVED = "round_moved"
 SUB_AGENT = "sub_agent"
 HUMAN_INPUT = "human_input"
 BACKGROUND_JOB = "background_job"
+TOOL_RESULT_REVIEW = "tool_result_review"
+# Kinds a person completes: listed as pending inputs, answered over the API.
+PERSON_KINDS = frozenset({HUMAN_INPUT, TOOL_RESULT_REVIEW})
+REVIEW_OPTIONS = ["approve", "decline"]
 
 
 @dataclass(frozen=True)
@@ -151,6 +159,81 @@ register_completer(
 )
 
 
+register_completer(
+    Completer(
+        kind=TOOL_RESULT_REVIEW,
+        tool_message_name=lambda entry: entry.get("tool_name"),
+        # No decision by the deadline: declined, as an approval expires.
+        timeout_content=lambda tc_id, entry: entry.get("notice") or "Tool result withheld",
+    )
+)
+
+
+def result_review_entry(
+    *, tool_name: str, arguments: Any, content: str, reason: Optional[str], notice: str
+) -> dict[str, Any]:
+    """The pending entry for a tool result held for the person's decision.
+    `content` is what the model sees on approval, `notice` otherwise."""
+    from app.core.config import settings
+
+    question = f"Share the result of {tool_name} with the agent?"
+    if reason:
+        question += f" {reason}"
+    entry: dict[str, Any] = {
+        "completer": TOOL_RESULT_REVIEW,
+        "question": question,
+        "options": list(REVIEW_OPTIONS),
+        "reason": reason,
+        "tool_name": tool_name,
+        "arguments": arguments,
+        "result": content,
+        "notice": notice,
+    }
+    deadline = deadline_from_now(settings.tool_approval_timeout_seconds)
+    if deadline:
+        entry["expires_at"] = deadline
+    return entry
+
+
+def review_event(tool_call_id: str, entry: dict[str, Any]) -> dict[str, Any]:
+    """The input_required event announcing a held result."""
+    return {
+        "type": "input_required",
+        "kind": "tool_result",
+        "tool_call_id": tool_call_id,
+        "question": entry["question"],
+        "options": entry["options"],
+        "expires_at": entry.get("expires_at"),
+        "reason": entry.get("reason"),
+        "tool_name": entry.get("tool_name"),
+        "result": entry.get("result"),
+    }
+
+
+def review_decision(answer: Any) -> Optional[bool]:
+    """approve → True, decline → False, anything else → None."""
+    if isinstance(answer, bool):
+        return answer
+    value = str(answer or "").strip().lower()
+    if value in ("approve", "approved", "yes"):
+        return True
+    if value in ("decline", "declined", "reject", "rejected", "no"):
+        return False
+    return None
+
+
+def _review_content(entry: dict[str, Any], content: str) -> str:
+    """What a review's completion puts before the model: the held result
+    when the person approved ({"answer": "approve"}), else the notice."""
+    try:
+        answer = json.loads(content).get("answer")
+    except (ValueError, TypeError, AttributeError):
+        answer = None
+    if review_decision(answer) is True:
+        return entry.get("result") or ""
+    return entry.get("notice") or "Tool result withheld"
+
+
 def entry_kind(entry: dict[str, Any]) -> str:
     """Completer kind of a pending entry. Checkpoint rows written before the
     unification carry no "completer" key — they were all delegations."""
@@ -217,6 +300,58 @@ async def suspend_round(
     return row
 
 
+async def _screened_content(pending_completion_id: str, tool_call_id: str, content: str):
+    """`content` as the agent's on_tool_result hooks leave it (a
+    ResultVerdict, or None when there is nothing to screen) — before the
+    locked write, so a slow hook never holds the checkpoint row. A
+    completion that turns out not to be pending, or a held result's
+    decision, is left alone."""
+    from app.core.database import AsyncSessionLocal
+    from app.models.chat import Message
+    from app.models.pending_completion import PendingCompletion
+    from app.services.hook_service import ToolResultScreen
+
+    try:
+        async with AsyncSessionLocal() as db:
+            row = (
+                await db.execute(
+                    select(PendingCompletion).where(PendingCompletion.id == pending_completion_id)
+                )
+            ).scalar_one_or_none()
+            entry = (row.pending or {}).get(tool_call_id) if row else None
+            if entry is None or entry_kind(entry) == TOOL_RESULT_REVIEW:
+                return None
+            screen = await ToolResultScreen.for_chat(db, row.chat_id, row.user_id)
+            if screen is None:
+                return None
+            tool_name = get_completer(entry_kind(entry)).tool_message_name(entry) or ""
+            # The call's arguments, from the assistant message that made it.
+            arguments: Any = {}
+            calls = await db.execute(
+                select(Message.tool_calls)
+                .where(
+                    Message.chat_id == row.chat_id,
+                    Message.role == "assistant",
+                    Message.tool_calls.isnot(None),
+                )
+                .order_by(Message.created_at.desc())
+                .limit(10)
+            )
+            for tool_calls in calls.scalars():
+                call = next((tc for tc in tool_calls or [] if tc.get("id") == tool_call_id), None)
+                if call is not None:
+                    arguments = (call.get("function") or {}).get("arguments", "")
+                    tool_name = (call.get("function") or {}).get("name") or tool_name
+                    break
+    except Exception:
+        logger.exception("Could not prepare on_tool_result hooks for %s", tool_call_id)
+        return None
+    verdict = await screen.screen(tool_call_id, tool_name, arguments, content)
+    verdict.tool_name = tool_name
+    verdict.arguments = arguments
+    return verdict
+
+
 async def complete(
     pending_completion_id: str,
     tool_call_id: str,
@@ -224,6 +359,7 @@ async def complete(
     *,
     user_token: str,
     resume_channel_id: Optional[str] = None,
+    screen: bool = True,
 ) -> dict[str, Any]:
     """Record one finished completion; when it is the last, resume the round.
 
@@ -240,12 +376,22 @@ async def complete(
     arriving over the API long after the original stream closed (mirrors the
     approval flow's reconnect contract).
 
-    Returns {"status": "completed" | "not_found" | "unknown_tool_call",
-    "resumed": bool, "channel_id": the resume channel when resumed}.
+    `screen`: run the agent's on_tool_result hooks over `content` first (a
+    sub-agent's reply, a background run's output, an answer); False for
+    the notices Sinas writes itself (a deadline passing).
+
+    Returns {"status": "completed" | "held" | "not_found" | "unknown_tool_call",
+    "resumed": bool, "channel_id": the resume channel when resumed}. "held":
+    an on_tool_result hook holds the result for the person's decision — the
+    entry now waits on that (see TOOL_RESULT_REVIEW).
     """
     from app.core.database import AsyncSessionLocal
     from app.models.chat import Message
     from app.models.pending_completion import PendingCompletion
+
+    verdict = await _screened_content(pending_completion_id, tool_call_id, content) if screen else None
+    if verdict is not None:
+        content = verdict.content
 
     async with AsyncSessionLocal() as db:
         result = await db.execute(
@@ -273,6 +419,45 @@ async def complete(
 
         completer = get_completer(entry_kind(entry))
         tool_name = completer.tool_message_name(entry)
+
+        if verdict is not None and verdict.held:
+            # An on_tool_result hook holds this result for the person: the
+            # entry becomes a review (the round keeps waiting on it), asked
+            # on the round's channel like an ask_user question.
+            review = result_review_entry(
+                tool_name=verdict.tool_name or tool_name or "",
+                arguments=verdict.arguments or "",
+                content=verdict.content,
+                reason=verdict.reason,
+                notice=verdict.notice,
+            )
+            pending = dict(row.pending or {})
+            pending[tool_call_id] = review
+            row.pending = pending
+            row.expires_at = _min_entry_expiry(pending)
+            row_id, channel_id = str(row.id), row.channel_id
+            await db.commit()
+            try:
+                from app.services.stream_relay import stream_relay
+
+                await stream_relay.publish(
+                    channel_id, {**review_event(tool_call_id, review), "pending_completion_id": row_id}
+                )
+                # What the round waits on now, so a stream following it
+                # knows when that is the person alone.
+                await stream_relay.publish(channel_id, {
+                    "type": ROUND_SUSPENDED,
+                    "pending_completion_id": row_id,
+                    "tool_call_ids": list(pending),
+                    "channel_id": channel_id,
+                })
+            except Exception:
+                logger.debug("Could not publish the held result's question to %s", channel_id)
+            return {"status": "held", "resumed": False, "channel_id": channel_id}
+
+        if entry_kind(entry) == TOOL_RESULT_REVIEW:
+            # The person's decision on a held result: the result, or the notice.
+            content = _review_content(entry, content)
 
         # Persist the tool result on the parent conversation NOW, in this
         # transaction — the resume job rebuilds messages from the DB, and an
@@ -418,7 +603,9 @@ async def _enqueue_resume(
 
 
 async def list_pending_inputs(db, chat_id: str) -> list[dict[str, Any]]:
-    """Open ask_user questions for a chat, oldest first.
+    """Open ask_user questions for a chat, oldest first, and tool results
+    held for the person's decision (kind "tool_result", with the reason,
+    the tool and the held result).
 
     [{pending_completion_id, tool_call_id, question, options, expires_at,
     created_at}] — the queryable surface behind GET pending-input and the
@@ -437,18 +624,25 @@ async def list_pending_inputs(db, chat_id: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for row in result.scalars().all():
         for tool_call_id, entry in (row.pending or {}).items():
-            if entry_kind(entry) != HUMAN_INPUT:
+            kind = entry_kind(entry)
+            if kind not in PERSON_KINDS:
                 continue
-            out.append(
-                {
-                    "pending_completion_id": str(row.id),
-                    "tool_call_id": tool_call_id,
-                    "question": entry.get("question", ""),
-                    "options": entry.get("options"),
-                    "expires_at": entry.get("expires_at"),
-                    "created_at": row.created_at,
-                }
-            )
+            item = {
+                "pending_completion_id": str(row.id),
+                "tool_call_id": tool_call_id,
+                "question": entry.get("question", ""),
+                "options": entry.get("options"),
+                "expires_at": entry.get("expires_at"),
+                "created_at": row.created_at,
+            }
+            if kind == TOOL_RESULT_REVIEW:
+                item.update({
+                    "kind": "tool_result",
+                    "reason": entry.get("reason"),
+                    "tool_name": entry.get("tool_name"),
+                    "result": entry.get("result"),
+                })
+            out.append(item)
     return out
 
 
@@ -504,6 +698,7 @@ async def expire_due(now: Optional[datetime] = None) -> int:
             tool_call_id,
             completer.timeout_content(tool_call_id, entry),
             user_token="",
+            screen=False,
         )
         if outcome["status"] == "completed":
             resolved += 1

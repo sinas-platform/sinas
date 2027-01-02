@@ -1011,6 +1011,11 @@ async def approve_tool_call(
     pending_approval = result.scalar_one_or_none()
 
     if not pending_approval:
+        # A tool result an on_tool_result hook holds for the person is
+        # decided here too: approve shows it to the agent, reject doesn't.
+        reviewed = await _decide_held_result(db, http_request, chat_id, tool_call_id, request.approved)
+        if reviewed is not None:
+            return reviewed
         raise HTTPException(404, "Pending approval not found or already processed")
 
     # Resolve it only while it is still undecided and not past its deadline:
@@ -1122,6 +1127,46 @@ async def approve_tool_call(
     )
 
 
+async def _decide_held_result(
+    db: AsyncSession, http_request: Request, chat_id: str, tool_call_id: str, approved: bool
+) -> Optional[JSONResponse]:
+    """Approve or decline a held tool result through the approval endpoint
+    (the same as answering it over pending-input). None: no such result."""
+    from app.services import deferred_completions
+
+    held = next(
+        (p for p in await deferred_completions.list_pending_inputs(db, chat_id)
+         if p["tool_call_id"] == tool_call_id and p.get("kind") == "tool_result"),
+        None,
+    )
+    if held is None:
+        return None
+    user_token = http_request.headers.get("authorization", "").replace("Bearer ", "")
+    try:
+        answered = await sync_turns.answer_question(
+            db, chat_id, tool_call_id, "approve" if approved else "decline", user_token=user_token
+        )
+    except sync_turns.AnswerNotFound:
+        return None
+    except sync_turns.AnswerConflict:
+        raise HTTPException(409, "This approval was already resolved or has expired")
+    resumed = answered.resumed or answered.resume_pending
+    return JSONResponse(
+        status_code=202,
+        content={
+            "status": "approved" if approved else "rejected",
+            "tool_call_id": tool_call_id,
+            "channel_id": answered.channel_id,
+            "resume": "queued" if resumed else "waiting",
+            "message": (
+                f"Resume job enqueued. Connect to /chats/{chat_id}/stream/{answered.channel_id} for results."
+                if resumed else
+                "Decision recorded; the round resumes once its remaining completions land."
+            ),
+        },
+    )
+
+
 async def _authorize_chat_access(
     db: AsyncSession, http_request: Request, chat_id: str, current_user_data: tuple
 ) -> Chat:
@@ -1207,6 +1252,8 @@ async def answer_pending_input(
         )
     except sync_turns.AnswerNotFound:
         raise HTTPException(404, "Pending input not found or already answered")
+    except sync_turns.AnswerInvalid:
+        raise HTTPException(422, "A held tool result takes 'approve' or 'decline'")
     except sync_turns.AnswerConflict:
         # Raced another completion of the same entry (double submit, expiry).
         raise HTTPException(409, "Pending input was already resolved")
@@ -1493,6 +1540,7 @@ async def get_chat(
             function_namespace=pa.function_namespace,
             function_name=pa.function_name,
             arguments=pa.arguments or {},
+            reason=((pa.conversation_context or {}).get("ask_reasons") or {}).get(pa.tool_call_id),
         )
         for pa in approval_result.scalars().all()
     ]

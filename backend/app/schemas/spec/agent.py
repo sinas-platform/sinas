@@ -7,7 +7,8 @@ The normalizations config apply always made are spec validators now, so
 REST writes get them too: a bare function, skill or collection name means
 the `default` namespace, a bare store name means read-write access (as in
 config; a store object without `access` is read-only), and hooks written in
-config's camelCase are stored in the snake_case the runtime reads.
+config's camelCase are stored in the snake_case the runtime reads (unknown
+hook lists and malformed entries are refused).
 """
 
 from typing import Any, Optional
@@ -36,8 +37,64 @@ class CollectionRef(BaseModel):
     access: str = "readonly"
 
 
-_HOOK_LISTS = {"onUserMessage": "on_user_message", "onAssistantMessage": "on_assistant_message"}
+_HOOK_LISTS = {
+    "onUserMessage": "on_user_message",
+    "onAssistantMessage": "on_assistant_message",
+    "onToolCall": "on_tool_call",
+    "onToolResult": "on_tool_result",
+}
 _HOOK_KEYS = {"onTimeout": "on_timeout", "async_": "async"}
+_HOOK_ENTRY_KEYS = {"function", "async", "on_timeout"}
+
+
+def normalize_hooks(value: Any) -> Optional[dict[str, Any]]:
+    """Hooks in the snake_case the runtime reads, validated: only the hook
+    lists the runtime runs (a misspelt list would never run, silently —
+    for a screening hook, an agent left unscreened), and each entry a
+    function reference with a valid `async` / `on_timeout`. Config's
+    camelCase and the REST names are both accepted."""
+    if value is None:
+        return None
+    if hasattr(value, "model_dump"):
+        value = value.model_dump(by_alias=True)
+    if not isinstance(value, dict):
+        raise ValueError("hooks must be a map of hook lists")
+    known = sorted(_HOOK_LISTS)
+    hooks: dict[str, Any] = {}
+    for key, entries in value.items():
+        name = _HOOK_LISTS.get(key, key)
+        if name not in _HOOK_LISTS.values():
+            raise ValueError(f"hooks: unknown hook '{key}' (hooks: {', '.join(known)})")
+        if entries is None:
+            entries = []
+        if not isinstance(entries, list):
+            raise ValueError(f"hooks.{key} must be a list of hooks")
+        normalized = []
+        for i, entry in enumerate(entries):
+            if hasattr(entry, "model_dump"):
+                entry = entry.model_dump(by_alias=True)
+            if not isinstance(entry, dict):
+                raise ValueError(f"hooks.{key}[{i}] must be a map with a function")
+            entry = {_HOOK_KEYS.get(k, k): v for k, v in entry.items()}
+            unknown = sorted(set(entry) - _HOOK_ENTRY_KEYS)
+            if unknown:
+                raise ValueError(
+                    f"hooks.{key}[{i}]: unknown field(s) {', '.join(unknown)} "
+                    "(fields: function, async, onTimeout)"
+                )
+            function = entry.get("function")
+            if not isinstance(function, str) or not function:
+                raise ValueError(f"hooks.{key}[{i}]: function is required (namespace/name)")
+            if "async" in entry and not isinstance(entry["async"], bool):
+                raise ValueError(f"hooks.{key}[{i}]: async must be true or false")
+            if entry.get("on_timeout", "passthrough") not in ("block", "passthrough"):
+                raise ValueError(
+                    f"hooks.{key}[{i}]: onTimeout must be 'block' or 'passthrough', "
+                    f"not {entry['on_timeout']!r}"
+                )
+            normalized.append(entry)
+        hooks[name] = normalized
+    return hooks
 
 
 class McpBindingRef(BaseModel):
@@ -207,17 +264,7 @@ class AgentSpec(SpecModel):
     @field_validator("hooks", mode="before")
     @classmethod
     def _hooks(cls, value: Any) -> Any:
-        if value is None:
-            return None
-        if hasattr(value, "model_dump"):
-            value = value.model_dump(by_alias=True)
-        hooks: dict[str, Any] = {}
-        for key, entries in dict(value).items():
-            hooks[_HOOK_LISTS.get(key, key)] = [
-                {_HOOK_KEYS.get(k, k): v for k, v in dict(entry).items()}
-                for entry in entries or []
-            ]
-        return hooks
+        return normalize_hooks(value)
 
     @property
     def key(self) -> str:

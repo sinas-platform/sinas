@@ -302,7 +302,7 @@ class AgentConfig(ConfigModel):
     inputSchema: Optional[dict[str, Any]] = None
     outputSchema: Optional[dict[str, Any]] = None
     initialMessages: Optional[list[dict[str, str]]] = None
-    hooks: Optional[dict[str, Any]] = None  # {"onUserMessage": [...], "onAssistantMessage": [...]}
+    hooks: Optional[dict[str, Any]] = None  # {"onUserMessage": [...], "onAssistantMessage": [...], "onToolCall": [...], "onToolResult": [...]}
     icon: Optional[str] = None
     # Unset: a new agent is not the default and is active; an existing one
     # keeps what it has (the console may have made it the default, or it
@@ -350,6 +350,16 @@ class AgentConfig(ConfigModel):
         from app.services.approval_rules import validate_tool_approvals
 
         return validate_tool_approvals(v)
+
+    @field_validator("hooks", mode="before")
+    @classmethod
+    def _validate_hooks(cls, v):
+        # Checked here too so config validate (and a package's check) reports
+        # a misspelt hook list; the agent spec normalizes what's applied.
+        from app.schemas.spec.agent import normalize_hooks
+
+        normalize_hooks(v)
+        return v
 
     @field_validator("retentionDays", mode="before")
     @classmethod

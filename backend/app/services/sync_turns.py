@@ -69,6 +69,10 @@ class AnswerConflict(Exception):
     """The question was resolved meanwhile (double submit, expiry)."""
 
 
+class AnswerInvalid(Exception):
+    """An answer a held tool result can't take (only approve / decline)."""
+
+
 def combine_usage(parts: list[Optional[dict[str, Any]]]) -> Optional[dict[str, Any]]:
     """Add up the usage totals of the runs a turn was made of (the request's
     own calls, then each continuation's). None when any part is unknown —
@@ -287,6 +291,12 @@ async def answer_question(
     match = next((p for p in pending if p["tool_call_id"] == tool_call_id), None)
     if not match:
         raise AnswerNotFound(tool_call_id)
+    if match.get("kind") == "tool_result":
+        # A held tool result takes a decision, not free text.
+        decision = deferred_completions.review_decision(answer)
+        if decision is None:
+            raise AnswerInvalid(tool_call_id)
+        answer = "approve" if decision else "decline"
 
     # Where the round streams now, and how far: a caller waiting on a round
     # that resumes there must not mistake its history for its continuation.
@@ -307,6 +317,13 @@ async def answer_question(
         user_token=user_token,
         resume_channel_id=fresh_channel,
     )
+    if outcome["status"] == "held":
+        # The answer itself is held for review (an on_tool_result hook
+        # asked): recorded, and the round now waits on that decision.
+        return Answered(
+            tool_call_id=tool_call_id, resumed=False, resume_pending=False,
+            channel_id=round_channel, follow_from=round_tail,
+        )
     if outcome["status"] != "completed":
         raise AnswerConflict(tool_call_id)
 
