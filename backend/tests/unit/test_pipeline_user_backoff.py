@@ -402,6 +402,99 @@ async def test_user_stopped_under_the_old_rule_runs_again(runner_db, setup, cloc
     assert await _fanned_out(db, setup)
 
 
+async def _pipeline(db, setup) -> Pipeline:
+    return (await db.execute(
+        select(Pipeline).where(Pipeline.id == setup["pipeline_id"])
+    )).scalar_one()
+
+
+async def test_invalid_run_input_leaves_the_user_alone(runner_db, setup, api, clock):
+    """A run whose own input fails the inputSchema says nothing about the
+    user's credential or the setup: with a threshold of 1, a bad manual
+    payload must not stop the user's scheduled runs (Greptile)."""
+    db = runner_db
+    pipeline = await _pipeline(db, setup)
+    pipeline.per_user = {**pipeline.per_user, "disableAfterFailures": 1}
+    pipeline.input_schema = {
+        "type": "object", "properties": {"since": {"type": "string"}}, "required": ["since"],
+    }
+    await db.flush()
+    api.outcome = "ok"
+    outcome = await _run(setup)
+    assert outcome["status"] == "failed"
+    assert "Run input validation failed" in outcome["error"]
+    row = (await db.execute(select(PipelineCursor).where(
+        PipelineCursor.pipeline_id == setup["pipeline_id"],
+        PipelineCursor.user_id == setup["user"].id,
+    ))).scalar_one_or_none()
+    assert row is None or (row.consecutive_failures, row.permanent_failures) == (0, 0)
+    assert await _fanned_out(db, setup)
+    # The run record still keeps the failure.
+    run = (await db.execute(select(PipelineRun).where(
+        PipelineRun.pipeline_id == setup["pipeline_id"]
+    ))).scalar_one()
+    assert run.status == "failed" and "input validation" in run.error
+
+
+async def _set_threshold(db, setup, n) -> None:
+    pipeline = await _pipeline(db, setup)
+    pipeline.per_user = {**pipeline.per_user, "disableAfterFailures": n}
+    await db.flush()
+
+
+async def test_a_lowered_threshold_dates_the_stop(runner_db, setup, api, clock):
+    """Lowering the threshold stops a user no failure recorded a date for:
+    the fan-out that first skips them dates the stop (Greptile)."""
+    db = runner_db
+    api.outcome = "unauthorized"
+    for _ in range(2):
+        await _run(setup)
+    row = await _cursor(db, setup)
+    assert (row.permanent_failures, row.disabled_at) == (2, None)
+
+    await _set_threshold(db, setup, 2)
+    clock.advance(minutes=5)
+    assert not await _fanned_out(db, setup)
+    row = await _cursor(db, setup)
+    assert row.disabled_at == clock.now
+    assert pr.user_failure_state(row, 2) == pr.USER_STATE_DISABLED
+
+
+async def test_a_raised_threshold_clears_the_stop_date(runner_db, setup, api, clock):
+    """Raising the threshold past a stopped user's failures runs them again
+    and leaves no stop date behind; stopping them later dates it anew."""
+    db = runner_db
+    api.outcome = "unauthorized"
+    for _ in range(THRESHOLD):
+        await _run(setup)
+    stopped_at = (await _cursor(db, setup)).disabled_at
+    assert stopped_at == clock.now
+
+    await _set_threshold(db, setup, THRESHOLD + 1)
+    clock.advance(hours=1)
+    assert await _fanned_out(db, setup)
+    assert (await _cursor(db, setup)).disabled_at is None
+
+    clock.advance(hours=1)
+    await _run(setup)  # the (THRESHOLD + 1)th refusal
+    row = await _cursor(db, setup)
+    assert row.disabled_at == clock.now != stopped_at
+
+
+async def test_a_failure_below_a_raised_threshold_drops_an_old_date(runner_db, setup, api, clock):
+    """A run not coming through the fan-out (manual, webhook) also drops a
+    stop date a raised threshold left."""
+    db = runner_db
+    api.outcome = "unauthorized"
+    for _ in range(THRESHOLD):
+        await _run(setup)
+    await _set_threshold(db, setup, THRESHOLD + 5)
+    await _run(setup)
+    row = await _cursor(db, setup)
+    assert row.disabled_at is None
+    assert pr.user_failure_state(row, THRESHOLD + 5) == pr.USER_STATE_FAILING
+
+
 async def test_run_records_keep_the_failure(runner_db, setup, api, clock):
     db = runner_db
     for _ in range(THRESHOLD):

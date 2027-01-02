@@ -6,8 +6,11 @@ counts `permanent_failures` (auth/config failures since the last success).
 `failing_since` and `disabled_at` say since when a user has been failing or
 has been stopped.
 
-Existing rows start at 0 permanent failures: a user stopped under the old
-rule runs again on the next fire.
+Failures counted before this revision were never classed, so existing rows
+start over: their failure counts and state are cleared (the cursor is kept).
+A user stopped under the old rule runs again on the next fire, and old
+failures neither count toward the threshold nor lengthen the backoff of a
+later transient failure.
 
 Revision ID: p1e2r3m4f5l6
 Revises: b1a2c3k4o5f6
@@ -33,6 +36,10 @@ def upgrade() -> None:
     )
     op.add_column(
         "pipeline_cursors", sa.Column("disabled_at", sa.DateTime(timezone=True), nullable=True)
+    )
+    op.execute(
+        "UPDATE pipeline_cursors SET consecutive_failures = 0, last_error = NULL, "
+        "failure_kind = NULL, retry_after = NULL WHERE consecutive_failures > 0"
     )
 
 

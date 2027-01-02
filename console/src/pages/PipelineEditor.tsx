@@ -42,10 +42,12 @@ function userStateText(u: PipelineUserState): string {
   const runs = `${u.consecutive_failures} failed run${u.consecutive_failures === 1 ? '' : 's'} in a row`;
   const since = (iso?: string | null) => (iso ? new Date(iso).toLocaleString() : '');
   switch (u.state) {
-    case 'disabled':
+    case 'disabled': {
+      const stopped = u.disabled_at ? `Stopped since ${since(u.disabled_at)}` : 'Stopped';
       return u.error_class === 'config'
-        ? `Stopped since ${since(u.disabled_at)}: the pipeline or connector setup is wrong. Runs resume when the pipeline is changed, or after Try again now.`
-        : `Stopped since ${since(u.disabled_at)}: the service refused this user's credentials. Runs resume when they reconnect or update their secret.`;
+        ? `${stopped}: the pipeline or connector setup is wrong. Runs resume when the pipeline is changed, or after Try again now.`
+        : `${stopped}: the service refused this user's credentials. Runs resume when they reconnect or update their secret.`;
+    }
     case 'backing_off':
       return `Can't reach the service (${runs}, since ${since(u.failing_since)}). The next scheduled run is at ${since(u.retry_after)}.`;
     default: {

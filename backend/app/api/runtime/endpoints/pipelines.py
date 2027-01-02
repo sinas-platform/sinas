@@ -254,16 +254,21 @@ def _user_state(
     runs should see (email, cursor, error text)."""
     threshold = (pipeline.per_user or {}).get("disableAfterFailures")
     kind = row.failure_kind if row is not None else None
+    current = pipeline_runner.user_failure_state(row, threshold)
     state = PipelineUserState(
         user_id=user_id,
         user_email=email,
-        state=pipeline_runner.user_failure_state(row, threshold),
+        state=current,
         error_class=kind if kind in ("auth", "config", "transient") else None,
         consecutive_failures=(row.consecutive_failures or 0) if row is not None else 0,
         permanent_failures=(row.permanent_failures or 0) if row is not None else 0,
         disable_after_failures=threshold,
         failing_since=row.failing_since if row is not None else None,
-        disabled_at=row.disabled_at if row is not None else None,
+        # Only a stopped user has a stop date (a raised threshold may leave one).
+        disabled_at=(
+            row.disabled_at if row is not None and current == pipeline_runner.USER_STATE_DISABLED
+            else None
+        ),
         retry_after=row.retry_after if row is not None else None,
         last_error=row.last_error if row is not None else None,
         cursor_value=row.cursor_value if row is not None else None,

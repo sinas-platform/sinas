@@ -74,8 +74,10 @@ comes from depends on what fired the run:
 Declare the fields a pipeline expects with `inputSchema` (JSON Schema, checked
 when it declares `properties`; defaults are not filled in). A run whose input
 doesn't match fails before the first step, with the validation
-error on the run record; it is also the tool's parameter schema when the
-pipeline is exposed as a tool.
+error on the run record. Such a failure describes that run's input, not the
+pipeline or the user's credential, so it leaves the failure counts alone
+(`disableAfterFailures`, backoff). The schema is also the tool's parameter
+schema when the pipeline is exposed as a tool.
 
 ```yaml
 inputSchema:
@@ -175,7 +177,9 @@ blocks other users. Each failed run is classed by why it failed:
 With `disableAfterFailures: N`, a user is stopped after N auth or config
 failures since their last success; transient ones don't count. A stopped user
 runs again when they reconnect or update their secret, when the pipeline is
-changed (for a config failure), or when they are reset.
+changed (for a config failure), or when they are reset. Changing N applies at
+once: lowering it stops users already at the new N (dated from the next
+firing that skips them), raising it lets users below it run again.
 
 A function step can say which kind its failure is by putting a marker in its
 error message: `[sinas:auth]`, `[sinas:config]` or `[sinas:transient]`, for
@@ -237,9 +241,11 @@ def handler(input_data, context):
   queue job, and Sinas never logs it. What the function returns or raises is
   stored as usual, so never return or raise the token.
 - A user with no token that works (not connected, or expired and the refresh
-  failed) fails the step with `errorCode: connector_auth`, as a connector step
+  refused) fails the step with `errorCode: connector_auth`, as a connector step
   would, so the user counts toward `disableAfterFailures` and the pipeline
-  never runs a source function without its credential.
+  never runs a source function without its credential. A token endpoint that
+  doesn't answer (no answer, 429, 5xx) fails it with `upstream_unreachable`
+  instead: transient, so the step is retried and the user backs off.
 - Pipelines that aren't perUser, perUser connectors with another auth type,
   and sandboxed functions get no `connector_token`.
 
@@ -282,8 +288,9 @@ tool latency is acceptable.
 ## Failure semantics
 
 - Per-step `retry: {maxAttempts, backoff}` (agent steps are never auto-retried).
-  A step that fails with `connector_auth` (no working token for the connector)
-  or `budget_exceeded` is not retried: a retry can't fix either.
+  A step that fails with `connector_auth` (the credential was refused, or there
+  is no working token), `config_error` (the setup is wrong) or
+  `budget_exceeded` is not retried: a retry can't fix any of them.
 - The first step to exhaust retries fails the run; later steps are skipped and
   the cursor is held.
 - The run record stores the input, per-step summaries (with linked execution or
