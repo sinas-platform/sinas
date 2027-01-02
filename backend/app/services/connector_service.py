@@ -35,11 +35,33 @@ class ConnectorAuthError(Exception):
     pipeline records see. `detail` is for the connector's editors (the operation test) and
     may say more (which secret is missing); it defaults to the message. Neither
     ever carries a value, nor a reference that looks like one.
+
+    `kind` says why: AUTH_REFUSED (no usable token, or the token endpoint refused
+    the credential: the user must reconnect), AUTH_NOT_SET_UP (the connector's
+    own auth configuration is incomplete) or AUTH_UNAVAILABLE (the token endpoint
+    could not be reached or answered 429/5xx: trying again later may work).
     """
 
-    def __init__(self, message: str, detail: Optional[str] = None):
+    def __init__(self, message: str, detail: Optional[str] = None, kind: str = "refused"):
         super().__init__(message)
         self.detail = detail or message
+        self.kind = kind
+
+
+AUTH_REFUSED = "refused"
+AUTH_NOT_SET_UP = "not_set_up"
+AUTH_UNAVAILABLE = "unavailable"
+
+
+class TokenEndpointUnavailable(Exception):
+    """An OAuth token request got no answer, or a 429/5xx: the endpoint is
+    down or busy, which says nothing about the credential."""
+
+
+_TOKEN_ENDPOINT_UNAVAILABLE = (
+    "The service's sign-in (token) endpoint could not be reached or is busy, so the "
+    "request was not sent. This is usually temporary; try again later."
+)
 
 
 # Shown to users, agents and pipeline records when a connector's own secret
@@ -234,7 +256,13 @@ class ConnectorService:
             return {"Authorization": f"Bearer {user_token}"}, {}
 
         if auth_type == "oauth2_client_credentials":
-            token = await self._get_client_credentials_token(db, auth_config, user_id)
+            try:
+                token = await self._get_client_credentials_token(db, auth_config, user_id)
+            except TokenEndpointUnavailable as e:
+                raise ConnectorAuthError(
+                    _TOKEN_ENDPOINT_UNAVAILABLE, detail=f"Token request failed: {e}",
+                    kind=AUTH_UNAVAILABLE,
+                ) from e
             if not token:
                 # Fail closed: sending the request unauthenticated would surface the
                 # provider's raw 401 as a "successful" result. Make the failure explicit.
@@ -245,7 +273,15 @@ class ConnectorService:
             return {"Authorization": f"Bearer {token}"}, {}
 
         if auth_type == "oauth2_authorization_code":
-            token = await self._get_authorization_code_token(db, connector_id, auth_config, user_id)
+            try:
+                token = await self._get_authorization_code_token(
+                    db, connector_id, auth_config, user_id
+                )
+            except TokenEndpointUnavailable as e:
+                raise ConnectorAuthError(
+                    _TOKEN_ENDPOINT_UNAVAILABLE, detail=f"Token refresh failed: {e}",
+                    kind=AUTH_UNAVAILABLE,
+                ) from e
             if not token:
                 raise ConnectorAuthError(
                     "This connector is not connected for your account, or its authorization "
@@ -267,6 +303,7 @@ class ConnectorService:
                 _SECRET_NOT_SET_UP,
                 detail=f"This connector uses '{auth_type}' auth but names no secret. "
                 "Set auth.secret to the name of the Secret holding the credential.",
+                kind=AUTH_NOT_SET_UP,
             )
 
         secret_value = await self._resolve_secret_value(db, secret_name, user_id)
@@ -277,6 +314,7 @@ class ConnectorService:
                 _SECRET_NOT_SET_UP,
                 detail=f"The {ref} for this connector's '{auth_type}' auth was not found: "
                 "no shared Secret by that name, and none private to you.",
+                kind=AUTH_NOT_SET_UP,
             )
 
         if auth_type == "bearer":
@@ -346,6 +384,7 @@ class ConnectorService:
                 _SECRET_NOT_SET_UP,
                 detail="This connector uses 'oauth2_client_credentials' auth but names no "
                 "secret. Set auth.secret to the name of the Secret holding the client secret.",
+                kind=AUTH_NOT_SET_UP,
             )
         if not token_url or not client_id:
             logger.warning(
@@ -396,6 +435,7 @@ class ConnectorService:
                     _SECRET_NOT_SET_UP,
                     detail=f"The {ref} holding this connector's OAuth client secret was not "
                     "found: no shared Secret by that name, and none private to you.",
+                    kind=AUTH_NOT_SET_UP,
                 )
 
             data = {"grant_type": "client_credentials"}
@@ -407,6 +447,7 @@ class ConnectorService:
             payload = await self._post_token_request(
                 token_url, data, client_id, client_secret, client_auth_method,
                 response_paths=auth_config.get("token_response_paths"),
+                raise_unavailable=True,
             )
             if not payload:
                 return None
@@ -535,10 +576,16 @@ class ConnectorService:
         self, token_url: str, data: dict[str, str], client_id: str,
         client_secret: str, client_auth_method: str,
         response_paths: Optional[dict[str, Any]] = None,
+        raise_unavailable: bool = False,
     ) -> Optional[dict[str, Any]]:
         """POST a token request (code exchange or refresh); return the parsed,
         normalized JSON payload — token fields guaranteed at their standard
-        top-level names, provider errors already surfaced as failures."""
+        top-level names, provider errors already surfaced as failures.
+
+        None: the request failed. With `raise_unavailable`, a failure that is
+        the endpoint's and not the credential's (no answer, a 429 or 5xx)
+        raises TokenEndpointUnavailable instead, so callers can tell an outage
+        from a refused credential."""
         headers = {"Accept": "application/json"}
         if client_auth_method == "basic":
             encoded = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode()
@@ -552,12 +599,16 @@ class ConnectorService:
                 resp = await client.post(token_url, data=data, headers=headers, timeout=30.0)
         except Exception as e:
             logger.error(f"OAuth token request to {token_url} failed: {e}")
+            if raise_unavailable:
+                raise TokenEndpointUnavailable(f"{type(e).__name__}: {e}") from e
             return None
 
         if resp.status_code != 200:
             logger.error(
                 f"OAuth token endpoint {token_url} returned {resp.status_code}: {resp.text[:200]}"
             )
+            if raise_unavailable and (resp.status_code == 429 or resp.status_code >= 500):
+                raise TokenEndpointUnavailable(f"HTTP {resp.status_code}")
             return None
         try:
             payload = resp.json()
@@ -817,6 +868,7 @@ class ConnectorService:
                     # Same paths as the code exchange — refresh responses are
                     # just as nonstandard on these providers.
                     response_paths=auth_config.get("token_response_paths"),
+                    raise_unavailable=True,
                 )
                 if not payload or not payload.get("access_token"):
                     logger.warning(f"OAuth refresh failed for connector {connector_id} user {user_id}")

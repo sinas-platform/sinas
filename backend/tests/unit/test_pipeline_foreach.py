@@ -533,7 +533,7 @@ async def test_skip_leaves_failed_items_out(db, test_user, runner_env, fake_conn
     assert [r["body"]["id"] for r in outcome["output"]] == ["a", "c"]
     summary = _summary(outcome)
     assert summary["succeededCount"] == 2 and summary["skippedCount"] == 2
-    assert summary["errorCodes"] == {"http_status": 2}
+    assert summary["errorCodes"] == {"upstream_status": 2}
     assert summary["statusCodes"] == {"404": 2}
     assert "error" not in summary
     assert BODY_SECRET not in json.dumps(row.steps)
@@ -581,9 +581,9 @@ async def test_fail_cancels_in_flight_items(db, test_user, runner_env, fake_conn
     assert finished == []  # slow items were cancelled, not waited for
     called = {c["params"].get("id") for c in fake_connector.calls[1:]}
     assert "never2" not in called
-    assert "forEach item 1 of 5 failed: http_status 500" in outcome["error"]
+    assert "forEach item 1 of 5 failed: upstream_status 500" in outcome["error"]
     summary = _summary(outcome)
-    assert summary["status"] == "failed" and summary["errorCode"] == "http_status"
+    assert summary["status"] == "failed" and summary["errorCode"] == "upstream_status"
     assert summary["statusCodes"] == {"500": 1}
     # The 500-character body summary single steps carry is not here.
     assert BODY_SECRET not in outcome["error"]
