@@ -3,6 +3,7 @@ import { chatListParams, type ChatListFilter, type ChatListPage } from './chatPa
 import { configApplyBody, type ConfigApplyOptions, type ConfigApplyResponse } from './configApply';
 import { usageCallsParams, type UsageCallsOptions } from './usage';
 import type { APIKeyUpdate } from './apiKeyEdit';
+import { resolveApiBase } from './apiBase';
 import type {
   AdminCreateResetLinkResponse,
   RetentionPreview,
@@ -131,24 +132,11 @@ type QuietRequestConfig = AxiosRequestConfig & { quietStatuses?: number[] };
  * the page (and the page polls slower), not as a toast every few seconds. */
 const SYSTEM_POLL_QUIET = { quietStatuses: [500, 502, 503, 504] } as QuietRequestConfig;
 
-// Auto-detect API base URL based on environment.
-// - VITE_API_URL overrides (point a dev console at any backend)
-// - localhost on the console's own ports (Vite dev, nginx :51245) → the
-//   conventional backend at :8000
-// - localhost on ANY OTHER port → same origin: the backend itself served
-//   the console (lite profile, kubectl port-forward). Blanket-routing all
-//   of localhost to :8000 sent a lite console's API calls to whatever
-//   other instance held that port — silently the wrong deployment.
-// - real domains → same hostname, default port (console may sit on its
-//   own port behind Caddy while the API is on 443)
-const CONSOLE_OWN_PORTS = ['51245', ''];
+// API base URL: VITE_API_URL overrides (point a dev console at any backend);
+// otherwise derived from where the console was loaded (lib/apiBase.ts).
 export const API_BASE_URL = import.meta.env.VITE_API_URL
   ? import.meta.env.VITE_API_URL
-  : window.location.hostname === 'localhost'
-    ? (import.meta.env.DEV || CONSOLE_OWN_PORTS.includes(window.location.port)
-        ? 'http://localhost:8000'
-        : window.location.origin)
-    : `${window.location.protocol}//${window.location.hostname}`;
+  : resolveApiBase(window.location, import.meta.env.DEV);
 
 /**
  * Build a component render URL using a signed render token.
