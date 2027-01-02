@@ -637,8 +637,18 @@ class ConnectorService:
         except (TypeError, ValueError):
             return None
 
-    def _store_token_fields(self, row: ConnectorOAuthToken, payload: dict[str, Any]) -> None:
-        """Copy a token-endpoint payload onto a ConnectorOAuthToken row (encrypting tokens)."""
+    def _store_token_fields(
+        self,
+        row: ConnectorOAuthToken,
+        payload: dict[str, Any],
+        obtained_at: Optional[datetime] = None,
+    ) -> None:
+        """Copy a token-endpoint payload onto a ConnectorOAuthToken row (encrypting tokens).
+
+        `expires_in` counts from `obtained_at`, when the provider issued the token; that is
+        now unless the token was parked before being stored.
+        """
+        issued = obtained_at or datetime.now(timezone.utc)
         row.encrypted_access_token = encryption_service.encrypt(payload["access_token"])
         # Providers may omit refresh_token on refresh; keep the existing one if so.
         new_refresh = payload.get("refresh_token")
@@ -652,31 +662,46 @@ class ConnectorService:
         ttl = self._parse_expires_in(payload.get("expires_in"))
 
         if ttl is not None:
-            row.expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl)
+            row.expires_at = issued + timedelta(seconds=ttl)
         elif row.encrypted_refresh_token:
             # No expiry given but we CAN refresh: assume a conservative lifetime so the
             # token is proactively refreshed, rather than trusted forever and then failing
             # with a dead bearer that never triggers a refresh (RFC 6749 lets refresh
             # responses omit expires_in). Never overwrite a known expiry with None here.
-            row.expires_at = datetime.now(timezone.utc) + timedelta(seconds=OAUTH_DEFAULT_TTL)
+            row.expires_at = issued + timedelta(seconds=OAUTH_DEFAULT_TTL)
         # else: no expiry and no way to refresh — leave expires_at as-is (best effort).
 
     async def exchange_authorization_code(
         self, db: AsyncSession, connector: Connector, user_id: str, code: str, code_verifier: str
     ) -> bool:
         """Exchange an authorization code for tokens and persist them for this user."""
+        payload = await self.fetch_authorization_code_tokens(
+            db, connector, user_id, code, code_verifier
+        )
+        if payload is None:
+            return False
+        return await self.store_authorization_code_tokens(
+            db, connector, user_id, payload, expected_identity=oauth_identity(connector.auth)
+        )
+
+    async def fetch_authorization_code_tokens(
+        self, db: AsyncSession, connector: Connector, user_id: str, code: str, code_verifier: str
+    ) -> Optional[dict[str, Any]]:
+        """Exchange an authorization code at the provider; return the normalized token
+        payload (or None on failure) WITHOUT storing it. Callers must treat the payload as
+        secret: never log it, and only hold it outside the process encrypted."""
         auth_config = connector.auth or {}
         token_url = auth_config.get("token_url")
         client_id = auth_config.get("client_id")
         secret_name = secret_ref_name(auth_config.get("secret"))
         if not token_url or not client_id or not secret_name:
             logger.warning("oauth2_authorization_code requires token_url, client_id, and secret")
-            return False
+            return None
 
         client_secret = await self._resolve_secret_value(db, secret_name, user_id)
         if client_secret is None:
             logger.warning(f"OAuth client secret: {describe_secret_ref(secret_name)} not found")
-            return False
+            return None
 
         payload = await self._post_token_request(
             token_url,
@@ -692,12 +717,26 @@ class ConnectorService:
             response_paths=auth_config.get("token_response_paths"),
         )
         if not payload or not payload.get("access_token"):
-            return False
+            return None
+        return payload
 
-        # The exchange took a network round trip. If the connector was repointed
-        # meanwhile (its applier drops every stored token when the OAuth identity
-        # changes), these tokens belong to the old provider: don't store them.
-        # Locking the connector row serialises with that edit either way.
+    async def store_authorization_code_tokens(
+        self,
+        db: AsyncSession,
+        connector: Connector,
+        user_id: str,
+        payload: dict[str, Any],
+        *,
+        expected_identity: tuple,
+        obtained_at: Optional[datetime] = None,
+    ) -> bool:
+        """Persist a token payload obtained by fetch_authorization_code_tokens.
+
+        `expected_identity` is oauth_identity() of the connector's auth when the code was
+        exchanged. If the connector was repointed since (its applier drops every stored
+        token when the OAuth identity changes), these tokens belong to the old provider:
+        don't store them. Locking the connector row serialises with that edit either way.
+        """
         from app.models.connector import Connector
 
         current = (
@@ -705,7 +744,7 @@ class ConnectorService:
                 select(Connector.auth).where(Connector.id == connector.id).with_for_update()
             )
         ).scalar_one_or_none()
-        if current is None or oauth_identity(current) != oauth_identity(auth_config):
+        if current is None or oauth_identity(current) != tuple(expected_identity):
             logger.warning(
                 f"Connector {connector.namespace}/{connector.name} changed during the OAuth "
                 f"exchange; discarding the tokens"
@@ -716,7 +755,7 @@ class ConnectorService:
         if row is None:
             row = ConnectorOAuthToken(connector_id=connector.id, user_id=user_id, encrypted_access_token="")
             db.add(row)
-        self._store_token_fields(row, payload)
+        self._store_token_fields(row, payload, obtained_at)
         await db.flush()
         logger.info(f"Stored OAuth token for connector {connector.namespace}/{connector.name} user={user_id}")
         return True
@@ -837,6 +876,38 @@ class ConnectorService:
 
                 self._store_token_fields(row, payload)
                 return payload["access_token"]
+
+    async def get_user_access_token(
+        self, db: AsyncSession, connector: Connector, user_id: str
+    ) -> Optional[tuple[str, Optional[datetime]]]:
+        """A user's valid access token for an authorization-code connector, with
+        its expiry: `(access_token, expires_at)`, or None when the connector uses
+        another auth type or the user has no usable token (none stored, or
+        expired and the refresh failed). Refreshes on demand through the same
+        single-flight path connector requests use.
+
+        The caller holds a live bearer credential: it must never be logged or
+        persisted.
+        """
+        auth = connector.auth or {}
+        if auth.get("type") != "oauth2_authorization_code":
+            return None
+        token = await self._get_authorization_code_token(db, connector.id, auth, user_id)
+        if not token:
+            return None
+        # A refresh stores the new expiry through its own session: read the
+        # column fresh rather than from a row this session may hold.
+        expires_at = (
+            await db.execute(
+                select(ConnectorOAuthToken.expires_at).where(
+                    and_(
+                        ConnectorOAuthToken.connector_id == connector.id,
+                        ConnectorOAuthToken.user_id == user_id,
+                    )
+                )
+            )
+        ).scalar_one_or_none()
+        return token, expires_at
 
     def _render_path(self, path_template: str, parameters: dict[str, Any]) -> str:
         """Render Jinja2 path template with parameters."""

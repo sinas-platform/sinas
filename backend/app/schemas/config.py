@@ -90,6 +90,11 @@ class LLMProviderConfig(ConfigModel):
     name: str
     type: str  # openai, azure, ollama, anthropic, etc.
     apiKey: Optional[str] = None
+    # The key from this environment variable of the backend process, read
+    # when the startup apply (CONFIG_FILE + AUTO_APPLY_CONFIG) runs; every
+    # other apply refuses it. Same rules as a secret's valueFromEnv
+    # (app/core/secret_env.py).
+    apiKeyFromEnv: Optional[str] = None
     endpoint: Optional[str] = None
     models: list[str] = Field(default_factory=list)
     defaultModel: Optional[str] = None
@@ -110,6 +115,16 @@ class LLMProviderConfig(ConfigModel):
     modelAliases: Optional[dict[str, str]] = None
     discount: Optional[float] = None
     pricingProvider: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _one_key_source(self) -> "LLMProviderConfig":
+        if self.apiKeyFromEnv is not None:
+            if self.apiKey is not None:
+                raise ValueError("set either apiKey or apiKeyFromEnv, not both")
+            from app.core.secret_env import check_env_name
+
+            check_env_name(self.apiKeyFromEnv, "apiKeyFromEnv")
+        return self
 
 
 class DatabaseAnnotationConfig(ConfigModel):
@@ -396,7 +411,8 @@ class ScheduleConfig(ConfigModel):
     cronExpression: str
     timezone: str = "UTC"
     inputData: dict[str, Any] = Field(default_factory=dict)
-    isActive: bool = True
+    # Unset: a new one is active, an existing one keeps its state (a paused one stays paused).
+    isActive: Optional[bool] = None
 
     @validator("isActive", always=True)
     def validate_target(cls, v, values):
@@ -501,7 +517,8 @@ class DatabaseTriggerConfig(ConfigModel):
     pollColumn: str
     pollIntervalSeconds: int = 10
     batchSize: int = 100
-    isActive: bool = True
+    # Unset: a new one is active, an existing one keeps its state (a paused one stays paused).
+    isActive: Optional[bool] = None
 
     @validator("targetType")
     def validate_target_type(cls, v):
@@ -532,7 +549,22 @@ class SecretConfig(ConfigModel):
 
     name: str
     value: Optional[str] = None  # Omit to skip value update on re-apply
+    # The value from this environment variable of the backend process, read
+    # when the startup apply (CONFIG_FILE + AUTO_APPLY_CONFIG) runs; every
+    # other apply refuses it. Never one of Sinas's own settings. See
+    # app/core/secret_env.py.
+    valueFromEnv: Optional[str] = None
     description: Optional[str] = None
+
+    @model_validator(mode="after")
+    def _one_value_source(self) -> "SecretConfig":
+        if self.valueFromEnv is not None:
+            if self.value is not None:
+                raise ValueError("set either value or valueFromEnv, not both")
+            from app.core.secret_env import check_env_name
+
+            check_env_name(self.valueFromEnv)
+        return self
 
 
 class ConnectorOperationConfig(ConfigModel):

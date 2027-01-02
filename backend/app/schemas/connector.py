@@ -130,6 +130,25 @@ class OAuthAuthorizeResponse(BaseModel):
     authorize_url: str
 
 
+class OAuthStartRequest(BaseModel):
+    """Start the per-user flow on behalf of an external app (browser hop on the Sinas host)."""
+    # Origin ("scheme://host[:port]") of the app page that opens start_url and receives
+    # the completion code. Must be in CONNECTOR_OAUTH_ALLOWED_ORIGINS; defaults to the
+    # console's origin.
+    origin: Optional[str] = None
+
+
+class OAuthStartResponse(BaseModel):
+    """URL on the Sinas host for the person's browser to open (single use)."""
+    start_url: str
+    expires_in: int
+
+
+class OAuthCompleteRequest(BaseModel):
+    """The completion code the result page postMessaged to the app's origin."""
+    completion_code: str = Field(min_length=1, max_length=256)
+
+
 class OAuthStatusResponse(BaseModel):
     """Whether the current user has a stored OAuth token for a connector."""
     connected: bool

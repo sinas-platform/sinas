@@ -363,3 +363,65 @@ class TestQueriesCRUD:
     async def test_unauthenticated_request_rejected(self, client):
         resp = await client.get("/api/v1/queries")
         assert resp.status_code in (401, 403)
+
+
+class TestSharedPoolCodeNeedsApproval:
+    """Shared-pool code is admin-approved and may receive the run user's connector token: changing it
+    while it stays in the pool needs `sinas.functions.shared_pool:all`, like enabling the pool does."""
+
+    async def _approved(self, client, db, user):
+        from sqlalchemy import select
+
+        from app.models import Function
+
+        await client.post("/api/v1/functions", json=FUNCTION_PAYLOAD, headers=auth_headers(user))
+        fn = (await db.execute(
+            select(Function).where(Function.namespace == "test", Function.name == "hello")
+        )).scalar_one()  # fmt: skip
+        fn.shared_pool = True  # an admin approved it
+        await db.flush()
+        return fn
+
+    async def test_new_code_is_refused_without_the_permission(self, client, db, test_user):
+        fn = await self._approved(client, db, test_user)
+        resp = await client.put(
+            "/api/v1/functions/test/hello",
+            json={"code": "def main(input): return {'result': 'other'}"},
+            headers=auth_headers(test_user),
+        )
+        assert resp.status_code == 403, resp.text
+        assert "shared-pool" in resp.json()["detail"]
+        await db.refresh(fn)
+        assert fn.code == FUNCTION_PAYLOAD["code"] and fn.shared_pool is True
+
+    async def test_other_fields_and_the_same_code_need_no_approval(self, client, db, test_user):
+        await self._approved(client, db, test_user)
+        resp = await client.put(
+            "/api/v1/functions/test/hello",
+            json={"description": "updated", "code": FUNCTION_PAYLOAD["code"]},
+            headers=auth_headers(test_user),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["description"] == "updated"
+
+    async def test_leaving_the_pool_lets_the_owner_change_the_code(self, client, db, test_user):
+        fn = await self._approved(client, db, test_user)
+        resp = await client.put(
+            "/api/v1/functions/test/hello",
+            json={"code": "def main(input): return {'result': 'other'}", "shared_pool": False},
+            headers=auth_headers(test_user),
+        )
+        assert resp.status_code == 200, resp.text
+        await db.refresh(fn)
+        assert fn.shared_pool is False and "other" in fn.code
+
+    async def test_an_admin_changes_approved_code(self, client, db, test_user, admin_user):
+        fn = await self._approved(client, db, test_user)
+        resp = await client.put(
+            "/api/v1/functions/test/hello",
+            json={"code": "def main(input): return {'result': 'other'}"},
+            headers=auth_headers(admin_user),
+        )
+        assert resp.status_code == 200, resp.text
+        await db.refresh(fn)
+        assert fn.shared_pool is True and "other" in fn.code
