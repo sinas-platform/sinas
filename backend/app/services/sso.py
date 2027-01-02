@@ -285,6 +285,10 @@ async def verify_id_token(
             access_token=access_token,
             options={
                 "leeway": CLOCK_SKEW_SECONDS,
+                # at_hash binds the ID token to an access token: checked when one
+                # is presented, nothing to bind when none is (the signature,
+                # issuer, audience, expiry and nonce still are).
+                "verify_at_hash": access_token is not None,
                 "require_exp": True,
                 "require_iat": True,
                 "require_iss": True,
@@ -776,6 +780,24 @@ async def active_providers(db: AsyncSession) -> list[IdentityProvider]:
             )
         ).scalars()
     )
+
+
+async def provider_for_id_token(db: AsyncSession, id_token: str) -> Optional[IdentityProvider]:
+    """The active provider an ID token was issued for: its issuer and one of
+    its audiences (the provider's client_id). Read from the unverified token,
+    only to choose whose keys verify it; verify_id_token checks it all."""
+    try:
+        claims = jwt.get_unverified_claims(id_token)
+    except JWTError:
+        return None
+    issuer, aud = claims.get("iss"), claims.get("aud")
+    audiences = aud if isinstance(aud, list) else [aud]
+    if not isinstance(issuer, str):
+        return None
+    for provider in await active_providers(db):
+        if provider.issuer.rstrip("/") == issuer.rstrip("/") and provider.client_id in audiences:
+            return provider
+    return None
 
 
 async def enforcing_provider(db: AsyncSession, email: Optional[str]) -> Optional[IdentityProvider]:

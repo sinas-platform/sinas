@@ -135,6 +135,21 @@ Behavior details:
 
 The exchange endpoint trusts the caller to assert identities — treat keys with `sinas.auth.exchange:all` like any other admin credential.
 
+### With an ID token (the same sign-in as the console)
+
+If your application signs people in with an identity provider that is also configured in Sinas (**Identity providers**, same issuer and client id), send the ID token from that sign-in instead of asserting the identity:
+
+```json
+{
+  "id_token": "<the ID token your app received>",
+  "nonce": "<the nonce your app put in the authorization request>",
+  "access_token": "<the access token from the same sign-in, optional>",
+  "custom_fields": {"first_name": "Jo"}
+}
+```
+
+Sinas verifies the token itself (signature, issuer, audience, expiry, nonce, `at_hash` when the access token is given) and signs the person in exactly as that provider's console sign-in does: its `allowedDomains`, `autoProvision` with its `defaultRole`, an existing account linked by a verified email (never the superadmin's), its role mappings and claim mappings. So "everyone at acme.com gets in, with these roles" is configured once, on the provider, for the console and your application alike. `provider`, `email` and `auto_provision` are not used; a `subject` given must be the token's. A token no active provider accepts, or a sign-in the provider's rules refuse, gets 403 with the reason.
+
 ## Verifying Tokens From Your Own Services
 
 The reverse direction — your services validating Sinas tokens — works with standard JWT middleware once `JWT_ALGORITHM=RS256` is set: public keys at `/.well-known/jwks.json`, profile claims at `/userinfo`. See [Verifying Sinas Tokens](/platform/verifying-tokens).

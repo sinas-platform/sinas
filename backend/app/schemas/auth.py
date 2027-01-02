@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal, Optional
 
-from pydantic import AfterValidator, BaseModel, EmailStr, Field
+from pydantic import AfterValidator, BaseModel, EmailStr, Field, model_validator
 
 from app.schemas.user import UserIdentityInput
 
@@ -187,8 +187,22 @@ class TokenExchangeRequest(BaseModel):
     sinas.auth.exchange:all) after it has authenticated the user itself.
     """
 
-    provider: str = Field(..., min_length=1, max_length=255)
-    subject: str = Field(..., min_length=1, max_length=255)
+    # The identity the caller asserts. Not needed with id_token: Sinas reads
+    # it from the verified token (a subject given must match it).
+    provider: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    subject: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    # The caller's OpenID Connect ID token for this sign-in, from an identity
+    # provider configured in Sinas (matched by issuer and audience). Sinas
+    # verifies it itself and signs the person in exactly as that provider's
+    # console sign-in does: its allowedDomains, autoProvision, linking an
+    # existing account by verified email, role mappings and claim mappings.
+    # provider, email and auto_provision are then not used.
+    id_token: Optional[str] = Field(default=None, min_length=1, max_length=16384)
+    # The nonce the caller put in its authorization request; required with id_token.
+    nonce: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    # The access token from the same sign-in: checks the ID token's at_hash,
+    # and reaches userinfo for claims the ID token leaves out.
+    access_token: Optional[str] = Field(default=None, min_length=1, max_length=16384)
     # Required for auto-provisioning; the new user's email. Never used to find
     # or link an existing user: an email already taken is refused (409)
     email: Optional[EmailStr] = None
@@ -203,6 +217,15 @@ class TokenExchangeRequest(BaseModel):
     # they start (app/providers/attribution.py). Checked against the user's
     # memberships when ATTRIBUTION_MEMBERSHIPS is set.
     context: Optional[dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def _identity_given(self) -> "TokenExchangeRequest":
+        if self.id_token:
+            if not self.nonce:
+                raise ValueError("nonce is required with id_token")
+        elif not (self.provider and self.subject):
+            raise ValueError("provider and subject are required (or an id_token)")
+        return self
 
 
 class TokenExchangeResponse(BaseModel):
