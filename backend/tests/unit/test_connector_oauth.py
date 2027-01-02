@@ -52,6 +52,20 @@ def test_expires_in_present_sets_expiry():
     assert row.expires_at is not None
 
 
+
+def test_expiry_counts_from_when_the_token_was_issued():
+    # A token parked before being stored (app-started flows) expires expires_in after
+    # the provider issued it, not after the later redemption.
+    from datetime import datetime, timedelta, timezone
+
+    issued = datetime.now(timezone.utc) - timedelta(minutes=4)
+    row = _row()
+    connector_service._store_token_fields(
+        row, {"access_token": "a", "refresh_token": "r", "expires_in": 300}, issued
+    )
+    assert row.expires_at == issued + timedelta(seconds=300)
+    assert connector_service._token_still_valid(row) is False  # within the refresh skew
+
 def test_missing_expires_in_with_refresh_token_gets_conservative_ttl():
     # The bug: without expires_in the token was treated as valid forever and never
     # refreshed. It must instead get a bounded expiry so the refresh path runs.
