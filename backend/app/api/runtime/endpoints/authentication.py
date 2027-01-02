@@ -4,6 +4,7 @@ import html as html_lib
 import json
 import logging
 import secrets
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Optional
@@ -791,7 +792,7 @@ async def connector_oauth_start(
             False, "Connector is no longer configured for OAuth.", target_origin=origin
         )
 
-    url, browser_nonce = await begin_flow(connector, user_id=ctx["user_id"], origin=origin)
+    url, browser_nonce, state = await begin_flow(connector, user_id=ctx["user_id"], origin=origin)
     if not url:
         return _oauth_result_page(
             False, "Connector OAuth configuration is incomplete.", target_origin=origin
@@ -799,7 +800,7 @@ async def connector_oauth_start(
     resp = RedirectResponse(url, status_code=status.HTTP_302_FOUND)
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["Referrer-Policy"] = "no-referrer"
-    set_bind_cookie(resp, browser_nonce, secure=request.url.scheme == "https")
+    set_bind_cookie(resp, browser_nonce, state, secure=request.url.scheme == "https")
     return resp
 
 
@@ -817,7 +818,7 @@ async def connector_oauth_callback(
     Unauthenticated by design (the provider won't send our bearer). The initiating user and
     connector are recovered from the single-use `state` minted at /connectors/.../oauth/authorize.
     """
-    from app.core.oauth_state import BIND_COOKIE_NAME, consume_state
+    from app.core.oauth_state import bind_cookie_name, consume_state
     from app.models.connector import Connector
     from app.services.connector_service import connector_service
 
@@ -827,6 +828,7 @@ async def connector_oauth_callback(
     ctx = await consume_state(state)
     if ctx is None:
         return _oauth_result_page(False, "This authorization link has expired or was already used.")
+    cookie_name = bind_cookie_name(state)
     # App-started flows (see /connectors/oauth/start) report to the app's origin only.
     origin = ctx.get("origin") if ctx.get("external") else None
 
@@ -836,7 +838,7 @@ async def connector_oauth_callback(
     # (an attacker minting a state and having a victim complete it). Constant-time compare.
     # Skippable only in split-origin local dev (see settings.oauth_bind_browser_session),
     # where the cookie can't round-trip cross-origin.
-    cookie_nonce = request.cookies.get(BIND_COOKIE_NAME) or ""
+    cookie_nonce = request.cookies.get(cookie_name) or ""
     expected_nonce = ctx.get("browser_nonce") or ""
     binding_ok = bool(expected_nonce) and secrets.compare_digest(cookie_nonce, expected_nonce)
     if settings.oauth_bind_browser_session and not binding_ok:
@@ -846,7 +848,7 @@ async def connector_oauth_callback(
             "Please start the connection again from the connector page.",
             target_origin=origin,
         )
-        resp.delete_cookie(BIND_COOKIE_NAME, path="/")
+        resp.delete_cookie(cookie_name, path="/")
         return resp
     if not binding_ok:
         logger.warning(
@@ -867,7 +869,7 @@ async def connector_oauth_callback(
 
     if origin:
         result = await _park_external_token(db, connector, ctx, code, origin)
-        result.delete_cookie(BIND_COOKIE_NAME, path="/")
+        result.delete_cookie(cookie_name, path="/")
         return result
 
     ok = await connector_service.exchange_authorization_code(
@@ -884,7 +886,7 @@ async def connector_oauth_callback(
         f"Connected {connector.namespace}/{connector.name}." if ok
         else "Failed to exchange the authorization code for a token.",
     )
-    result.delete_cookie(BIND_COOKIE_NAME, path="/")
+    result.delete_cookie(cookie_name, path="/")
     return result
 
 
@@ -907,6 +909,7 @@ async def _park_external_token(db: AsyncSession, connector, ctx: dict, code: str
         return _oauth_result_page(
             False, "Failed to exchange the authorization code for a token.", target_origin=origin
         )
+    obtained_at = time.time()
     completion_code = await store_pending_completion(
         user_id=ctx["user_id"],
         connector_id=str(connector.id),
@@ -915,6 +918,7 @@ async def _park_external_token(db: AsyncSession, connector, ctx: dict, code: str
         origin=origin,
         encrypted_token_payload=encryption_service.encrypt(json.dumps(payload)),
         oauth_identity=list(oauth_identity(connector.auth)),
+        obtained_at=obtained_at,
     )
     return _oauth_result_page(
         True,

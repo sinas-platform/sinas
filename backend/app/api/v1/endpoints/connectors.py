@@ -7,6 +7,8 @@ here.
 """
 import ipaddress
 import json
+from datetime import datetime, timezone
+from typing import Optional
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -440,10 +442,10 @@ async def begin_oauth_authorization(
     # Bind this flow to the initiating browser: the nonce is stored with the state AND set
     # as an HttpOnly cookie here; the callback requires the two to match. This is what stops
     # an attacker minting a state and having a victim complete it under the attacker's account.
-    url, browser_nonce = await begin_flow(connector, user_id=str(user_id))
+    url, browser_nonce, state = await begin_flow(connector, user_id=str(user_id))
     if not url:
         raise HTTPException(status_code=400, detail="Connector OAuth config is incomplete (authorize_url/client_id)")
-    set_bind_cookie(response, browser_nonce, secure=request.url.scheme == "https")
+    set_bind_cookie(response, browser_nonce, state, secure=request.url.scheme == "https")
     return OAuthAuthorizeResponse(authorize_url=url)
 
 
@@ -489,6 +491,13 @@ async def start_oauth_for_app(
     )
 
 
+def _obtained_at(value) -> Optional[datetime]:
+    """When a parked token was issued (epoch seconds in the pending entry), if known."""
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+    return None
+
+
 @router.post("/{namespace}/{name}/oauth/complete", response_model=OAuthStatusResponse)
 async def complete_oauth_for_app(
     request: Request,
@@ -525,6 +534,7 @@ async def complete_oauth_for_app(
     stored = await connector_service.store_authorization_code_tokens(
         db, connector, str(user_id), payload,
         expected_identity=tuple(pending.get("oauth_identity") or ()),
+        obtained_at=_obtained_at(pending.get("obtained_at")),
     )
     if not stored:
         raise HTTPException(

@@ -586,8 +586,18 @@ class ConnectorService:
         except (TypeError, ValueError):
             return None
 
-    def _store_token_fields(self, row: ConnectorOAuthToken, payload: dict[str, Any]) -> None:
-        """Copy a token-endpoint payload onto a ConnectorOAuthToken row (encrypting tokens)."""
+    def _store_token_fields(
+        self,
+        row: ConnectorOAuthToken,
+        payload: dict[str, Any],
+        obtained_at: Optional[datetime] = None,
+    ) -> None:
+        """Copy a token-endpoint payload onto a ConnectorOAuthToken row (encrypting tokens).
+
+        `expires_in` counts from `obtained_at`, when the provider issued the token; that is
+        now unless the token was parked before being stored.
+        """
+        issued = obtained_at or datetime.now(timezone.utc)
         row.encrypted_access_token = encryption_service.encrypt(payload["access_token"])
         # Providers may omit refresh_token on refresh; keep the existing one if so.
         new_refresh = payload.get("refresh_token")
@@ -601,13 +611,13 @@ class ConnectorService:
         ttl = self._parse_expires_in(payload.get("expires_in"))
 
         if ttl is not None:
-            row.expires_at = datetime.now(timezone.utc) + timedelta(seconds=ttl)
+            row.expires_at = issued + timedelta(seconds=ttl)
         elif row.encrypted_refresh_token:
             # No expiry given but we CAN refresh: assume a conservative lifetime so the
             # token is proactively refreshed, rather than trusted forever and then failing
             # with a dead bearer that never triggers a refresh (RFC 6749 lets refresh
             # responses omit expires_in). Never overwrite a known expiry with None here.
-            row.expires_at = datetime.now(timezone.utc) + timedelta(seconds=OAUTH_DEFAULT_TTL)
+            row.expires_at = issued + timedelta(seconds=OAUTH_DEFAULT_TTL)
         # else: no expiry and no way to refresh — leave expires_at as-is (best effort).
 
     async def exchange_authorization_code(
@@ -667,6 +677,7 @@ class ConnectorService:
         payload: dict[str, Any],
         *,
         expected_identity: tuple,
+        obtained_at: Optional[datetime] = None,
     ) -> bool:
         """Persist a token payload obtained by fetch_authorization_code_tokens.
 
@@ -693,7 +704,7 @@ class ConnectorService:
         if row is None:
             row = ConnectorOAuthToken(connector_id=connector.id, user_id=user_id, encrypted_access_token="")
             db.add(row)
-        self._store_token_fields(row, payload)
+        self._store_token_fields(row, payload, obtained_at)
         await db.flush()
         logger.info(f"Stored OAuth token for connector {connector.namespace}/{connector.name} user={user_id}")
         return True

@@ -44,7 +44,7 @@ from app.core.redis import get_redis
 STATE_TTL_SECONDS = 600  # 10 minutes to complete the consent screen
 START_TICKET_TTL_SECONDS = 90  # from the app's server call to its popup opening start_url
 COMPLETION_TTL_SECONDS = 300  # from the callback to the app's server calling complete
-BIND_COOKIE_NAME = "sinas_coauth"  # HttpOnly cookie carrying the browser-binding nonce
+BIND_COOKIE_NAME = "sinas_coauth"  # prefix of the per-flow HttpOnly browser-binding cookie
 _KEY_PREFIX = "connector_oauth_state:"
 _TICKET_PREFIX = "connector_oauth_ticket:"
 _COMPLETION_PREFIX = "connector_oauth_completion:"
@@ -115,8 +115,8 @@ async def consume_state(state: str) -> Optional[dict]:
 
 async def begin_flow(
     connector, *, user_id: str, origin: Optional[str] = None
-) -> tuple[Optional[str], str]:
-    """Mint PKCE + browser nonce + state for `connector`; return (provider URL, nonce).
+) -> tuple[Optional[str], str, str]:
+    """Mint PKCE + browser nonce + state for `connector`; return (provider URL, nonce, state).
 
     The URL is None when the connector's OAuth config is incomplete. The caller must set
     the nonce as the binding cookie (see set_bind_cookie) on the browser that will be sent
@@ -135,13 +135,23 @@ async def begin_flow(
         origin=origin,
     )
     url = connector_service.build_authorize_url(connector.auth or {}, state, challenge)
-    return url, browser_nonce
+    return url, browser_nonce, state
 
 
-def set_bind_cookie(response, browser_nonce: str, *, secure: bool) -> None:
+def bind_cookie_name(state: str) -> str:
+    """The binding cookie's name for one flow.
+
+    Each flow gets its own cookie, so a second sign-in started while the first consent
+    screen is still open (another connector, or a second app) doesn't overwrite the first
+    flow's nonce, and a failed callback only clears its own.
+    """
+    return f"{BIND_COOKIE_NAME}_{hashlib.sha256(state.encode()).hexdigest()[:16]}"
+
+
+def set_bind_cookie(response, browser_nonce: str, state: str, *, secure: bool) -> None:
     """Set the HttpOnly browser-binding cookie the callback checks against the state."""
     response.set_cookie(
-        key=BIND_COOKIE_NAME,
+        key=bind_cookie_name(state),
         value=browser_nonce,
         max_age=STATE_TTL_SECONDS,
         httponly=True,
@@ -178,12 +188,15 @@ async def store_pending_completion(
     origin: str,
     encrypted_token_payload: str,
     oauth_identity: list,
+    obtained_at: float,
 ) -> str:
     """Park an exchanged-but-not-yet-live token under a fresh single-use completion code.
 
     The token payload must already be encrypted (encryption_service); Redis never holds
     provider tokens in plaintext. `oauth_identity` snapshots the connector's OAuth identity
     at exchange time so completion can refuse tokens from a since-repointed connector.
+    `obtained_at` (epoch seconds) is when the provider issued the token, so its expiry
+    counts from then and not from the later redemption.
     """
     code = secrets.token_urlsafe(32)
     payload = json.dumps(
@@ -195,6 +208,7 @@ async def store_pending_completion(
             "origin": origin,
             "token": encrypted_token_payload,
             "oauth_identity": oauth_identity,
+            "obtained_at": obtained_at,
         }
     )
     redis = await get_redis()

@@ -124,16 +124,21 @@ async def _start(client, user, c, origin=APP_ORIGIN):
 async def _browser_to_provider(client, start_url: str):
     """The popup opens start_url: returns (response, binding cookie, state)."""
     resp = await client.get(_path_and_query(start_url), follow_redirects=False)
-    cookie = resp.cookies.get(oauth_state.BIND_COOKIE_NAME)
-    state = None
+    cookie = state = None
     if resp.status_code == 302:
         state = parse_qs(urlsplit(resp.headers["location"]).query)["state"][0]
+        cookie = resp.cookies.get(oauth_state.bind_cookie_name(state))
     return resp, cookie, state
 
 
-async def _callback(client, state: str, cookie: str | None, code: str = "provider-code"):
+async def _callback(
+    client, state: str, cookie: str | None, code: str = "provider-code", extra_cookies: str = ""
+):
     client.cookies.clear()
-    headers = {"Cookie": f"{oauth_state.BIND_COOKIE_NAME}={cookie}"} if cookie else {}
+    jar = [f"{oauth_state.bind_cookie_name(state)}={cookie}"] if cookie else []
+    if extra_cookies:
+        jar.append(extra_cookies)
+    headers = {"Cookie": "; ".join(jar)} if jar else {}
     return await client.get(
         "/auth/connectors/oauth/callback", params={"code": code, "state": state}, headers=headers
     )
@@ -323,8 +328,8 @@ async def test_complete_for_another_connector_refused(client, db, admin_user, co
 async def test_console_flow_unchanged(client, db, admin_user, connector, token_endpoint):
     resp = await client.post(f"{_base(connector)}/authorize", headers=auth_headers(admin_user))
     assert resp.status_code == 200, resp.text
-    cookie = resp.cookies.get(oauth_state.BIND_COOKIE_NAME)
     state = parse_qs(urlsplit(resp.json()["authorize_url"]).query)["state"][0]
+    cookie = resp.cookies.get(oauth_state.bind_cookie_name(state))
     page = await _callback(client, state, cookie)
     assert page.status_code == 200, page.text
     message, target = _posted_message(page.text)
@@ -343,3 +348,81 @@ async def test_normalize_origin():
     assert normalize_origin("javascript:alert(1)") is None
     assert normalize_origin("*") is None
     assert normalize_origin("https://a.test/ui", strip_path=True) == "https://a.test"
+
+
+async def _console_begin(client, user, c) -> tuple[str, str]:
+    """Begin a console flow: returns (state, binding cookie)."""
+    resp = await client.post(f"{_base(c)}/authorize", headers=auth_headers(user))
+    assert resp.status_code == 200, resp.text
+    state = parse_qs(urlsplit(resp.json()["authorize_url"]).query)["state"][0]
+    cookie = resp.cookies.get(oauth_state.bind_cookie_name(state))
+    assert cookie
+    return state, cookie
+
+
+async def test_overlapping_sign_ins_keep_their_own_cookies(
+    client, db, admin_user, connector, token_endpoint
+):
+    # A second sign-in starts while the first consent screen is still open: an app flow
+    # and a console flow, each with its own binding cookie. Neither overwrites the other.
+    resp = await _start(client, admin_user, connector)
+    _, app_cookie, app_state = await _browser_to_provider(client, resp.json()["start_url"])
+    console_state, console_cookie = await _console_begin(client, admin_user, connector)
+    assert oauth_state.bind_cookie_name(app_state) != oauth_state.bind_cookie_name(console_state)
+    both = (
+        f"{oauth_state.bind_cookie_name(app_state)}={app_cookie}; "
+        f"{oauth_state.bind_cookie_name(console_state)}={console_cookie}"
+    )
+
+    # The app flow's callback arrives first, with both cookies in the browser.
+    client.cookies.clear()
+    page = await client.get(
+        "/auth/connectors/oauth/callback",
+        params={"code": "c1", "state": app_state},
+        headers={"Cookie": both},
+    )
+    message, _ = _posted_message(page.text)
+    assert message["status"] == "success", page.text
+    # It clears only its own cookie.
+    cleared = page.headers.get_list("set-cookie")
+    assert any(h.startswith(oauth_state.bind_cookie_name(app_state) + "=") for h in cleared)
+    assert not any(h.startswith(oauth_state.bind_cookie_name(console_state) + "=") for h in cleared)
+
+    page = await _callback(client, console_state, console_cookie, code="c2")
+    message, _ = _posted_message(page.text)
+    assert message == {"type": "connector-oauth", "status": "success"}
+
+
+async def test_failed_callback_leaves_other_flows_cookie(client, db, admin_user, connector, token_endpoint):
+    first_state, _ = await _console_begin(client, admin_user, connector)
+    second_state, second_cookie = await _console_begin(client, admin_user, connector)
+    # The first callback arrives without its cookie: refused, and only its own cookie is cleared.
+    page = await _callback(
+        client, first_state, None,
+        extra_cookies=f"{oauth_state.bind_cookie_name(second_state)}={second_cookie}",
+    )
+    assert "could not be verified" in page.text
+    cleared = page.headers.get_list("set-cookie")
+    assert not any(h.startswith(oauth_state.bind_cookie_name(second_state) + "=") for h in cleared)
+    page = await _callback(client, second_state, second_cookie)
+    message, _ = _posted_message(page.text)
+    assert message == {"type": "connector-oauth", "status": "success"}
+
+
+async def test_parked_token_expiry_counts_from_exchange(client, db, admin_user, connector, token_endpoint):
+    code = await _run_to_completion_code(client, admin_user, connector)
+    # The app redeems the code four minutes after the provider issued the token.
+    redis = await get_redis()
+    key = oauth_state._COMPLETION_PREFIX + code
+    entry = json.loads(await redis.get(key))
+    issued = entry["obtained_at"] - 240
+    entry["obtained_at"] = issued
+    await redis.set(key, json.dumps(entry), ex=60)
+
+    resp = await client.post(
+        f"{_base(connector)}/complete", json={"completion_code": code}, headers=auth_headers(admin_user)
+    )
+    assert resp.status_code == 200, resp.text
+    row = await _token_row(db, connector, admin_user)
+    # expires_in=3600 from the stub, counted from when the token was issued.
+    assert abs(row.expires_at.timestamp() - (issued + 3600)) < 5
