@@ -456,17 +456,20 @@ async def test_a_schedules_bad_input_counts_as_config(runner_db, setup, api, clo
     assert not await _fanned_out(db, setup)
 
 
-async def _stopped_by_schedule_input(db, setup):
-    """The user, stopped by a schedule whose input fails the inputSchema."""
-    pipeline = await _pipeline(db, setup)
-    pipeline.input_schema = {
-        "type": "object", "properties": {"since": {"type": "string"}}, "required": ["since"],
-    }
-    await db.flush()
+_NEEDS_SINCE = {"type": "object", "properties": {"since": {"type": "string"}}, "required": ["since"]}
+
+
+async def _stop_by(db, setup, trigger_type: str, trigger_id) -> None:
+    """Stop the user: THRESHOLD runs from a schedule or database trigger whose
+    input fails the inputSchema."""
     for _ in range(THRESHOLD):
-        await _run(setup)
-    assert _state(await _cursor(db, setup)) == pr.USER_STATE_DISABLED
-    return pipeline
+        await pr.run_pipeline(
+            str(setup["pipeline_id"]), {}, trigger_type=trigger_type, trigger_id=str(trigger_id),
+            user_id=str(setup["user"].id), user_token="t", run_id=str(uuid.uuid4()),
+        )
+    row = await _cursor(db, setup)
+    assert _state(row) == pr.USER_STATE_DISABLED
+    assert row.failure_source == pr.setup_input_source(trigger_type, trigger_id)
 
 
 async def test_fixing_the_schedules_input_lets_the_user_run_again(
@@ -477,13 +480,16 @@ async def test_fixing_the_schedules_input_lets_the_user_run_again(
     pipeline is given alone (its time) doesn't."""
     db = runner_db
     api.outcome = "ok"
-    pipeline = await _stopped_by_schedule_input(db, setup)
+    pipeline = await _pipeline(db, setup)
+    pipeline.input_schema = _NEEDS_SINCE
+    await db.flush()
     headers, name = auth_headers(setup["admin"]), f"poll-{uuid.uuid4().hex[:8]}"
     resp = await client.post("/api/v1/schedules", json={
         "name": name, "schedule_type": "pipeline", "target_namespace": pipeline.namespace,
         "target_name": pipeline.name, "cron_expression": "*/5 * * * *", "input_data": {},
     }, headers=headers)
     assert resp.status_code == 201, resp.text
+    await _stop_by(db, setup, "SCHEDULE", resp.json()["id"])
 
     resp = await client.patch(
         f"/api/v1/schedules/{name}", json={"cron_expression": "*/10 * * * *"}, headers=headers
@@ -496,8 +502,26 @@ async def test_fixing_the_schedules_input_lets_the_user_run_again(
     )
     assert resp.status_code == 200, resp.text
     row = await _cursor(db, setup)
-    assert _state(row) == pr.USER_STATE_OK and row.failure_kind is None
+    assert _state(row) == pr.USER_STATE_OK and row.failure_source is None
     assert await _fanned_out(db, setup)
+
+
+def _trigger_applier(db):
+    from app.services.resources.base import ApplyContext
+    from app.services.resources.database_triggers import DatabaseTriggerApplier
+
+    ctx = ApplyContext.__new__(ApplyContext)
+    ctx.db = db
+    return DatabaseTriggerApplier(), ctx
+
+
+def _trigger_spec(pipeline, name):
+    from app.schemas.spec.database_trigger import DatabaseTriggerSpec
+
+    return DatabaseTriggerSpec(
+        name=name, connection_name="reporting", table_name=name, poll_column="id",
+        target_type="pipeline", target_namespace=pipeline.namespace, target_name=pipeline.name,
+    )
 
 
 async def test_changing_a_database_trigger_lets_the_user_run_again(runner_db, setup, api, clock):
@@ -505,26 +529,60 @@ async def test_changing_a_database_trigger_lets_the_user_run_again(runner_db, se
     trigger clears the users its input stopped; switching it off or on alone
     doesn't."""
     from app.models.database_trigger import DatabaseTrigger
-    from app.schemas.spec.database_trigger import DatabaseTriggerSpec
-    from app.services.resources.base import ApplyContext
-    from app.services.resources.database_triggers import DatabaseTriggerApplier
 
     db = runner_db
     api.outcome = "ok"
-    pipeline = await _stopped_by_schedule_input(db, setup)
-    spec = DatabaseTriggerSpec(
-        name="orders", connection_name="reporting", table_name="orders", poll_column="id",
-        target_type="pipeline", target_namespace=pipeline.namespace, target_name=pipeline.name,
-    )
-    row = DatabaseTrigger(database_connection_id=uuid.uuid4())
-    ctx = ApplyContext.__new__(ApplyContext)
-    ctx.db = db
-    applier = DatabaseTriggerApplier()
+    pipeline = await _pipeline(db, setup)
+    pipeline.input_schema = _NEEDS_SINCE
+    await db.flush()
+    row = DatabaseTrigger(id=uuid.uuid4(), database_connection_id=uuid.uuid4())
+    await _stop_by(db, setup, "CDC", row.id)
+    applier, ctx = _trigger_applier(db)
+    spec = _trigger_spec(pipeline, "orders")
 
     await applier.write_row(row, spec.model_copy(update={"is_active": False}), ctx, current=spec)
     assert _state(await _cursor(db, setup)) == pr.USER_STATE_DISABLED
 
     await applier.write_row(row, spec.model_copy(update={"table_name": "orders_v2"}), ctx, current=spec)
+    assert _state(await _cursor(db, setup)) == pr.USER_STATE_OK
+
+
+async def test_changing_one_trigger_leaves_users_another_stopped(runner_db, setup, api, clock):
+    """Two triggers feed one pipeline: changing one clears only the users its
+    own input stopped, not those the other's input stopped, nor a setup error
+    of the pipeline itself (Greptile). A pipeline change clears them all."""
+    from app.models.database_trigger import DatabaseTrigger
+
+    db = runner_db
+    api.outcome = "ok"
+    pipeline = await _pipeline(db, setup)
+    pipeline.input_schema = _NEEDS_SINCE
+    await db.flush()
+    first = DatabaseTrigger(id=uuid.uuid4(), database_connection_id=uuid.uuid4())
+    second = DatabaseTrigger(id=uuid.uuid4(), database_connection_id=uuid.uuid4())
+    await _stop_by(db, setup, "CDC", second.id)  # the second trigger's input stopped them
+    applier, ctx = _trigger_applier(db)
+    spec = _trigger_spec(pipeline, "orders")
+
+    await applier.write_row(first, spec.model_copy(update={"table_name": "orders_v2"}), ctx, current=spec)
+    row = await _cursor(db, setup)
+    assert _state(row) == pr.USER_STATE_DISABLED
+    assert row.failure_source == pr.setup_input_source("CDC", second.id)
+
+    # A setup error of the pipeline itself (a missing operation) is its own too.
+    await pr.reset_config_failures(db, setup["pipeline_id"])
+    (await _pipeline(db, setup)).input_schema = {}
+    await db.flush()
+    api.outcome = "no_operation"
+    for _ in range(THRESHOLD):
+        await _run(setup)
+    row = await _cursor(db, setup)
+    assert (_state(row), row.failure_source) == (pr.USER_STATE_DISABLED, pr.FAILURE_SOURCE_PIPELINE)
+    await applier.write_row(second, spec.model_copy(update={"table_name": "orders_v3"}), ctx, current=spec)
+    assert _state(await _cursor(db, setup)) == pr.USER_STATE_DISABLED
+
+    # The pipeline changes: every config failure on it is cleared.
+    await pr.reset_config_failures(db, setup["pipeline_id"])
     assert _state(await _cursor(db, setup)) == pr.USER_STATE_OK
 
 

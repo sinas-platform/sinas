@@ -119,6 +119,16 @@ UPSTREAM_UNREACHABLE_CODE = "upstream_unreachable"
 # perUser, so a broken schedule still reaches disableAfterFailures.
 INPUT_INVALID_CODE = "input_invalid"
 _SETUP_INPUT_TRIGGERS = frozenset({TriggerType.SCHEDULE.value, TriggerType.CDC.value})
+# What a config failure is put down to (pipeline_cursors.failure_source): the
+# schedule or database trigger whose input failed the inputSchema, else the
+# pipeline itself. Changing that schedule or trigger clears only its own.
+FAILURE_SOURCE_PIPELINE = "pipeline"
+
+
+def setup_input_source(trigger_type: str, trigger_id: Any) -> str:
+    """The failure source of a schedule's or database trigger's input:
+    "schedule:<id>", "cdc:<id>"."""
+    return f"{str(trigger_type).lower()}:{trigger_id}"
 
 # Agent-turn codes (app/providers/errors.py) that mean the setup is wrong.
 # Every other agent code (rate_limited, provider_unavailable, job_timeout,
@@ -656,6 +666,7 @@ CLEARED_FAILURE_STATE: dict[str, Any] = {
     "permanent_failures": 0,
     "last_error": None,
     "failure_kind": None,
+    "failure_source": None,
     "retry_after": None,
     "failing_since": None,
     "disabled_at": None,
@@ -697,7 +708,8 @@ async def _finalize_success(
 
 
 async def _finalize_failure(
-    pipeline: Pipeline, user_id: str, error: str, error_code: Optional[str] = None
+    pipeline: Pipeline, user_id: str, error: str, error_code: Optional[str] = None,
+    failure_source: Optional[str] = None,
 ) -> None:
     """Hold the cursor, bump failure counters, apply auto-disable/skip policy.
 
@@ -723,6 +735,9 @@ async def _finalize_failure(
             row.consecutive_failures = (row.consecutive_failures or 0) + 1
             row.last_error = error[:2000]
             row.failure_kind = kind
+            row.failure_source = (
+                (failure_source or FAILURE_SOURCE_PIPELINE) if kind == FAILURE_CONFIG else None
+            )
             row.failing_since = row.failing_since or now
             label = f"{pipeline.namespace}/{pipeline.name}"
             if kind == FAILURE_TRANSIENT:
@@ -830,23 +845,27 @@ async def reset_pipeline_user_state(db, pipeline: Pipeline, user_id: str) -> boo
     return bool(result.rowcount)
 
 
-async def reset_config_failures(db, pipeline_id: Any) -> None:
-    """Clear the users whose last failure was a setup error, when the
-    pipeline changes: the change may be the fix. Their next run says."""
-    await db.execute(
-        update(PipelineCursor)
-        .where(
-            PipelineCursor.pipeline_id == pipeline_id,
-            PipelineCursor.failure_kind == FAILURE_CONFIG,
-        )
-        .values(**CLEARED_FAILURE_STATE)
+async def reset_config_failures(db, pipeline_id: Any, source: Optional[str] = None) -> None:
+    """Clear the users whose last failure was a setup error, when the setup
+    changes: the change may be the fix. Their next run says. Without a
+    `source` (the pipeline changed) every one; with one (a schedule or
+    database trigger changed), only those its own input stopped."""
+    query = update(PipelineCursor).where(
+        PipelineCursor.pipeline_id == pipeline_id,
+        PipelineCursor.failure_kind == FAILURE_CONFIG,
     )
+    if source is not None:
+        query = query.where(PipelineCursor.failure_source == source)
+    await db.execute(query.values(**CLEARED_FAILURE_STATE))
 
 
-async def reset_config_failures_of(db, namespace: Optional[str], name: Optional[str]) -> None:
-    """reset_config_failures for the pipeline named ns/name, when there is one:
-    a schedule or database trigger that feeds it changed what it is given
-    (that input, when it failed the inputSchema, was a setup error)."""
+async def reset_config_failures_of(
+    db, namespace: Optional[str], name: Optional[str], source: str
+) -> None:
+    """reset_config_failures for the pipeline named ns/name, when there is one,
+    limited to `source`: the schedule or database trigger that feeds it
+    changed what it is given (its input, when it failed the inputSchema, was
+    a setup error of its own)."""
     if not namespace or not name:
         return
     pipeline_id = (
@@ -855,7 +874,7 @@ async def reset_config_failures_of(db, namespace: Optional[str], name: Optional[
         )
     ).scalar_one_or_none()
     if pipeline_id is not None:
-        await reset_config_failures(db, pipeline_id)
+        await reset_config_failures(db, pipeline_id, source)
 
 
 # ---------------------------------------------------------------------------
@@ -986,6 +1005,7 @@ async def run_pipeline(
     status = "failed"
     error: Optional[str] = None
     error_code: Optional[str] = None
+    failure_source: Optional[str] = None  # a config failure's cause, when it isn't the pipeline
     output: Any = None
     new_cursor: Optional[str] = None
 
@@ -995,6 +1015,8 @@ async def run_pipeline(
             try:
                 jsonschema.validate(instance=run_input or {}, schema=pipeline.input_schema)
             except jsonschema.ValidationError as e:
+                if trigger_type in _SETUP_INPUT_TRIGGERS:
+                    failure_source = setup_input_source(trigger_type, trigger_id)
                 raise StepError(
                     f"Run input validation failed: {e.message}",
                     code=(
@@ -1151,7 +1173,7 @@ async def run_pipeline(
         pipeline, user_id, run_id, status, error, output, step_summaries,
         new_cursor=new_cursor if status == "succeeded" else None,
         t0=t0, use_lock=use_lock, lock_key=lock_key, redis=redis,
-        error_code=error_code,
+        error_code=error_code, failure_source=failure_source,
     )
 
     return {
@@ -1179,6 +1201,7 @@ async def _persist_outcome(
     lock_key: str,
     redis,
     error_code: Optional[str] = None,
+    failure_source: Optional[str] = None,
 ) -> int:
     """Finalize the run record, commit/hold cursor state, release the lock, and
     re-enqueue one coalesced fire if any arrived while we ran."""
@@ -1187,7 +1210,7 @@ async def _persist_outcome(
         if status == "succeeded":
             await _finalize_success(pipeline, user_id, new_cursor)
         elif error_code != INPUT_INVALID_CODE:
-            await _finalize_failure(pipeline, user_id, error or status, error_code)
+            await _finalize_failure(pipeline, user_id, error or status, error_code, failure_source)
 
         async with AsyncSessionLocal() as db:
             await db.execute(

@@ -4,7 +4,9 @@ Transient failures (connection errors, timeouts, DNS, 429, 5xx) no longer
 count toward the threshold; they back the user off instead. The threshold
 counts `permanent_failures` (auth/config failures since the last success).
 `failing_since` and `disabled_at` say since when a user has been failing or
-has been stopped.
+has been stopped; `failure_source` what a config failure is put down to (a
+schedule or database trigger whose input failed the inputSchema, or the
+pipeline).
 
 Failures counted before this revision were never classed, so existing rows
 start over: their failure counts and state are cleared (the cursor is kept).
@@ -37,6 +39,7 @@ def upgrade() -> None:
     op.add_column(
         "pipeline_cursors", sa.Column("disabled_at", sa.DateTime(timezone=True), nullable=True)
     )
+    op.add_column("pipeline_cursors", sa.Column("failure_source", sa.String(80), nullable=True))
     op.execute(
         "UPDATE pipeline_cursors SET consecutive_failures = 0, last_error = NULL, "
         "failure_kind = NULL, retry_after = NULL WHERE consecutive_failures > 0"
@@ -44,6 +47,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.drop_column("pipeline_cursors", "failure_source")
     op.drop_column("pipeline_cursors", "disabled_at")
     op.drop_column("pipeline_cursors", "failing_since")
     op.drop_column("pipeline_cursors", "permanent_failures")

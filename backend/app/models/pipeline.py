@@ -166,6 +166,9 @@ class PipelineCursor(Base):
     # (the setup is wrong) or "transient" (anything else). See
     # pipeline_runner's "perUser failure policy".
     failure_kind: Mapped[Optional[str]] = mapped_column(String(16))
+    # A config failure's cause: "schedule:<id>" / "cdc:<id>" (that input failed
+    # the inputSchema) or "pipeline". Changing the cause clears only its own.
+    failure_source: Mapped[Optional[str]] = mapped_column(String(80))
     # Auth/config failures since the last success: what
     # perUser.disableAfterFailures counts (transient ones never count).
     permanent_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")

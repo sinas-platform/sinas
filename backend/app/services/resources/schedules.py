@@ -89,15 +89,16 @@ class ScheduleApplier(ResourceApplier[ScheduleSpec]):
         # inputSchema stopped users with a setup error, and this may be the
         # fix. Clear them on the pipeline it fed and the one it feeds now;
         # their next run says (runtime state, as a pipeline edit does).
-        from app.services.pipeline_runner import reset_config_failures_of
+        from app.services.pipeline_runner import reset_config_failures_of, setup_input_source
 
+        source = setup_input_source("SCHEDULE", row.id)  # only the users this schedule stopped
         targets = {
             (s.target_namespace, s.target_name)
             for s in (current, spec)
             if s.schedule_type == "pipeline"
         }
         for namespace, name in targets:
-            await reset_config_failures_of(ctx.db, namespace, name)
+            await reset_config_failures_of(ctx.db, namespace, name, source)
 
     async def check_new_references(
         self, spec: ScheduleSpec, ctx: ApplyContext, current: Optional[ScheduleSpec]

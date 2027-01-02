@@ -155,15 +155,16 @@ class DatabaseTriggerApplier(ResourceApplier[DatabaseTriggerSpec]):
             # What a pipeline is given changed: a change set that failed its
             # inputSchema stopped users with a setup error, and this may be
             # the fix (as a pipeline edit does). Both the old and new target.
-            from app.services.pipeline_runner import reset_config_failures_of
+            from app.services.pipeline_runner import reset_config_failures_of, setup_input_source
 
+            source = setup_input_source("CDC", row.id)  # only the users this trigger stopped
             targets = {
                 (s.target_namespace, s.target_name)
                 for s in (current, spec)
                 if s.target_type == "pipeline"
             }
             for namespace, name in targets:
-                await reset_config_failures_of(ctx.db, namespace, name)
+                await reset_config_failures_of(ctx.db, namespace, name, source)
         if row.id is not None and any(
             before[field] != getattr(row, field) for field in _BOOKMARK_FIELDS
         ):
