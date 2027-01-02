@@ -30,7 +30,7 @@ from app.models.pipeline import PipelineRun
 from app.models.user import User
 from app.services import pipeline_runner as pr
 from app.services import queue_service as qs
-from app.services.connector_service import connector_service
+from app.services.connector_service import TokenEndpointUnavailable, connector_service
 from app.services.execution_engine import executor
 from app.services.executor.base import ExecutionResult, ResultStatus
 from app.services.executor.inprocess_trusted import InProcessTrustedExecutor
@@ -135,8 +135,10 @@ def token_endpoint(monkeypatch):
     state = {"fail": False}
 
     async def post(token_url, data, client_id, client_secret, client_auth_method,
-                   response_paths=None):
+                   response_paths=None, raise_unavailable=False):
         calls.append(dict(data))
+        if state["fail"] == "down" and raise_unavailable:
+            raise TokenEndpointUnavailable("HTTP 503")
         if state["fail"]:
             return None
         return {"access_token": REFRESHED_B, "expires_in": 3600, "refresh_token": "rotated"}
@@ -282,6 +284,20 @@ async def test_failed_refresh_fails_the_step_with_connector_auth(db, world, toke
     assert run["status"] == "failed"
     assert run["steps"][0]["errorCode"] == "connector_auth"
     assert len(token_endpoint.calls) == 1
+
+
+async def test_token_endpoint_outage_fails_the_step_as_transient(db, world, token_endpoint):
+    """The refresh got no answer (503): an outage, not a refused credential.
+    The step fails with upstream_unreachable, as a connector step would, so it
+    is retried and the user backs off instead of counting toward a stop."""
+    token_endpoint.state["fail"] = "down"
+    run = await _run(db, world.pipeline, world.b)
+
+    assert run["status"] == "failed"
+    step = run["steps"][0]
+    assert step["errorCode"] == pr.UPSTREAM_UNREACHABLE_CODE
+    assert "did not answer" in step["error"]
+    assert pr.classify_failure(step["error"], step["errorCode"]) == pr.FAILURE_TRANSIENT
 
 
 async def test_shared_pipeline_gets_no_token(db, world, token_endpoint):

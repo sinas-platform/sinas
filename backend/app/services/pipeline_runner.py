@@ -15,11 +15,13 @@ Key invariants:
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+import httpx
 import jsonschema
 from sqlalchemy import select, update
 
@@ -74,6 +76,149 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+# ---------------------------------------------------------------------------
+# perUser failure policy
+#
+# Each failed run is classed:
+# - AUTH: the user's credential was refused (401/403, a revoked or missing
+#   token). Counts toward perUser.disableAfterFailures.
+# - CONFIG: the pipeline or connector setup is wrong (a missing connector,
+#   operation, secret or provider; a bad input mapping). Counts too.
+# - TRANSIENT: anything else, unrecognised errors included (connection
+#   refused, DNS, timeouts, 429, 5xx). Never counts: the user's scheduled
+#   runs back off instead (1, 2, 4 ... minutes, at most an hour) until a run
+#   succeeds.
+# Past the threshold of AUTH/CONFIG failures the user is DISABLED until they
+# re-credential, an admin resets them, or (CONFIG) the pipeline is changed.
+# Only a recognised AUTH/CONFIG failure counts, since a wrong "permanent"
+# stops the user's runs while a wrong "transient" costs one run an hour.
+#
+# A function step says which it was by putting a marker in its error
+# message: [sinas:auth], [sinas:config] or [sinas:transient]. Without one
+# the runner reads the error text (see _AUTH_TEXT_RE).
+# ---------------------------------------------------------------------------
+
+FAILURE_AUTH = "auth"
+FAILURE_CONFIG = "config"
+FAILURE_TRANSIENT = "transient"
+PERMANENT_FAILURES = (FAILURE_AUTH, FAILURE_CONFIG)
+
+# StepError codes the runner sets: the credential was refused (401/403, no
+# usable token); the setup is wrong; another error status; unreachable
+# (connection, DNS, timeout, a token endpoint that is down).
+AUTH_FAILED_CODE = "connector_auth"
+CONFIG_ERROR_CODE = "config_error"
+UPSTREAM_STATUS_CODE = "upstream_status"
+UPSTREAM_UNREACHABLE_CODE = "upstream_unreachable"
+# The run's own input doesn't match the pipeline's inputSchema. When a caller
+# supplied that input (manual, API, webhook, agent tool call) it says nothing
+# about the credential or the setup, so it leaves the failure state alone: a
+# bad manual payload must not stop the user's scheduled runs. Input the setup
+# supplies (a schedule's inputData, a database trigger's change set) is part
+# of the setup: a mismatch there is a config_error and counts, shared or
+# perUser, so a broken schedule still reaches disableAfterFailures.
+INPUT_INVALID_CODE = "input_invalid"
+_SETUP_INPUT_TRIGGERS = frozenset({TriggerType.SCHEDULE.value, TriggerType.CDC.value})
+# What a config failure is put down to (pipeline_cursors.failure_source): the
+# schedule or database trigger whose input failed the inputSchema, else the
+# pipeline itself. Changing that schedule or trigger clears only its own.
+FAILURE_SOURCE_PIPELINE = "pipeline"
+
+
+def setup_input_source(trigger_type: str, trigger_id: Any) -> str:
+    """The failure source of a schedule's or database trigger's input:
+    "schedule:<id>", "cdc:<id>"."""
+    return f"{str(trigger_type).lower()}:{trigger_id}"
+
+# Agent-turn codes (app/providers/errors.py) that mean the setup is wrong.
+# Every other agent code (rate_limited, provider_unavailable, job_timeout,
+# budget_exceeded, ...) is transient: it can pass without anyone acting.
+_CONFIG_AGENT_CODES = frozenset({
+    "provider_auth_failed", "provider_not_configured", "model_not_found",
+    "invalid_request", "streaming_required",
+})
+
+# Transient backoff: 1, 2, 4, ... minutes after each transient failure in a
+# row, at most an hour.
+TRANSIENT_BACKOFF_BASE_SECONDS = 60
+TRANSIENT_BACKOFF_MAX_SECONDS = 60 * 60
+
+USER_STATE_OK = "ok"                    # no failures
+USER_STATE_FAILING = "failing"          # failures, but runs (below the threshold, or backoff over)
+USER_STATE_BACKING_OFF = "backing_off"  # transient failures: scheduled runs wait until retry_after
+USER_STATE_DISABLED = "disabled"        # auth/config failures reached the threshold: no runs
+
+_MARKER_RE = re.compile(r"\[sinas:(auth|config|transient)\]", re.I)
+# A rate limit is never the credential, whatever status it came with (GitHub
+# answers some with a 403).
+_RATE_LIMIT_RE = re.compile(r"\b429\b|rate[ _-]?limit|too many requests|ratelimited", re.I)
+# Error text (a function step's message) that says the credential was
+# refused. Deliberately narrow: an HTTP 401/403 named as a status, or the
+# standard phrasings (OAuth 2.0's invalid_grant / invalid_token, and the
+# common "bad/invalid/revoked/expired credentials or token").
+_AUTH_TEXT_RE = re.compile(
+    r"\b(?:returned|status(?:[ _]?code)?|http(?:/\d(?:\.\d)?)?)\s*[:=]?\s*40[13]\b"
+    r"|\b401\s+unauthori[sz]ed\b|\b403\s+forbidden\b|\bunauthori[sz]ed\b"
+    r"|\binvalid[_ ]auth\b|\bnot[_ ]authed\b|\bbad credentials\b|\binvalid_grant\b"
+    r"|\binvalid[_ ](?:api[_ ]?key|access[_ ]token|token|credentials?)\b"
+    r"|\btoken[_ ](?:revoked|expired)\b|\baccount_inactive\b",
+    re.I,
+)
+
+
+def classify_failure(error: Optional[str], code: Optional[str] = None) -> str:
+    """The class of a failed run: FAILURE_AUTH, FAILURE_CONFIG or
+    FAILURE_TRANSIENT (the default, for anything unrecognised).
+
+    In order: a [sinas:...] marker in the error says it outright; a rate
+    limit is transient; a structured `code` (the failing step's StepError
+    code) decides when there is one; otherwise the text is read for a
+    refused credential.
+    """
+    text = error or ""
+    marker = _MARKER_RE.search(text)
+    if marker:
+        return marker.group(1).lower()
+    if _RATE_LIMIT_RE.search(text):
+        return FAILURE_TRANSIENT
+    if code:
+        if code == AUTH_FAILED_CODE:
+            return FAILURE_AUTH
+        if code == CONFIG_ERROR_CODE or code in _CONFIG_AGENT_CODES:
+            return FAILURE_CONFIG
+        return FAILURE_TRANSIENT
+    return FAILURE_AUTH if _AUTH_TEXT_RE.search(text) else FAILURE_TRANSIENT
+
+
+def transient_backoff_delay(transient_failures: int) -> timedelta:
+    """The wait after the n-th transient failure in a row (n >= 1)."""
+    exponent = max(0, transient_failures - 1)
+    seconds = TRANSIENT_BACKOFF_BASE_SECONDS * (2 ** min(exponent, 16))
+    return timedelta(seconds=min(seconds, TRANSIENT_BACKOFF_MAX_SECONDS))
+
+
+def user_failure_state(
+    cursor: Optional[PipelineCursor], threshold: Optional[int], now: Optional[datetime] = None
+) -> str:
+    """One user's state on a perUser pipeline (USER_STATE_*).
+
+    A row from before failures were classed (no permanent count, no retry
+    time) is "failing": it runs on the next fire.
+    """
+    failures = (cursor.consecutive_failures or 0) if cursor is not None else 0
+    if failures == 0:
+        return USER_STATE_OK
+    if threshold and (cursor.permanent_failures or 0) >= threshold:
+        return USER_STATE_DISABLED
+    if (
+        cursor.failure_kind == FAILURE_TRANSIENT
+        and cursor.retry_after is not None
+        and cursor.retry_after > (now or _now())
+    ):
+        return USER_STATE_BACKING_OFF
+    return USER_STATE_FAILING
+
+
 def _lock_key(pipeline: Pipeline, user_id: str) -> str:
     if pipeline.per_user:
         return f"{LOCK_PREFIX}{pipeline.id}:{user_id}"
@@ -86,10 +231,10 @@ def _pending_key(pipeline: Pipeline, user_id: str) -> str:
     return f"{PENDING_PREFIX}{pipeline.id}"
 
 
-# Step errors a retry can't fix: the budget is spent, or the run user has no
-# working token for the connector (not connected, or the refresh failed). Each
-# retry would repeat the same failed lookup and wait for nothing.
-_NOT_RETRIED = frozenset({"budget_exceeded", "connector_auth"})
+# Step errors a retry can't fix: the budget is spent, the run user's
+# credential for the connector was refused or is missing, or the setup is
+# wrong. Each retry would repeat the same failure and wait for nothing.
+_NOT_RETRIED = frozenset({"budget_exceeded", AUTH_FAILED_CODE, CONFIG_ERROR_CODE})
 
 
 def _backoff_delay(attempt: int, strategy: str) -> float:
@@ -122,7 +267,12 @@ def _summarize(value: Any, limit: int = 2000) -> str:
 async def _execute_connector_step(
     step: dict[str, Any], step_input: Any, *, user_id: str, user_token: Optional[str]
 ) -> Any:
-    from app.services.connector_service import ConnectorAuthError, connector_service
+    from app.services.connector_service import (
+        AUTH_NOT_SET_UP,
+        AUTH_UNAVAILABLE,
+        ConnectorAuthError,
+        connector_service,
+    )
 
     namespace, name = _split_ref(step["connector"])
     operation = step["operation"]
@@ -130,7 +280,9 @@ async def _execute_connector_step(
     async with AsyncSessionLocal() as db:
         connector = await Connector.get_by_name(db, namespace, name)
         if not connector or not connector.is_active:
-            raise StepError(f"Connector '{namespace}/{name}' not found or inactive")
+            raise StepError(
+                f"Connector '{namespace}/{name}' not found or inactive", code=CONFIG_ERROR_CODE
+            )
         params = step_input if isinstance(step_input, dict) else {}
         try:
             result = await connector_service.execute_operation(
@@ -142,16 +294,30 @@ async def _execute_connector_step(
                 user_id=user_id,
             )
         except ConnectorAuthError as e:
-            raise StepError(str(e), code="connector_auth")
-        except ValueError as e:
-            raise StepError(str(e))
+            code = {
+                AUTH_UNAVAILABLE: UPSTREAM_UNREACHABLE_CODE,
+                AUTH_NOT_SET_UP: CONFIG_ERROR_CODE,
+            }.get(getattr(e, "kind", None), AUTH_FAILED_CODE)
+            raise StepError(str(e), code=code)
+        except ValueError as e:  # the operation doesn't exist on the connector
+            raise StepError(str(e), code=CONFIG_ERROR_CODE)
+        except httpx.HTTPError as e:
+            # Unreachable, timed out, connection dropped: a step failure (so
+            # the step's retry applies), not an internal error.
+            raise StepError(
+                f"Connector {namespace}/{name}/{operation} request failed: "
+                f"{type(e).__name__}: {e}",
+                code=UPSTREAM_UNREACHABLE_CODE,
+            )
 
     status_code = result.get("status_code", 0)
     allowed = step.get("allowStatuses") or []
     if not (200 <= status_code < 300) and status_code not in allowed:
+        body = _summarize(result.get("body"), 500)
+        refused = status_code in (401, 403) and not _RATE_LIMIT_RE.search(body)
         raise StepError(
-            f"Connector {namespace}/{name}/{operation} returned {status_code}: "
-            f"{_summarize(result.get('body'), 500)}"
+            f"Connector {namespace}/{name}/{operation} returned {status_code}: {body}",
+            code=AUTH_FAILED_CODE if refused else UPSTREAM_STATUS_CODE,
         )
     return {
         "statusCode": status_code,
@@ -194,7 +360,12 @@ class ConnectorTokenUnavailableError(Exception):
     pipeline's connector, and the user has none that works. The message names
     the connector only; it never carries a token or a provider response."""
 
-    code = "connector_auth"
+    code = AUTH_FAILED_CODE
+
+    def __init__(self, message: str, code: Optional[str] = None):
+        super().__init__(message)
+        if code:
+            self.code = code
 
 
 async def function_connector_token(
@@ -216,9 +387,12 @@ async def function_connector_token(
     Raises ConnectorTokenUnavailableError when the token applies but the user has
     none that works (not connected, or expired and the refresh failed): the
     step fails with `connector_auth`, like a connector step would, instead of
-    running a source function blind.
+    running a source function blind. When the token endpoint did not answer
+    (no answer, 429 or 5xx on the refresh) it fails with `upstream_unreachable`
+    instead, as a connector step would: transient, so it is retried and the
+    user backs off rather than counting toward being stopped.
     """
-    from app.services.connector_service import connector_service
+    from app.services.connector_service import TokenEndpointUnavailable, connector_service
 
     run = (
         await db.execute(select(PipelineRun).where(PipelineRun.run_id == str(run_id)))
@@ -238,7 +412,14 @@ async def function_connector_token(
     if (connector.auth or {}).get("type") != "oauth2_authorization_code":
         return None
 
-    got = await connector_service.get_user_access_token(db, connector, user_id)
+    try:
+        got = await connector_service.get_user_access_token(db, connector, user_id)
+    except TokenEndpointUnavailable:
+        raise ConnectorTokenUnavailableError(
+            f"The token endpoint for connector {ref} did not answer the refresh of the "
+            "run's user's OAuth token. The run is retried later.",
+            code=UPSTREAM_UNREACHABLE_CODE,
+        )
     if got is None:
         raise ConnectorTokenUnavailableError(
             f"The run's user has no usable OAuth token for connector {ref}: it is not "
@@ -262,7 +443,9 @@ async def _execute_query_step(
     async with AsyncSessionLocal() as db:
         query = await Query.get_by_name(db, namespace, name)
         if not query or not query.is_active:
-            raise StepError(f"Query '{namespace}/{name}' not found or inactive")
+            raise StepError(
+                f"Query '{namespace}/{name}' not found or inactive", code=CONFIG_ERROR_CODE
+            )
 
         params = dict(step_input) if isinstance(step_input, dict) else {}
         params.setdefault("user_id", str(user_id))
@@ -306,7 +489,9 @@ async def _execute_agent_step(
     async with AsyncSessionLocal() as db:
         agent = await Agent.get_by_name(db, namespace, name)
         if not agent:
-            raise StepError(f"Agent '{namespace}/{name}' not found or inactive")
+            raise StepError(
+                f"Agent '{namespace}/{name}' not found or inactive", code=CONFIG_ERROR_CODE
+            )
 
         input_data = step_input if isinstance(step_input, dict) else {}
         chat = Chat(
@@ -475,6 +660,19 @@ async def _read_cursor(pipeline: Pipeline, user_id: str) -> Optional[str]:
         return row.cursor_value if row else None
 
 
+# A user's failure state with nothing failing (the cursor is not part of it).
+CLEARED_FAILURE_STATE: dict[str, Any] = {
+    "consecutive_failures": 0,
+    "permanent_failures": 0,
+    "last_error": None,
+    "failure_kind": None,
+    "failure_source": None,
+    "retry_after": None,
+    "failing_since": None,
+    "disabled_at": None,
+}
+
+
 async def _finalize_success(
     pipeline: Pipeline, user_id: str, new_cursor: Optional[str]
 ) -> None:
@@ -494,8 +692,13 @@ async def _finalize_success(
                 db.add(row)
             if new_cursor is not None:
                 row.cursor_value = new_cursor
-            row.consecutive_failures = 0
-            row.last_error = None
+            if row.consecutive_failures:
+                logger.info(
+                    f"Pipeline {pipeline.namespace}/{pipeline.name}: user {user_id} "
+                    f"recovered after {row.consecutive_failures} failed run(s) in a row"
+                )
+            for field, value in CLEARED_FAILURE_STATE.items():
+                setattr(row, field, value)
         else:
             values: dict[str, Any] = {"consecutive_failures": 0, "error_message": None}
             if new_cursor is not None:
@@ -504,8 +707,16 @@ async def _finalize_success(
         await db.commit()
 
 
-async def _finalize_failure(pipeline: Pipeline, user_id: str, error: str) -> None:
-    """Hold the cursor, bump failure counters, apply auto-disable/skip policy."""
+async def _finalize_failure(
+    pipeline: Pipeline, user_id: str, error: str, error_code: Optional[str] = None,
+    failure_source: Optional[str] = None,
+) -> None:
+    """Hold the cursor, bump failure counters, apply auto-disable/skip policy.
+
+    perUser (see "perUser failure policy"): an auth/config failure counts
+    toward the threshold and disables the user on reaching it; a transient
+    one sets the backoff instead.
+    """
     async with AsyncSessionLocal() as db:
         if pipeline.per_user:
             row = (
@@ -519,8 +730,47 @@ async def _finalize_failure(pipeline: Pipeline, user_id: str, error: str) -> Non
             if row is None:
                 row = PipelineCursor(pipeline_id=pipeline.id, user_id=user_id)
                 db.add(row)
+            now = _now()
+            kind = classify_failure(error, error_code)
             row.consecutive_failures = (row.consecutive_failures or 0) + 1
             row.last_error = error[:2000]
+            row.failure_kind = kind
+            row.failure_source = (
+                (failure_source or FAILURE_SOURCE_PIPELINE) if kind == FAILURE_CONFIG else None
+            )
+            row.failing_since = row.failing_since or now
+            label = f"{pipeline.namespace}/{pipeline.name}"
+            if kind == FAILURE_TRANSIENT:
+                transient = row.consecutive_failures - (row.permanent_failures or 0)
+                delay = transient_backoff_delay(transient)
+                row.retry_after = now + delay
+                logger.warning(
+                    f"Pipeline {label}: user {user_id} backing off after a transient "
+                    f"failure ({transient} in a row: {error[:300]}); next scheduled run "
+                    f"after {row.retry_after.isoformat(timespec='seconds')} "
+                    f"(in {int(delay.total_seconds() // 60)} min)"
+                )
+            else:
+                row.retry_after = None
+                before = row.permanent_failures or 0
+                row.permanent_failures = before + 1
+                threshold = (pipeline.per_user or {}).get("disableAfterFailures")
+                if not threshold or row.permanent_failures < threshold:
+                    row.disabled_at = None  # a date left from a lower threshold
+                elif row.disabled_at is None or before < threshold:
+                    row.disabled_at = now
+                    cause = (
+                        "the service refused the credential; runs resume when the user "
+                        "reconnects or updates their secret"
+                        if kind == FAILURE_AUTH else
+                        "the pipeline or connector setup is wrong; runs resume when it is "
+                        "changed, the user re-credentials, or an admin resets the user"
+                    )
+                    logger.warning(
+                        f"Pipeline {label}: user {user_id} disabled after "
+                        f"{row.permanent_failures} {kind} failure(s): {cause} "
+                        f"(last error: {error[:300]})"
+                    )
         else:
             db_pipeline = (
                 await db.execute(select(Pipeline).where(Pipeline.id == pipeline.id))
@@ -578,10 +828,53 @@ async def reset_user_failure_state(
         await db.execute(
             update(PipelineCursor)
             .where(PipelineCursor.pipeline_id.in_(ids), PipelineCursor.user_id == user_id)
-            .values(consecutive_failures=0, last_error=None)
+            .values(**CLEARED_FAILURE_STATE)
         )
     except Exception:
         logger.exception("Failed to reset pipeline failure state on re-credential")
+
+
+async def reset_pipeline_user_state(db, pipeline: Pipeline, user_id: str) -> bool:
+    """Clear one user's failure state on a perUser pipeline (an admin's or the
+    user's own "try again now"). The cursor is kept. False: no state to clear."""
+    result = await db.execute(
+        update(PipelineCursor)
+        .where(PipelineCursor.pipeline_id == pipeline.id, PipelineCursor.user_id == user_id)
+        .values(**CLEARED_FAILURE_STATE)
+    )
+    return bool(result.rowcount)
+
+
+async def reset_config_failures(db, pipeline_id: Any, source: Optional[str] = None) -> None:
+    """Clear the users whose last failure was a setup error, when the setup
+    changes: the change may be the fix. Their next run says. Without a
+    `source` (the pipeline changed) every one; with one (a schedule or
+    database trigger changed), only those its own input stopped."""
+    query = update(PipelineCursor).where(
+        PipelineCursor.pipeline_id == pipeline_id,
+        PipelineCursor.failure_kind == FAILURE_CONFIG,
+    )
+    if source is not None:
+        query = query.where(PipelineCursor.failure_source == source)
+    await db.execute(query.values(**CLEARED_FAILURE_STATE))
+
+
+async def reset_config_failures_of(
+    db, namespace: Optional[str], name: Optional[str], source: str
+) -> None:
+    """reset_config_failures for the pipeline named ns/name, when there is one,
+    limited to `source`: the schedule or database trigger that feeds it
+    changed what it is given (its input, when it failed the inputSchema, was
+    a setup error of its own)."""
+    if not namespace or not name:
+        return
+    pipeline_id = (
+        await db.execute(
+            select(Pipeline.id).where(Pipeline.namespace == namespace, Pipeline.name == name)
+        )
+    ).scalar_one_or_none()
+    if pipeline_id is not None:
+        await reset_config_failures(db, pipeline_id, source)
 
 
 # ---------------------------------------------------------------------------
@@ -711,6 +1004,8 @@ async def run_pipeline(
     step_summaries: list[dict[str, Any]] = []
     status = "failed"
     error: Optional[str] = None
+    error_code: Optional[str] = None
+    failure_source: Optional[str] = None  # a config failure's cause, when it isn't the pipeline
     output: Any = None
     new_cursor: Optional[str] = None
 
@@ -720,7 +1015,15 @@ async def run_pipeline(
             try:
                 jsonschema.validate(instance=run_input or {}, schema=pipeline.input_schema)
             except jsonschema.ValidationError as e:
-                raise StepError(f"Run input validation failed: {e.message}")
+                if trigger_type in _SETUP_INPUT_TRIGGERS:
+                    failure_source = setup_input_source(trigger_type, trigger_id)
+                raise StepError(
+                    f"Run input validation failed: {e.message}",
+                    code=(
+                        CONFIG_ERROR_CODE if trigger_type in _SETUP_INPUT_TRIGGERS
+                        else INPUT_INVALID_CODE
+                    ),
+                )
 
         cursor_step_name = None
         cursor_path = None
@@ -742,7 +1045,9 @@ async def run_pipeline(
                     # Pre-resolve message.$ so the executor sees the final string.
                     step = {**step, "message": pm.evaluate_expression(step["message.$"], context)}
             except Exception as e:
-                raise StepError(f"Step '{name}': input mapping failed: {e}")
+                raise StepError(
+                    f"Step '{name}': input mapping failed: {e}", code=CONFIG_ERROR_CODE
+                )
 
             # Cursor injection
             cursor_cfg = step.get("cursor")
@@ -793,13 +1098,15 @@ async def run_pipeline(
                             per_user=bool(pipeline.per_user),
                         )
                     else:  # unreachable post-validation
-                        raise StepError(f"Unknown step type '{step_type}'")
+                        raise StepError(
+                            f"Unknown step type '{step_type}'", code=CONFIG_ERROR_CODE
+                        )
                     last_err = None
                     break
                 except StepError as e:
                     last_err = e
                     if e.code in _NOT_RETRIED:
-                        break  # retrying can't help until the budget or the connection does
+                        break  # retrying can't help until the budget / credential / setup does
                     if attempt < max_attempts - 1:
                         delay = _backoff_delay(attempt, backoff)
                         logger.warning(
@@ -839,6 +1146,7 @@ async def run_pipeline(
 
     except StepError as e:
         error = str(e)
+        error_code = e.code
         logger.error(f"Pipeline {label} run {run_id} failed: {error}")
     except asyncio.CancelledError:
         # Sync caller's wait_for timed out (or the job was cancelled).
@@ -865,6 +1173,7 @@ async def run_pipeline(
         pipeline, user_id, run_id, status, error, output, step_summaries,
         new_cursor=new_cursor if status == "succeeded" else None,
         t0=t0, use_lock=use_lock, lock_key=lock_key, redis=redis,
+        error_code=error_code, failure_source=failure_source,
     )
 
     return {
@@ -891,6 +1200,8 @@ async def _persist_outcome(
     use_lock: bool,
     lock_key: str,
     redis,
+    error_code: Optional[str] = None,
+    failure_source: Optional[str] = None,
 ) -> int:
     """Finalize the run record, commit/hold cursor state, release the lock, and
     re-enqueue one coalesced fire if any arrived while we ran."""
@@ -898,8 +1209,8 @@ async def _persist_outcome(
     try:
         if status == "succeeded":
             await _finalize_success(pipeline, user_id, new_cursor)
-        else:
-            await _finalize_failure(pipeline, user_id, error or status)
+        elif error_code != INPUT_INVALID_CODE:
+            await _finalize_failure(pipeline, user_id, error or status, error_code, failure_source)
 
         async with AsyncSessionLocal() as db:
             await db.execute(
@@ -947,8 +1258,42 @@ async def _persist_outcome(
 # ---------------------------------------------------------------------------
 
 
-async def enumerate_connected_users(db, pipeline: Pipeline) -> list[str]:
-    """Users connected to the perUser source connector, minus skip-listed ones.
+async def _sync_disabled_dates(
+    pipeline: Pipeline, rows: list[PipelineCursor], disabled: list[PipelineCursor], now: datetime
+) -> None:
+    """Keep `disabled_at` in step with the current threshold: a user the
+    threshold stops without a failure having recorded it (the threshold was
+    lowered) is stopped from now; a user it no longer stops (raised) has no
+    stop date. Written through its own session, so the caller's stays read-only."""
+    stopped = {r.id for r in disabled}
+    start = [r.id for r in disabled if r.disabled_at is None]
+    clear = [r.id for r in rows if r.id not in stopped and r.disabled_at is not None]
+    if not start and not clear:
+        return
+    async with AsyncSessionLocal() as db:
+        if start:
+            await db.execute(
+                update(PipelineCursor).where(PipelineCursor.id.in_(start)).values(disabled_at=now)
+            )
+        if clear:
+            await db.execute(
+                update(PipelineCursor).where(PipelineCursor.id.in_(clear)).values(disabled_at=None)
+            )
+        await db.commit()
+    for r in disabled:
+        if r.disabled_at is None:
+            r.disabled_at = now
+    logger.info(
+        f"Pipeline {pipeline.namespace}/{pipeline.name}: stop date set for {len(start)} "
+        f"user(s), cleared for {len(clear)} (disableAfterFailures changed)"
+    )
+
+
+async def enumerate_connected_users(
+    db, pipeline: Pipeline, *, honor_backoff: bool = True
+) -> list[str]:
+    """Users connected to the perUser source connector, minus skip-listed ones
+    (disabled users; with `honor_backoff`, users backing off).
 
     Enumeration depends on the connector's auth type:
     - oauth2_authorization_code → users with a connector_oauth_tokens row;
@@ -989,22 +1334,48 @@ async def enumerate_connected_users(db, pipeline: Pipeline) -> list[str]:
     else:
         return []
 
-    # Skip users past the per-user failure threshold (until they re-credential).
-    threshold = per_user.get("disableAfterFailures")
-    if threshold and user_ids:
-        rows = await db.execute(
-            select(PipelineCursor.user_id).where(
-                PipelineCursor.pipeline_id == pipeline.id,
-                PipelineCursor.consecutive_failures >= threshold,
+    # Skip users who are disabled (auth/config failures reached the
+    # threshold) and, for scheduled fires, users backing off after transient
+    # failures. A fire carrying an event (webhook, manual) still runs for a
+    # backing-off user, so the event isn't lost.
+    if user_ids:
+        threshold = per_user.get("disableAfterFailures")
+        rows = (
+            await db.execute(
+                select(PipelineCursor).where(
+                    PipelineCursor.pipeline_id == pipeline.id,
+                    PipelineCursor.consecutive_failures > 0,
+                )
             )
-        )
-        skipped = {str(r[0]) for r in rows.all()}
-        if skipped:
+        ).scalars().all()
+        now = _now()
+        connected = set(user_ids)
+        rows = [r for r in rows if str(r.user_id) in connected]
+        disabled = [r for r in rows if user_failure_state(r, threshold, now) == USER_STATE_DISABLED]
+        waiting = [
+            r for r in rows
+            if honor_backoff and user_failure_state(r, threshold, now) == USER_STATE_BACKING_OFF
+        ]
+        if disabled or waiting:
+            parts = []
+            if disabled:
+                parts.append(
+                    f"{len(disabled)} disabled after auth/setup failures (until they "
+                    "re-credential or are reset)"
+                )
+            if waiting:
+                soonest = min(r.retry_after for r in waiting)
+                parts.append(
+                    f"{len(waiting)} backing off after transient failures (soonest due "
+                    f"{soonest.isoformat(timespec='seconds')})"
+                )
             logger.info(
-                f"Pipeline {pipeline.namespace}/{pipeline.name}: skipping "
-                f"{len(skipped & set(user_ids))} user(s) past failure threshold"
+                f"Pipeline {pipeline.namespace}/{pipeline.name}: skipping user(s): "
+                + ", ".join(parts)
             )
+            skipped = {str(r.user_id) for r in disabled + waiting}
             user_ids = [u for u in user_ids if u not in skipped]
+        await _sync_disabled_dates(pipeline, rows, disabled, now)
 
     return user_ids
 
@@ -1037,7 +1408,11 @@ async def fire_pipeline(
             return []
 
         if pipeline.per_user:
-            user_ids = await enumerate_connected_users(db, pipeline)
+            # Only a scheduled poll waits out a user's backoff: its next fire
+            # picks up from the cursor. Other triggers carry an event.
+            user_ids = await enumerate_connected_users(
+                db, pipeline, honor_backoff=trigger_type == TriggerType.SCHEDULE.value
+            )
         else:
             user_ids = [str(pipeline.user_id)]
 

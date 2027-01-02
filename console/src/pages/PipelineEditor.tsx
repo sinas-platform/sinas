@@ -12,7 +12,7 @@ import { JSONSchemaEditor } from '../components/JSONSchemaEditor';
 import { PipelineStepsEditor } from '../components/pipeline-steps/PipelineStepsEditor';
 import type { Step } from '../components/pipeline-steps/model';
 import { exampleInput, inputSchemaFields } from '../components/pipeline-steps/model';
-import type { PipelineRun, PipelineRunOutcome } from '../types';
+import type { PipelineRun, PipelineRunOutcome, PipelineUserState } from '../types';
 
 const codeEditorStyle = {
   fontSize: 13,
@@ -36,6 +36,63 @@ function statusIcon(status: string) {
     default:
       return <Clock className="w-4 h-4 text-gray-500" />;
   }
+}
+
+function userStateText(u: PipelineUserState): string {
+  const runs = `${u.consecutive_failures} failed run${u.consecutive_failures === 1 ? '' : 's'} in a row`;
+  const since = (iso?: string | null) => (iso ? new Date(iso).toLocaleString() : '');
+  switch (u.state) {
+    case 'disabled': {
+      const stopped = u.disabled_at ? `Stopped since ${since(u.disabled_at)}` : 'Stopped';
+      return u.error_class === 'config'
+        ? `${stopped}: the pipeline or connector setup is wrong. Runs resume when the pipeline is changed, or after Try again now.`
+        : `${stopped}: the service refused this user's credentials. Runs resume when they reconnect or update their secret.`;
+    }
+    case 'backing_off':
+      return `Can't reach the service (${runs}, since ${since(u.failing_since)}). The next scheduled run is at ${since(u.retry_after)}.`;
+    default: {
+      const counting = u.permanent_failures && u.disable_after_failures
+        ? ` ${u.permanent_failures} of ${u.disable_after_failures} credential or setup failures before it stops.`
+        : '';
+      return `${runs}.${counting}`;
+    }
+  }
+}
+
+function UserStateRow({
+  user, onReset, resetting,
+}: {
+  user: PipelineUserState; onReset: (userId: string) => void; resetting: boolean;
+}) {
+  const icon =
+    user.state === 'disabled' ? <XCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
+    : user.state === 'backing_off' ? <Clock className="w-4 h-4 text-yellow-400 flex-shrink-0" />
+    : <AlertCircle className="w-4 h-4 text-gray-400 flex-shrink-0" />;
+  return (
+    <div className="border border-line-soft rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 sm:gap-3">
+      <div className="flex items-start gap-3 min-w-0">
+        <div className="pt-0.5">{icon}</div>
+        <div className="min-w-0 space-y-0.5">
+          <p className="text-sm text-gray-300 truncate">{user.user_email || user.user_id}</p>
+          <p className="text-xs text-gray-400">{userStateText(user)}</p>
+          {user.last_error && (
+            <p className="text-xs text-red-400 truncate" title={user.last_error}>{user.last_error}</p>
+          )}
+        </div>
+      </div>
+      {user.state !== 'failing' && (
+        <button
+          type="button"
+          onClick={() => onReset(user.user_id)}
+          disabled={resetting}
+          className="btn btn-secondary btn-sm text-xs flex-shrink-0 self-start ml-7 sm:ml-0"
+          title="Clear the failures so the next run includes this user"
+        >
+          Try again now
+        </button>
+      )}
+    </div>
+  );
 }
 
 function RunRow({ run, onReplay }: { run: PipelineRun; onReplay: (runId: string) => void }) {
@@ -296,6 +353,25 @@ export function PipelineEditor() {
     },
   });
 
+  const {
+    data: userStates, error: userStatesError, refetch: refetchUserStates, isFetching: userStatesFetching,
+  } = useQuery({
+    queryKey: ['pipelineUserStates', namespace, name],
+    queryFn: () => apiClient.listPipelineUserStates(namespace, name, true),
+    enabled: !isNew && !!pipeline?.per_user,
+    retry: false,
+    refetchInterval: 60000,
+  });
+
+  const resetUserMutation = useMutation({
+    mutationFn: (userId: string) => apiClient.resetPipelineUserState(namespace, name, userId),
+    onSuccess: () => {
+      showSuccess('The next run includes this user again');
+      queryClient.invalidateQueries({ queryKey: ['pipelineUserStates', namespace, name] });
+    },
+    onError: (err) => showError(getApiErrorMessage(err, 'Reset failed')),
+  });
+
   const replayMutation = useMutation({
     mutationFn: (runId: string) => apiClient.replayPipelineRun(runId),
     onSuccess: () => {
@@ -526,7 +602,7 @@ export function PipelineEditor() {
                 />
               </div>
               <div>
-                <label className="block text-sm text-gray-400 mb-1">Skip user after N failures</label>
+                <label className="block text-sm text-gray-400 mb-1">Stop a user after N credential or setup failures</label>
                 <input
                   type="number"
                   min={1}
@@ -535,6 +611,10 @@ export function PipelineEditor() {
                   onChange={(e) => setFormData({ ...formData, per_user_disable_after: e.target.value })}
                   className="input w-full"
                 />
+                <p className="text-xs text-gray-500 mt-1">
+                  Network errors, timeouts and rate limits never stop a user: their scheduled runs wait 1, 2,
+                  4… minutes (at most an hour) and resume on the first success.
+                </p>
               </div>
             </div>
           )}
@@ -660,6 +740,40 @@ export function PipelineEditor() {
                   {JSON.stringify(runResult.output, null, 2)}
                 </pre>
               )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {!isNew && pipeline?.per_user && (!!userStates?.length || !!userStatesError) && (
+        <div className="space-y-2">
+          <h3 className="text-sm font-medium text-gray-300">Users needing attention</h3>
+          {userStatesError ? (
+            // A failed request must not look like "everyone is fine".
+            <div className="border border-line-soft rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3">
+              <p className="text-xs text-red-400 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                Couldn't load which users are failing: {getApiErrorMessage(userStatesError, 'request failed')}
+              </p>
+              <button
+                type="button"
+                onClick={() => refetchUserStates()}
+                disabled={userStatesFetching}
+                className="btn btn-secondary btn-sm text-xs flex-shrink-0 self-start sm:self-auto"
+              >
+                Retry
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {userStates!.map((u) => (
+                <UserStateRow
+                  key={u.user_id}
+                  user={u}
+                  onReset={(id) => resetUserMutation.mutate(id)}
+                  resetting={resetUserMutation.isPending}
+                />
+              ))}
             </div>
           )}
         </div>

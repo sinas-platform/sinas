@@ -99,6 +99,7 @@ import type {
   PipelineUpdate,
   PipelineRun,
   PipelineRunOutcome,
+  PipelineUserState,
   WorkbenchFile,
   WorkbenchFileContent,
   InstalledPackage,
@@ -1324,6 +1325,16 @@ class APIClient {
 
   async listPipelineRuns(namespace: string, name: string, limit: number = 50): Promise<PipelineRun[]> {
     const response = await this.runtimeClient.get(`/pipelines/${namespace}/${name}/runs`, { params: { limit } });
+    return response.data;
+  }
+
+  async listPipelineUserStates(namespace: string, name: string, failing: boolean = true): Promise<PipelineUserState[]> {
+    const response = await this.runtimeClient.get(`/pipelines/${namespace}/${name}/users`, { params: { failing } });
+    return response.data;
+  }
+
+  async resetPipelineUserState(namespace: string, name: string, userId: string): Promise<PipelineUserState> {
+    const response = await this.runtimeClient.post(`/pipelines/${namespace}/${name}/users/${userId}/reset`);
     return response.data;
   }
 
