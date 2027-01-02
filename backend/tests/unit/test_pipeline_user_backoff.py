@@ -456,6 +456,78 @@ async def test_a_schedules_bad_input_counts_as_config(runner_db, setup, api, clo
     assert not await _fanned_out(db, setup)
 
 
+async def _stopped_by_schedule_input(db, setup):
+    """The user, stopped by a schedule whose input fails the inputSchema."""
+    pipeline = await _pipeline(db, setup)
+    pipeline.input_schema = {
+        "type": "object", "properties": {"since": {"type": "string"}}, "required": ["since"],
+    }
+    await db.flush()
+    for _ in range(THRESHOLD):
+        await _run(setup)
+    assert _state(await _cursor(db, setup)) == pr.USER_STATE_DISABLED
+    return pipeline
+
+
+async def test_fixing_the_schedules_input_lets_the_user_run_again(
+    runner_db, setup, api, clock, client
+):
+    """The schedule, not the pipeline, was wrong: correcting its inputData
+    clears the users it stopped (Greptile); a change that leaves what the
+    pipeline is given alone (its time) doesn't."""
+    db = runner_db
+    api.outcome = "ok"
+    pipeline = await _stopped_by_schedule_input(db, setup)
+    headers, name = auth_headers(setup["admin"]), f"poll-{uuid.uuid4().hex[:8]}"
+    resp = await client.post("/api/v1/schedules", json={
+        "name": name, "schedule_type": "pipeline", "target_namespace": pipeline.namespace,
+        "target_name": pipeline.name, "cron_expression": "*/5 * * * *", "input_data": {},
+    }, headers=headers)
+    assert resp.status_code == 201, resp.text
+
+    resp = await client.patch(
+        f"/api/v1/schedules/{name}", json={"cron_expression": "*/10 * * * *"}, headers=headers
+    )
+    assert resp.status_code == 200, resp.text
+    assert _state(await _cursor(db, setup)) == pr.USER_STATE_DISABLED
+
+    resp = await client.patch(
+        f"/api/v1/schedules/{name}", json={"input_data": {"since": "2027-01-01"}}, headers=headers
+    )
+    assert resp.status_code == 200, resp.text
+    row = await _cursor(db, setup)
+    assert _state(row) == pr.USER_STATE_OK and row.failure_kind is None
+    assert await _fanned_out(db, setup)
+
+
+async def test_changing_a_database_trigger_lets_the_user_run_again(runner_db, setup, api, clock):
+    """A database trigger's change set is setup input too: changing the
+    trigger clears the users its input stopped; switching it off or on alone
+    doesn't."""
+    from app.models.database_trigger import DatabaseTrigger
+    from app.schemas.spec.database_trigger import DatabaseTriggerSpec
+    from app.services.resources.base import ApplyContext
+    from app.services.resources.database_triggers import DatabaseTriggerApplier
+
+    db = runner_db
+    api.outcome = "ok"
+    pipeline = await _stopped_by_schedule_input(db, setup)
+    spec = DatabaseTriggerSpec(
+        name="orders", connection_name="reporting", table_name="orders", poll_column="id",
+        target_type="pipeline", target_namespace=pipeline.namespace, target_name=pipeline.name,
+    )
+    row = DatabaseTrigger(database_connection_id=uuid.uuid4())
+    ctx = ApplyContext.__new__(ApplyContext)
+    ctx.db = db
+    applier = DatabaseTriggerApplier()
+
+    await applier.write_row(row, spec.model_copy(update={"is_active": False}), ctx, current=spec)
+    assert _state(await _cursor(db, setup)) == pr.USER_STATE_DISABLED
+
+    await applier.write_row(row, spec.model_copy(update={"table_name": "orders_v2"}), ctx, current=spec)
+    assert _state(await _cursor(db, setup)) == pr.USER_STATE_OK
+
+
 async def test_a_shared_schedule_with_bad_input_is_deactivated(runner_db, admin_user, clock):
     """A shared (not perUser) pipeline whose schedule input fails the
     inputSchema counts each failure and is deactivated at

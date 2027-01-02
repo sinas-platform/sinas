@@ -80,7 +80,9 @@ pipeline or the user's credential, so it leaves the failure counts alone
 (`disableAfterFailures`, backoff). Input the setup supplies (a schedule's
 `inputData`, a database trigger's change set) is part of the setup: a mismatch
 there is a `config_error` and counts, so a broken schedule still reaches
-`disableAfterFailures`. The schema is also the tool's parameter
+`disableAfterFailures`. Changing the schedule's `inputData` or target, or the
+database trigger, lets the users it stopped run again, as changing the
+pipeline does. The schema is also the tool's parameter
 schema when the pipeline is exposed as a tool.
 
 ```yaml

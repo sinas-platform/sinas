@@ -843,6 +843,21 @@ async def reset_config_failures(db, pipeline_id: Any) -> None:
     )
 
 
+async def reset_config_failures_of(db, namespace: Optional[str], name: Optional[str]) -> None:
+    """reset_config_failures for the pipeline named ns/name, when there is one:
+    a schedule or database trigger that feeds it changed what it is given
+    (that input, when it failed the inputSchema, was a setup error)."""
+    if not namespace or not name:
+        return
+    pipeline_id = (
+        await db.execute(
+            select(Pipeline.id).where(Pipeline.namespace == namespace, Pipeline.name == name)
+        )
+    ).scalar_one_or_none()
+    if pipeline_id is not None:
+        await reset_config_failures(db, pipeline_id)
+
+
 # ---------------------------------------------------------------------------
 # The runner
 # ---------------------------------------------------------------------------
