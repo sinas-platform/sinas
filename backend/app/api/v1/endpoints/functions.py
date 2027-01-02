@@ -181,6 +181,22 @@ async def update_function(
         for field, value in function_data.model_dump(exclude_unset=True).items()
         if value is not None
     }
+    # Shared-pool code is admin-approved, and it may receive the run user's
+    # connector token (perUser pipelines): the approval covers the code as it
+    # is. Changing the code of a function that stays in the pool is approving
+    # the new code, so it needs the same permission as enabling the pool.
+    stays_shared = patch.get("shared_pool", function.shared_pool)
+    if stays_shared and "code" in patch and patch["code"] != function.code:
+        shared_pool_permission = "sinas.functions.shared_pool:all"
+        if not check_permission(permissions, shared_pool_permission):
+            set_permission_used(request, shared_pool_permission, has_perm=False)
+            raise HTTPException(
+                status_code=403,
+                detail="Not authorized to change the code of a shared-pool function (admin "
+                "only). Turn sharedPool off to edit it, then have an admin re-approve it.",
+            )
+        set_permission_used(request, shared_pool_permission)
+
     await rest.write(_applier, ctx, rest.patch_spec(_applier, function, patch), existing=function)
     await rest.commit(db, ctx)
     await db.refresh(function)

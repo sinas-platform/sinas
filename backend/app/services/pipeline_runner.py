@@ -86,6 +86,12 @@ def _pending_key(pipeline: Pipeline, user_id: str) -> str:
     return f"{PENDING_PREFIX}{pipeline.id}"
 
 
+# Step errors a retry can't fix: the budget is spent, or the run user has no
+# working token for the connector (not connected, or the refresh failed). Each
+# retry would repeat the same failed lookup and wait for nothing.
+_NOT_RETRIED = frozenset({"budget_exceeded", "connector_auth"})
+
+
 def _backoff_delay(attempt: int, strategy: str) -> float:
     if strategy == "exponential":
         return min(2**attempt * 0.5, 30.0)
@@ -136,7 +142,7 @@ async def _execute_connector_step(
                 user_id=user_id,
             )
         except ConnectorAuthError as e:
-            raise StepError(str(e))
+            raise StepError(str(e), code="connector_auth")
         except ValueError as e:
             raise StepError(str(e))
 
@@ -177,7 +183,74 @@ async def _execute_function_step(
     except TimeoutError as e:
         raise StepError(f"Function {namespace}/{name} timed out: {e}")
     except Exception as e:
-        raise StepError(f"Function {namespace}/{name} failed: {e}")
+        raise StepError(
+            f"Function {namespace}/{name} failed: {e}",
+            code=getattr(e, "code", None) or "function_error",
+        )
+
+
+class ConnectorTokenUnavailableError(Exception):
+    """A perUser function step needs the run user's OAuth token for the
+    pipeline's connector, and the user has none that works. The message names
+    the connector only; it never carries a token or a provider response."""
+
+    code = "connector_auth"
+
+
+async def function_connector_token(
+    db, *, run_id: str, user_id: str
+) -> Optional[dict[str, Any]]:
+    """The `connector_token` a perUser pipeline's function step receives in its
+    context: the run user's access token for the pipeline's own
+    perUser.connector, fetched (and refreshed if expired) right before the
+    function runs.
+
+        {"connector": "<ns>/<name>", "access_token": "...", "expires_at": "<iso>" | None}
+
+    Returns None, and the function gets no token, unless the run `run_id` is
+    still running, belongs to `user_id`, and its pipeline is perUser over an
+    active oauth2_authorization_code connector. Everything is read from the
+    run itself, so the queue job needs no field beyond its trigger id, and a
+    function only ever receives the token of the user it runs as.
+
+    Raises ConnectorTokenUnavailableError when the token applies but the user has
+    none that works (not connected, or expired and the refresh failed): the
+    step fails with `connector_auth`, like a connector step would, instead of
+    running a source function blind.
+    """
+    from app.services.connector_service import connector_service
+
+    run = (
+        await db.execute(select(PipelineRun).where(PipelineRun.run_id == str(run_id)))
+    ).scalar_one_or_none()
+    if run is None or str(run.user_id) != str(user_id) or run.status != "running":
+        return None
+    pipeline = (
+        await db.execute(select(Pipeline).where(Pipeline.id == run.pipeline_id))
+    ).scalar_one_or_none()
+    ref = ((pipeline.per_user or {}).get("connector") or "") if pipeline else ""
+    if "/" not in ref:
+        return None
+    namespace, name = _split_ref(ref)
+    connector = await Connector.get_by_name(db, namespace, name)
+    if not connector or not connector.is_active:
+        return None
+    if (connector.auth or {}).get("type") != "oauth2_authorization_code":
+        return None
+
+    got = await connector_service.get_user_access_token(db, connector, user_id)
+    if got is None:
+        raise ConnectorTokenUnavailableError(
+            f"The run's user has no usable OAuth token for connector {ref}: it is not "
+            "connected for their account, or its authorization expired and could not be "
+            "refreshed. Reconnect the connector and try again."
+        )
+    access_token, expires_at = got
+    return {
+        "connector": ref,
+        "access_token": access_token,
+        "expires_at": expires_at.isoformat() if expires_at else None,
+    }
 
 
 async def _execute_query_step(
@@ -725,8 +798,8 @@ async def run_pipeline(
                     break
                 except StepError as e:
                     last_err = e
-                    if e.code == "budget_exceeded":
-                        break  # retrying can't help until the budget does
+                    if e.code in _NOT_RETRIED:
+                        break  # retrying can't help until the budget or the connection does
                     if attempt < max_attempts - 1:
                         delay = _backoff_delay(attempt, backoff)
                         logger.warning(
