@@ -15,7 +15,7 @@ Functions are Python code that runs in isolated Docker containers. They can be u
 | `description` | Shown to the LLM when used as an agent tool |
 | `input_schema` | JSON Schema for input validation |
 | `output_schema` | JSON Schema for output validation |
-| `shared_pool` | Run in shared container instead of sandbox container (admin-only) |
+| `shared_pool` | Run in shared container instead of sandbox container (admin-only). The approval covers the code as it is: changing the code of a shared-pool function also needs `sinas.functions.shared_pool:all` (or turn `shared_pool` off first) |
 | `requires_approval` | Require user approval when called by an agent |
 | `timeout` | Per-function timeout in seconds (overrides global `FUNCTION_TIMEOUT`, default: null) |
 | `max_retries` | Retries of a failed run of the function's own code, 0-10 (default: 0 — never). See [Failures and retries](#failures-and-retries) |
@@ -39,6 +39,10 @@ def handler(input_data, context):
     #     "chat_id":        str,   # Chat ID (when triggered by an agent, empty otherwise)
     #     "secrets":        dict,  # Decrypted secrets (shared pool only): {"NAME": "value"}
     # }
+    #
+    # Only in a perUser pipeline's function step over an OAuth connector
+    # (shared pool only; see Pipelines → Per-user pipelines):
+    #     "connector_token": {"connector": str, "access_token": str, "expires_at": str | None}
 
     return {"result": "value"}  # Must match output_schema
 ```

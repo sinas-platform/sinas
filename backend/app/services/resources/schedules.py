@@ -26,6 +26,8 @@ class ScheduleApplier(ResourceApplier[ScheduleSpec]):
     config_section = "schedules"
     spec_model = ScheduleSpec
     model = ScheduledJob
+    # Operator state: left out of a config, an existing one keeps its switch.
+    keep_unless_declared = ("is_active",)
     # is_active too: switching a schedule on needs its target active (see
     # check_new_references), which an earlier, disabled save didn't check.
     reference_fields = ("schedule_type", "target_namespace", "target_name", "is_active")

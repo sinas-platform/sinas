@@ -1,0 +1,75 @@
+## Database proxy: Google Cloud SQL for PostgreSQL with IAM database
+## authentication, through the Cloud SQL Auth Proxy (v2) as a sidecar.
+## Use with your own values:
+##   helm upgrade --install sinas charts/sinas -f my-values.yaml \
+##     -f charts/sinas/examples/database-proxy-cloud-sql.yaml
+##
+## Before installing:
+##   1. The instance has the cloudsql.iam_authentication flag on.
+##   2. A Google service account (here sinas@my-project.iam.gserviceaccount.com)
+##      with roles/cloudsql.client and roles/cloudsql.instanceUser, added to
+##      the instance as an IAM database user (sinas@my-project.iam).
+##   3. Workload Identity on the cluster, and the Kubernetes service accounts
+##      allowed to act as that Google service account
+##      (roles/iam.workloadIdentityUser for
+##      serviceAccount:my-project.svc.id.goog[<namespace>/<ksa>]) — both of
+##      them: <release>-database and <release>-executor-manager (the latter
+##      exists while code execution or the System page's pod list is on).
+##   4. The sinas and sinas_data databases and their owner role (Kubernetes
+##      docs: "Database proxy" > "Database roles and ownership").
+##   5. With the default NetworkPolicy: the instance's private IP on port
+##      3307 (where the proxy connects), e.g.
+##        networkPolicy:
+##          egressCidrs:
+##            - cidr: 10.23.96.3/32
+##              ports: [3307]
+##      The proxy also reaches sqladmin.googleapis.com (443) and the GKE
+##      metadata server, which the default policy allows.
+
+postgres:
+  ## The IAM database user: the service account's email without
+  ## ".gserviceaccount.com".
+  user: sinas@my-project.iam
+  database: sinas
+  ## pgbouncer's own client password (see databaseProxy in values.yaml):
+  ## a random value, never checked by Cloud SQL. Or external.existingSecret.
+  # password: <random>
+
+databaseProxy:
+  enabled: true
+  ## Pin a release of gcr.io/cloud-sql-connectors/cloud-sql-proxy by digest.
+  image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:<version>@sha256:<digest>
+  port: 6432
+  args:
+    - "--auto-iam-authn"
+    - "--private-ip"
+    - "--address=127.0.0.1"
+    - "--port={{ .Values.databaseProxy.port }}"
+    - "--health-check"
+    - "--http-address=0.0.0.0"
+    - "--http-port=9090"
+    - "--structured-logs"
+    - "my-project:europe-west4:my-instance"
+  startupProbe:
+    httpGet:
+      path: /startup
+      port: 9090
+    periodSeconds: 1
+    failureThreshold: 60
+  livenessProbe:
+    httpGet:
+      path: /liveness
+      port: 9090
+    periodSeconds: 10
+    failureThreshold: 3
+  securityContext:
+    readOnlyRootFilesystem: true
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+  serviceAccount:
+    annotations:
+      iam.gke.io/gcp-service-account: sinas@my-project.iam.gserviceaccount.com

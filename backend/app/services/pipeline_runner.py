@@ -26,6 +26,7 @@ from sqlalchemy import select, update
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
 from app.core.redis import get_redis
+from app.core.secret_refs import secret_ref_name
 from app.models.connector import Connector
 from app.models.database_connection import DatabaseConnection
 from app.models.execution import TriggerType
@@ -93,6 +94,12 @@ def _pending_key(pipeline: Pipeline, user_id: str) -> str:
     if pipeline.per_user:
         return f"{PENDING_PREFIX}{pipeline.id}:{user_id}"
     return f"{PENDING_PREFIX}{pipeline.id}"
+
+
+# Step errors a retry can't fix: the budget is spent, or the run user has no
+# working token for the connector (not connected, or the refresh failed). Each
+# retry would repeat the same failed lookup and wait for nothing.
+_NOT_RETRIED = frozenset({"budget_exceeded", "connector_auth"})
 
 
 def _backoff_delay(attempt: int, strategy: str) -> float:
@@ -226,7 +233,74 @@ async def _execute_function_step(
             await _cancel_job()
         raise StepError(f"Function {namespace}/{name} timed out: {e}", code="timeout")
     except Exception as e:
-        raise StepError(f"Function {namespace}/{name} failed: {e}", code="function_error")
+        raise StepError(
+            f"Function {namespace}/{name} failed: {e}",
+            code=getattr(e, "code", None) or "function_error",
+        )
+
+
+class ConnectorTokenUnavailableError(Exception):
+    """A perUser function step needs the run user's OAuth token for the
+    pipeline's connector, and the user has none that works. The message names
+    the connector only; it never carries a token or a provider response."""
+
+    code = "connector_auth"
+
+
+async def function_connector_token(
+    db, *, run_id: str, user_id: str
+) -> Optional[dict[str, Any]]:
+    """The `connector_token` a perUser pipeline's function step receives in its
+    context: the run user's access token for the pipeline's own
+    perUser.connector, fetched (and refreshed if expired) right before the
+    function runs.
+
+        {"connector": "<ns>/<name>", "access_token": "...", "expires_at": "<iso>" | None}
+
+    Returns None, and the function gets no token, unless the run `run_id` is
+    still running, belongs to `user_id`, and its pipeline is perUser over an
+    active oauth2_authorization_code connector. Everything is read from the
+    run itself, so the queue job needs no field beyond its trigger id, and a
+    function only ever receives the token of the user it runs as.
+
+    Raises ConnectorTokenUnavailableError when the token applies but the user has
+    none that works (not connected, or expired and the refresh failed): the
+    step fails with `connector_auth`, like a connector step would, instead of
+    running a source function blind.
+    """
+    from app.services.connector_service import connector_service
+
+    run = (
+        await db.execute(select(PipelineRun).where(PipelineRun.run_id == str(run_id)))
+    ).scalar_one_or_none()
+    if run is None or str(run.user_id) != str(user_id) or run.status != "running":
+        return None
+    pipeline = (
+        await db.execute(select(Pipeline).where(Pipeline.id == run.pipeline_id))
+    ).scalar_one_or_none()
+    ref = ((pipeline.per_user or {}).get("connector") or "") if pipeline else ""
+    if "/" not in ref:
+        return None
+    namespace, name = _split_ref(ref)
+    connector = await Connector.get_by_name(db, namespace, name)
+    if not connector or not connector.is_active:
+        return None
+    if (connector.auth or {}).get("type") != "oauth2_authorization_code":
+        return None
+
+    got = await connector_service.get_user_access_token(db, connector, user_id)
+    if got is None:
+        raise ConnectorTokenUnavailableError(
+            f"The run's user has no usable OAuth token for connector {ref}: it is not "
+            "connected for their account, or its authorization expired and could not be "
+            "refreshed. Reconnect the connector and try again."
+        )
+    access_token, expires_at = got
+    return {
+        "connector": ref,
+        "access_token": access_token,
+        "expires_at": expires_at.isoformat() if expires_at else None,
+    }
 
 
 async def _execute_query_step(
@@ -390,8 +464,8 @@ async def _with_retries(
             return await call()
         except StepError as e:
             last_err = e
-            if e.code == "budget_exceeded":
-                break  # retrying can't help until the budget does
+            if e.code in _NOT_RETRIED:
+                break  # retrying can't help until the budget or the connection does
             if attempt < max_attempts - 1:
                 delay = _backoff_delay(attempt, backoff)
                 logger.warning(
@@ -774,7 +848,7 @@ async def reset_user_failure_state(
             refs.update(
                 f"{c.namespace}/{c.name}"
                 for c in connectors
-                if (c.auth or {}).get("secret") == secret_name
+                if secret_ref_name((c.auth or {}).get("secret")) == secret_name
             )
         if not refs:
             return
@@ -829,6 +903,23 @@ async def run_pipeline(
             raise ValueError(f"Pipeline {pipeline.namespace}/{pipeline.name} is inactive")
         db.expunge(pipeline)
 
+        # A run id that already has a record ran already: the run job came
+        # again (a re-fire's deterministic ids, a re-delivery). Report that
+        # run; don't take the lock or run it twice.
+        existing = (
+            await db.execute(select(PipelineRun).where(PipelineRun.run_id == run_id))
+        ).scalar_one_or_none() if run_id else None
+        if existing is not None:
+            logger.info(f"Pipeline run {run_id} already exists ({existing.status}); not running it again")
+            return {
+                "run_id": run_id,
+                "status": existing.status,
+                "output": existing.output,
+                "error": existing.error,
+                "steps": existing.steps or [],
+                "duration_ms": existing.duration_ms or 0,
+            }
+
     label = f"{pipeline.namespace}/{pipeline.name}"
     # Queued runs arrive with a pre-allocated id (the one their enqueue
     # response promised); sync runs mint their own.
@@ -862,23 +953,33 @@ async def run_pipeline(
 
     started = _now()
     t0 = time.monotonic()
-    cursor_before = await _read_cursor(pipeline, user_id)
+    try:
+        cursor_before = await _read_cursor(pipeline, user_id)
 
-    # Create the run record up front (it doubles as the dead-letter record).
-    async with AsyncSessionLocal() as db:
-        db.add(PipelineRun(
-            pipeline_id=pipeline.id,
-            run_id=run_id,
-            user_id=user_id,
-            trigger_type=TriggerType(trigger_type),
-            trigger_id=trigger_id,
-            status="running",
-            input=run_input,
-            steps=[],
-            cursor_before=cursor_before,
-            started_at=started,
-        ))
-        await db.commit()
+        # Create the run record up front (it doubles as the dead-letter record).
+        async with AsyncSessionLocal() as db:
+            db.add(PipelineRun(
+                pipeline_id=pipeline.id,
+                run_id=run_id,
+                user_id=user_id,
+                trigger_type=TriggerType(trigger_type),
+                trigger_id=trigger_id,
+                status="running",
+                input=run_input,
+                steps=[],
+                cursor_before=cursor_before,
+                started_at=started,
+            ))
+            await db.commit()
+    except BaseException:
+        # Not started (e.g. a duplicate run_id that raced the check above):
+        # don't leave a single-concurrency pipeline locked until the TTL.
+        if use_lock:
+            try:
+                await redis.eval(_RELEASE_LUA, 1, lock_key, run_id)
+            except Exception:
+                logger.warning(f"Pipeline {label}: could not release the lock of run {run_id}", exc_info=True)
+        raise
 
     context: dict[str, Any] = {
         "input": run_input or {},
@@ -1186,7 +1287,7 @@ async def enumerate_connected_users(db, pipeline: Pipeline) -> list[str]:
         )
         user_ids = [str(r[0]) for r in rows.all()]
     elif auth_type in ("bearer", "basic", "api_key", "oauth2_client_credentials"):
-        secret_name = (connector.auth or {}).get("secret")
+        secret_name = secret_ref_name((connector.auth or {}).get("secret"))
         if not secret_name:
             return []
         rows = await db.execute(
@@ -1225,12 +1326,17 @@ async def fire_pipeline(
     *,
     trigger_type: str,
     trigger_id: Optional[str],
+    fire_id: Optional[str] = None,
 ) -> list[str]:
     """Expand a trigger firing into queued run(s). Returns enqueued run job ids.
 
     Shared pipelines → one run as the pipeline owner. perUser pipelines → one
     run per connected user, each executing as that user (the run job mints the
     user's JWT worker-side, so tokens never sit in Redis job payloads).
+
+    `fire_id` (the fire job's id): each run's ids derive from it and the
+    user, so firing again with the same id (the fire job re-run after Redis
+    was full mid fan-out) enqueues only the runs that are missing.
     """
     from app.services.queue_service import queue_service
 
@@ -1253,6 +1359,7 @@ async def fire_pipeline(
                 trigger_type=trigger_type,
                 trigger_id=trigger_id,
                 user_id=uid,
+                dedup_key=f"{fire_id}:{uid}" if fire_id else None,
             )
             job_ids.append(job_id)
 

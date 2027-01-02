@@ -46,8 +46,12 @@ class ConfigApplyService:
         cause: Optional[str] = None,
         package_name: Optional[str] = None,
         pending_overlays: Optional[dict[str, Any]] = None,
+        allow_value_from_env: bool = False,
     ):
         self.db = db
+        # The startup apply only (scheduler): a secret's valueFromEnv is
+        # read from this process's environment. Off, it is refused.
+        self.allow_value_from_env = allow_value_from_env
         # Package installs: overlays this write must not layer (overlay key ->
         # None), as the package's overlay check decided: dormant, broken or
         # suspended ones.
@@ -496,6 +500,7 @@ class ConfigApplyService:
             package_name=self.package_name,
             adaptable=self._adaptable,
             pending_overlays=self.pending_overlays,
+            allow_value_from_env=self.allow_value_from_env,
         )
 
     async def _apply_kind(self, applier, items: list, dry_run: bool) -> None:
@@ -519,6 +524,7 @@ class ConfigApplyService:
                             "adapt package resources)"
                         )
                     self._adaptable[(applier.kind, key)] = adaptable
+                declared = applier.declared_from_config(declared, ctx)
                 spec = applier.spec_model.model_validate(declared)
                 keep = {
                     field for field in applier.keep_unless_declared

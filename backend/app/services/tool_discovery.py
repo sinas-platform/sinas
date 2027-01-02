@@ -154,7 +154,9 @@ def strip_tool_metadata(
 
     clean_tools = []
     for tool in tools:
-        clean_tool = tool.copy()
+        # Some tools (the artifact tools) carry it beside "function", not in it:
+        # OpenAI ignores the extra key, Mistral refuses the whole request (422).
+        clean_tool = {k: v for k, v in tool.items() if k != "_metadata"}
         if "function" in clean_tool and "_metadata" in clean_tool["function"]:
             clean_tool = {
                 **clean_tool,

@@ -25,7 +25,11 @@ from app.models.database_connection import DatabaseConnection
 from app.models.schedule import ScheduledJob
 from app.models.user import Role, User, UserRole
 from app.scheduler.jobs.cleanup_expired_chats import cleanup_expired_chats
+from app.scheduler.jobs.cleanup_expired_provider_credentials import (
+    cleanup_expired_provider_credentials,
+)
 from app.scheduler.jobs.poll_provider_batches import poll_provider_batches
+from app.schemas.config import ConfigApplyResponse
 from app.services.config_apply import ConfigApplyService
 from app.services.config_parser import ConfigParser
 from app.services.container_pool import container_pool
@@ -47,6 +51,17 @@ async def _maintain_tool_result_partitions() -> None:
             logger.info(f"Dropped {dropped} expired tool_call_results partition(s)")
 
 
+def _saved_password(ciphertext: str | None) -> str | None:
+    """A saved connection password, or None when it can't be read back
+    (a rotated ENCRYPTION_KEY): then it is saved again."""
+    if not ciphertext:
+        return None
+    try:
+        return encryption_service.decrypt(ciphertext)
+    except Exception:
+        return None
+
+
 async def _initialize_builtin_database() -> None:
     """Ensure the sinas_data database and its Database Connection record exist."""
     if not settings.builtin_database_enabled:
@@ -64,10 +79,12 @@ async def _initialize_builtin_database() -> None:
     try:
         conn = await asyncpg.connect(
             host=direct_host,
-            port=int(settings.database_port),
+            port=settings.direct_port,
             user=settings.database_user,
             password=settings.database_password,
             database=settings.database_name,
+            # DATABASE_DIRECT_SSLMODE / _SSLROOTCERT; None = asyncpg default.
+            ssl=settings.database_direct_asyncpg_ssl(),
         )
         try:
             exists = await conn.fetchval(
@@ -90,18 +107,29 @@ async def _initialize_builtin_database() -> None:
         existing = result.scalar_one_or_none()
 
         if existing:
-            # Ensure host points at postgres directly (not pgbouncer)
-            if existing.host != direct_host:
-                existing.host = direct_host
+            # Keep it on the deployment's own login and direct address (not
+            # pgbouncer): moving to a database proxy changes the port, and
+            # often the user and password too (an IAM login).
+            changed = []
+            if (existing.host, existing.port) != (direct_host, settings.direct_port):
+                existing.host, existing.port = direct_host, settings.direct_port
+                changed.append(f"address {direct_host}:{settings.direct_port}")
+            if existing.username != settings.database_user:
+                existing.username = settings.database_user
+                changed.append("user")
+            if _saved_password(existing.password) != settings.database_password:
+                existing.password = encryption_service.encrypt(settings.database_password)
+                changed.append("password")
+            if changed:
                 await db.commit()
-                print(f"✅ Updated built-in database connection host to {direct_host}")
+                print(f"✅ Updated built-in database connection ({', '.join(changed)})")
             return
 
         connection = DatabaseConnection(
             name="built-in",
             connection_type="postgresql",
             host=direct_host,
-            port=int(settings.database_port),
+            port=settings.direct_port,
             database="sinas_data",
             username=settings.database_user,
             password=encryption_service.encrypt(settings.database_password),
@@ -165,105 +193,147 @@ async def _listen_for_job_changes(stop_event: asyncio.Event) -> None:
         await pubsub.aclose()
 
 
-async def run(stop_event: asyncio.Event) -> None:
+async def apply_startup_config(db, config_file: str) -> ConfigApplyResponse:
+    """The startup apply of CONFIG_FILE (AUTO_APPLY_CONFIG). Raises on any
+    failure, so a broken config stops the boot.
+
+    The one apply that may read a secret's `valueFromEnv` from this
+    process's environment (app/core/secret_env.py): every request-driven
+    apply refuses it.
+    """
+    # Look up superadmin user to own config-created resources
+    admin_role_result = await db.execute(select(Role).where(Role.name == "Admins"))
+    admin_role = admin_role_result.scalar_one_or_none()
+    owner_user_id = None
+
+    if admin_role:
+        admin_member_result = await db.execute(
+            select(UserRole)
+            .where(UserRole.role_id == admin_role.id)
+            # Deterministic: the owner of what the boot apply
+            # creates must not change from one boot to the next.
+            .order_by(UserRole.added_at, UserRole.id)
+            .limit(1)
+        )
+        admin_member = admin_member_result.scalar_one_or_none()
+        if admin_member:
+            owner_user_id = str(admin_member.user_id)
+
+    if not owner_user_id:
+        # Fallback: use any user
+        any_user_result = await db.execute(select(User).limit(1))
+        any_user = any_user_result.scalar_one_or_none()
+        if any_user:
+            owner_user_id = str(any_user.id)
+
+    if not owner_user_id:
+        raise RuntimeError(
+            "No users found in database — cannot apply config. Set SUPERADMIN_EMAIL "
+            "(Helm: superadminEmail) so the first boot has an admin to own what the "
+            "config creates; the backend creates that user at its startup"
+        )
+
+    with open(config_file) as f:
+        config_yaml = f.read()
+
+    config, validation = await ConfigParser.parse_and_validate(
+        config_yaml, db=db, strict=False, allow_value_from_env=True
+    )
+
+    # `is_valid`, not `valid`: the wrong name raised AttributeError
+    # here, so AUTO_APPLY_CONFIG=true crashed on every boot.
+    if not validation.is_valid:
+        logger.error("❌ Config validation failed:")
+        for error in validation.errors:
+            logger.error(f"  - {error.path}: {error.message}")
+        raise RuntimeError("Config validation failed")
+
+    if validation.warnings:
+        logger.warning("⚠️  Config validation warnings:")
+        # warnings are plain strings (errors are the objects with
+        # .path/.message) — treating them as objects also crashed.
+        for warning in validation.warnings:
+            logger.warning(f"  - {warning}")
+
+    apply_service = ConfigApplyService(
+        db, config.metadata.name, owner_user_id=owner_user_id, allow_value_from_env=True
+    )
+    result = await apply_service.apply_config(config, dry_run=False)
+
+    if not result.success:
+        logger.error("❌ Config application failed:")
+        for error in result.errors:
+            logger.error(f"  - {error}")
+        raise RuntimeError("Config application failed")
+
+    logger.info("✅ Config applied successfully!")
+    if result.summary.created:
+        logger.info(f"  Created: {dict(result.summary.created)}")
+    if result.summary.updated:
+        logger.info(f"  Updated: {dict(result.summary.updated)}")
+    if result.summary.unchanged:
+        logger.info(f"  Unchanged: {dict(result.summary.unchanged)}")
+    if result.summary.skipped:
+        logger.warning(f"  Skipped (owned elsewhere): {dict(result.summary.skipped)}")
+    return result
+
+
+async def apply_configured_startup_config() -> None:
+    """Apply CONFIG_FILE when AUTO_APPLY_CONFIG is on. Raises on any failure.
+
+    The scheduler runs it at the start of run(). The all-in-one profile runs
+    it in the API's startup instead, before the embedded scheduler task
+    exists: a failure there is fatal to the process, as it is to the
+    scheduler container in the full profile, instead of being logged by the
+    task supervisor while the API keeps serving without its config.
+    """
+    if not (settings.config_file and settings.auto_apply_config):
+        return
+    logger.info(f"🔧 AUTO_APPLY_CONFIG enabled, applying config from {settings.config_file}...")
+    async with AsyncSessionLocal() as db:
+        try:
+            await apply_startup_config(db, settings.config_file)
+        except FileNotFoundError:
+            logger.error(f"❌ Config file not found: {settings.config_file}")
+            raise
+        except Exception as e:
+            logger.error(f"❌ Failed to apply config: {e}", exc_info=True)
+            raise
+
+
+async def prepare_startup() -> None:
+    """The built-in database, then the startup config apply. In that order:
+    a config may reference the built-in connection, which on a fresh install
+    exists only once _initialize_builtin_database has created it."""
+    await _initialize_builtin_database()
+    await apply_configured_startup_config()
+
+
+async def run(stop_event: asyncio.Event, *, prepared: bool = False) -> None:
     """Scheduler service body: startup, run until stop_event, graceful stop.
 
     Factored out of main() so the all-in-one profile can run it as a task
     inside the API process. Owns everything except signal handling and the
     shared Redis client's lifecycle (the caller closes that).
+
+    prepared=True skips prepare_startup() (built-in database and startup
+    config apply), for a caller that already ran it itself.
     """
     # --- Redis ---
     redis = await get_redis()
     await redis.ping()
     print("✅ Redis connection established")
+    from app.services.queue_service import startup_redis_checks
 
-    # --- Declarative config apply ---
-    if settings.config_file and settings.auto_apply_config:
-        logger.info(f"🔧 AUTO_APPLY_CONFIG enabled, applying config from {settings.config_file}...")
-        async with AsyncSessionLocal() as db:
-            try:
-                # Look up superadmin user to own config-created resources
-                admin_role_result = await db.execute(
-                    select(Role).where(Role.name == "Admins")
-                )
-                admin_role = admin_role_result.scalar_one_or_none()
-                owner_user_id = None
+    await startup_redis_checks(redis, "scheduler")
 
-                if admin_role:
-                    admin_member_result = await db.execute(
-                        select(UserRole)
-                        .where(UserRole.role_id == admin_role.id)
-                        # Deterministic: the owner of what the boot apply
-                        # creates must not change from one boot to the next.
-                        .order_by(UserRole.added_at, UserRole.id)
-                        .limit(1)
-                    )
-                    admin_member = admin_member_result.scalar_one_or_none()
-                    if admin_member:
-                        owner_user_id = str(admin_member.user_id)
+    from app.core.runtime_checks import log_runtime_problems
 
-                if not owner_user_id:
-                    # Fallback: use any user
-                    any_user_result = await db.execute(select(User).limit(1))
-                    any_user = any_user_result.scalar_one_or_none()
-                    if any_user:
-                        owner_user_id = str(any_user.id)
+    log_runtime_problems("scheduler")
 
-                if not owner_user_id:
-                    raise RuntimeError("No users found in database — cannot apply config")
-
-                with open(settings.config_file) as f:
-                    config_yaml = f.read()
-
-                config, validation = await ConfigParser.parse_and_validate(
-                    config_yaml, db=db, strict=False
-                )
-
-                # `is_valid`, not `valid`: the wrong name raised AttributeError
-                # here, so AUTO_APPLY_CONFIG=true crashed on every boot.
-                if not validation.is_valid:
-                    logger.error("❌ Config validation failed:")
-                    for error in validation.errors:
-                        logger.error(f"  - {error.path}: {error.message}")
-                    raise RuntimeError("Config validation failed")
-
-                if validation.warnings:
-                    logger.warning("⚠️  Config validation warnings:")
-                    # warnings are plain strings (errors are the objects with
-                    # .path/.message) — treating them as objects also crashed.
-                    for warning in validation.warnings:
-                        logger.warning(f"  - {warning}")
-
-                apply_service = ConfigApplyService(
-                    db, config.metadata.name, owner_user_id=owner_user_id
-                )
-                result = await apply_service.apply_config(config, dry_run=False)
-
-                if not result.success:
-                    logger.error("❌ Config application failed:")
-                    for error in result.errors:
-                        logger.error(f"  - {error}")
-                    raise RuntimeError("Config application failed")
-
-                logger.info("✅ Config applied successfully!")
-                if result.summary.created:
-                    logger.info(f"  Created: {dict(result.summary.created)}")
-                if result.summary.updated:
-                    logger.info(f"  Updated: {dict(result.summary.updated)}")
-                if result.summary.unchanged:
-                    logger.info(f"  Unchanged: {dict(result.summary.unchanged)}")
-                if result.summary.skipped:
-                    logger.warning(f"  Skipped (owned elsewhere): {dict(result.summary.skipped)}")
-
-            except FileNotFoundError:
-                logger.error(f"❌ Config file not found: {settings.config_file}")
-                raise
-            except Exception as e:
-                logger.error(f"❌ Failed to apply config: {e}", exc_info=True)
-                raise
-
-    # --- Built-in database (sinas_data) ---
-    await _initialize_builtin_database()
+    # --- Built-in database (sinas_data), then the declarative config apply ---
+    if not prepared:
+        await prepare_startup()
 
     # --- Sandbox containers ---
     # Skipped entirely when code execution is off: no warm pool, no baked image
@@ -316,6 +386,16 @@ async def run(stop_event: asyncio.Event) -> None:
         replace_existing=True,
     )
     logger.info("Registered system job: cleanup_expired_chats (every 1h)")
+
+    scheduler.scheduler.add_job(
+        func=cleanup_expired_provider_credentials,
+        trigger="interval",
+        minutes=15,
+        id="system:cleanup_expired_provider_credentials",
+        name="Delete expired run provider credentials",
+        replace_existing=True,
+    )
+    logger.info("Registered system job: cleanup_expired_provider_credentials (every 15m)")
 
     scheduler.scheduler.add_job(
         func=poll_provider_batches,
@@ -403,6 +483,11 @@ async def run(stop_event: asyncio.Event) -> None:
     listener_task = asyncio.create_task(_listen_for_job_changes(stop_event))
 
     print("🚀 Scheduler service running")
+    # Kubernetes readiness/liveness (no-op unless the standalone process
+    # started a heartbeat: app/core/heartbeat.py).
+    from app.core import heartbeat
+
+    heartbeat.mark_ready()
     await stop_event.wait()
 
     # --- Graceful shutdown ---
@@ -431,9 +516,13 @@ async def main() -> None:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop_event.set)
+    from app.core import heartbeat
+
+    heartbeat.start()
     try:
         await run(stop_event)
     finally:
+        await heartbeat.stop()
         await close_redis()
         flush_telemetry()
 

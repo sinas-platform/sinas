@@ -102,6 +102,22 @@ class TestConfigApply:
             "https://other", False, True, False,
         )
 
+    async def test_a_provider_made_by_hand_is_adopted(self, client, db: AsyncSession, admin_user):
+        """Made in the console first (managed_by NULL): a config declaring the
+        same name takes it over instead of skipping it, its key included."""
+        name, h = _name(), auth_headers(admin_user)
+        body = {"name": name, "provider_type": "openai", "api_key": "sk-by-hand-1"}
+        assert (await client.post("/api/v1/llm-providers", json=body, headers=h)).status_code == 201
+        assert (await _row(db, name)).managed_by is None
+        result = await _apply(db, admin_user, llmProviders=[_yaml(name, apiKey="sk-config-2")])
+        assert result.success and result.summary.updated.get("llmProviders") == 1, result.summary
+        assert not result.summary.skipped and not result.warnings, result.warnings
+        row = await _row(db, name)
+        assert (row.managed_by, row.config_name, row.default_model) == ("config", "cfg", "m-large")
+        assert encryption_service.decrypt(row.api_key) == "sk-config-2"
+        again = await _apply(db, admin_user, llmProviders=[_yaml(name, apiKey="sk-config-2")])
+        assert again.summary.unchanged.get("llmProviders") == 1, again.summary
+
     async def test_an_agent_on_a_provider_from_the_same_config(self, db: AsyncSession, admin_user):
         name = _name()
         agent = {"namespace": "bots", "name": f"a{uuid.uuid4().hex[:6]}", "llmProviderName": name}

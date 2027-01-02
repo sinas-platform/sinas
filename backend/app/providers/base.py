@@ -1,7 +1,46 @@
 """Base LLM provider interface."""
+import copy
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from typing import Any, Optional
+
+# Keyword arguments of an SDK call that are not fields of the request body.
+SDK_CALL_OPTIONS = frozenset({"extra_headers", "extra_query", "extra_body", "timeout"})
+
+
+def for_sdk_call(params: dict[str, Any], accepted: frozenset[str]) -> dict[str, Any]:
+    """`params` as keyword arguments for an SDK `create` that takes
+    `accepted`: every other field (one from `extra_params` the SDK doesn't
+    model yet, `top_k` say) moves into `extra_body`, which the SDK sends in
+    the body as is. Passed as a keyword, such a field would be a TypeError."""
+    unknown = [k for k in params if k not in accepted and k not in SDK_CALL_OPTIONS]
+    if not unknown:
+        return params
+    out = {k: v for k, v in params.items() if k not in unknown}
+    out["extra_body"] = {**{k: params[k] for k in unknown}, **(params.get("extra_body") or {})}
+    return out
+
+
+def request_body(params: dict[str, Any]) -> dict[str, Any]:
+    """`params` as a request body sent as data (a batch item, a plain HTTP
+    call): `extra_body` merged in, the SDK call options left out."""
+    body = {k: v for k, v in params.items() if k not in SDK_CALL_OPTIONS}
+    extra = params.get("extra_body")
+    if isinstance(extra, dict):
+        body.update(extra)
+    return body
+
+
+def fill_missing(target: dict[str, Any], defaults: dict[str, Any]) -> None:
+    """Put each field of `defaults` into `target` where `target` has none,
+    in place. A field that is an object in both is filled the same way,
+    field by field: a default `output_config.effort` still goes in when the
+    request already has its own `output_config.format`."""
+    for key, value in defaults.items():
+        if key not in target:
+            target[key] = value
+        elif isinstance(target[key], dict) and isinstance(value, dict):
+            fill_missing(target[key], value)
 
 
 def reasoning_text(delta: Any) -> Optional[str]:
@@ -48,6 +87,66 @@ class BaseLLMProvider(ABC):
         # The provider's own budget refusal rules (`config.budget_errors`,
         # app/providers/errors.py), for the SDK client's no-retry hook.
         self.budget_rules: list[dict[str, Any]] = []
+        # The run's own credential for this provider, when the chat (or the
+        # request) has one (app/providers/run_credentials.py). Sent by
+        # reference: see `_run_credential_headers`.
+        self.run_credential: Optional[Any] = None
+        # How much the model thinks, set per agent through provider_overrides
+        # (factory.AGENT_OVERRIDABLE). None: the model's own default. Each
+        # provider sends it as its API's own control (`_apply_effort`).
+        self.effort: Optional[str] = None
+        # The provider's `config.extra_params`: request fields merged into
+        # every call, under what Sinas and the caller send (`_with_defaults`).
+        self.extra_params: dict[str, Any] = {}
+
+    def _apply_effort(self, params: dict[str, Any]) -> None:
+        """Put `self.effort` into a request, as this API's own control.
+
+        OpenAI-style APIs (OpenAI, Azure, Gemini's OpenAI endpoint, Mistral)
+        take `reasoning_effort`; Anthropic and Ollama override this. The
+        level goes as set: one the API or model doesn't accept is refused by
+        the API, as loudly as any other invalid request, never dropped here.
+        """
+        if self.effort:
+            params["reasoning_effort"] = self.effort
+
+    def _default_fields(self) -> dict[str, Any]:
+        """The provider's `extra_params` as request fields: a copy (a request
+        never changes the provider's settings), with an `extra_body` in it
+        (the SDKs' spelling) unwrapped into fields like the rest, so that its
+        fields go under what Sinas and the agent set too, never over."""
+        fields = copy.deepcopy(self.extra_params)
+        body = fields.pop("extra_body", None)
+        if isinstance(body, dict):
+            fill_missing(fields, body)
+        return fields
+
+    def _with_defaults(self, params: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+        """`params` (what Sinas builds) with the provider's `extra_params`
+        under it (`fill_missing`), the agent's effort over both, and the
+        caller's kwargs over everything."""
+        fill_missing(params, self._default_fields())
+        self._apply_effort(params)
+        params.update(kwargs)
+        return params
+
+    def _run_credential_headers(self) -> dict[str, str]:
+        """The run credential's reference (a private header the client's hook
+        takes off) and a placeholder in each header it goes in, which the
+        hook replaces with the value (`clients._apply_run_credential`)."""
+        if self.run_credential is None:
+            return {}
+        from .clients import RUN_CREDENTIAL_HEADER
+
+        return {**self.run_credential.placeholders(), RUN_CREDENTIAL_HEADER: self.run_credential.ref}
+
+    def scrub(self, text: str) -> str:
+        """`text` (an error body, a log line) without the run credential."""
+        if self.run_credential is None or not text:
+            return text
+        from .errors import scrub
+
+        return scrub(text, self.run_credential.secrets())
 
     def _context_headers(self) -> dict[str, str]:
         """The headers that carry the current trace context, when enabled."""
@@ -72,16 +171,19 @@ class BaseLLMProvider(ABC):
     def _request_headers(self) -> dict[str, str]:
         """Every header Sinas adds to a request sent over plain HTTP (not
         through an SDK client, but through a client guarded the same way):
-        the trace context, when enabled and marked for the guard, and the
-        identity headers."""
+        the trace context, when enabled and marked for the guard, the
+        identity headers and the run credential (by reference)."""
         from .attribution import merge_headers
 
-        return merge_headers(self._sdk_context_headers(), self.identity_headers)
+        return merge_headers(
+            self._sdk_context_headers(), self.identity_headers, self._run_credential_headers()
+        )
 
     def _sdk_request_headers(self) -> dict[str, str]:
         """`_request_headers` for a call through an SDK client: the trace
-        context marked for the client's guard, and the budget rules for its
-        no-retry hook (private headers the hooks take off again)."""
+        context marked for the client's guard, the budget rules for its
+        no-retry hook (private headers the hooks take off again), the
+        identity headers, and the run credential by reference."""
         from .attribution import merge_headers
 
         private: dict[str, str] = {}
@@ -91,7 +193,9 @@ class BaseLLMProvider(ABC):
             from .clients import BUDGET_RULES_HEADER
 
             private[BUDGET_RULES_HEADER] = json.dumps(self.budget_rules, separators=(",", ":"))
-        return merge_headers(self._sdk_context_headers(), private, self.identity_headers)
+        return merge_headers(
+            self._sdk_context_headers(), private, self.identity_headers, self._run_credential_headers()
+        )
 
     def _add_context_headers(self, call_kwargs: dict[str, Any]) -> None:
         """Add Sinas's headers (`_sdk_request_headers`) to an SDK call's

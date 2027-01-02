@@ -8,6 +8,7 @@ import type { LLMProvider, LLMProviderCreate, LLMProviderUpdate, ModelPricing, R
 import { ErrorDisplay } from '../components/ErrorDisplay';
 import { RatecardSources } from '../components/Ratecard';
 import { ProviderHeaders } from '../components/ProviderHeaders';
+import { ProviderRunCredential } from '../components/ProviderRunCredential';
 import { headerProblem } from '../lib/attribution';
 
 function plural(n: number, one: string, many: string): string {
@@ -368,6 +369,8 @@ export function LLMProviders() {
   // The header rows' first problem, reported by ProviderHeaders.
   const [createHeaderProblem, setCreateHeaderProblem] = useState<string | null>(null);
   const [editHeaderProblem, setEditHeaderProblem] = useState<string | null>(null);
+  const [createRunCredentialProblem, setCreateRunCredentialProblem] = useState<string | null>(null);
+  const [editRunCredentialProblem, setEditRunCredentialProblem] = useState<string | null>(null);
   const [createPricing, setCreatePricing] = useState<PricingDraft>(pricingDraft());
   const [editPricing, setEditPricing] = useState<PricingDraft>(pricingDraft());
   const [editError, setEditError] = useState('');
@@ -446,6 +449,10 @@ export function LLMProviders() {
       setCreateError(`Headers: ${createHeaders}`);
       return;
     }
+    if (createRunCredentialProblem) {
+      setCreateError(`Per-run credential: ${createRunCredentialProblem}`);
+      return;
+    }
     let pricing;
     try {
       pricing = parsePricingDraft(createPricing);
@@ -463,6 +470,10 @@ export function LLMProviders() {
       const editHeaders = editHeaderProblem ?? headerProblem(editFormData.config);
       if (editHeaders) {
         setEditError(`Headers: ${editHeaders}`);
+        return;
+      }
+      if (editRunCredentialProblem) {
+        setEditError(`Per-run credential: ${editRunCredentialProblem}`);
         return;
       }
       let pricing;
@@ -754,7 +765,9 @@ export function LLMProviders() {
                   API Endpoint to your azure_endpoint and add{' '}
                   <code>{'{"api_version": "2024-10-21"}'}</code>. For reasoning
                   deployments (gpt-5/o-series) also add{' '}
-                  <code>{'"drop_params": ["temperature"]'}</code>.
+                  <code>{'"drop_params": ["temperature"]'}</code>. On any type,{' '}
+                  <code>{'"extra_params": {"reasoning_effort": "low"}'}</code> adds
+                  request fields to every call.
                 </p>
               </div>
 
@@ -763,6 +776,18 @@ export function LLMProviders() {
                 config={createFormData.config}
                 disabled={!isJsonObject(createConfigText)}
                 onProblemChange={setCreateHeaderProblem}
+                onChange={(config) => {
+                  setCreateFormData({ ...createFormData, config });
+                  setCreateConfigText(JSON.stringify(config, null, 2));
+                }}
+              />
+
+              <ProviderRunCredential
+                idPrefix="create"
+                config={createFormData.config}
+                providerType={createFormData.provider_type}
+                disabled={!isJsonObject(createConfigText)}
+                onProblemChange={setCreateRunCredentialProblem}
                 onChange={(config) => {
                   setCreateFormData({ ...createFormData, config });
                   setCreateConfigText(JSON.stringify(config, null, 2));
@@ -960,6 +985,18 @@ export function LLMProviders() {
                 config={editFormData.config}
                 disabled={!isJsonObject(editConfigText)}
                 onProblemChange={setEditHeaderProblem}
+                onChange={(config) => {
+                  setEditFormData({ ...editFormData, config });
+                  setEditConfigText(JSON.stringify(config, null, 2));
+                }}
+              />
+
+              <ProviderRunCredential
+                idPrefix="edit"
+                config={editFormData.config}
+                providerType={editFormData.provider_type || ''}
+                disabled={!isJsonObject(editConfigText)}
+                onProblemChange={setEditRunCredentialProblem}
                 onChange={(config) => {
                   setEditFormData({ ...editFormData, config });
                   setEditConfigText(JSON.stringify(config, null, 2));

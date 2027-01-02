@@ -217,3 +217,36 @@ async def test_chat_stream_hides_the_text_unless_asked(client, admin_user, monke
     assert any(e.get("thinking") == "" for e in hidden)
     shown = await events({"content": "hi", "include_thinking": True})
     assert any(e.get("thinking") == "secret plan" for e in shown)
+
+
+async def test_mistral_complete_keeps_only_the_text_of_a_reasoning_answer():
+    """The non-streamed call (triage, tools) got the chunk list as its content."""
+    provider = MistralProvider(api_key="k")
+    message = SimpleNamespace(
+        content=[{"type": "thinking", "thinking": [{"type": "text", "text": "Hmm"}]},
+                 {"type": "text", "text": "{\"answer\": 1}"}],
+        tool_calls=None,
+    )
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None)
+
+    class Completions:
+        async def create(self, **_):
+            return response
+
+    provider.client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    result = await provider.complete(messages=[{"role": "user", "content": "hi"}], model="m")
+    assert result["content"] == '{"answer": 1}'
+    assert isinstance(result["content"], str)
+
+
+async def test_mistral_complete_with_a_plain_string_is_unchanged():
+    provider = MistralProvider(api_key="k")
+    message = SimpleNamespace(content="Plain", tool_calls=None)
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], usage=None)
+
+    class Completions:
+        async def create(self, **_):
+            return response
+
+    provider.client = SimpleNamespace(chat=SimpleNamespace(completions=Completions()))
+    assert (await provider.complete(messages=[], model="m"))["content"] == "Plain"

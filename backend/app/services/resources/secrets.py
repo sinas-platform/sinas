@@ -9,12 +9,15 @@ secret variables fill in, and what connectors and pipelines resolve.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from typing import Any, Optional
 
 from sqlalchemy import select
 
 from app.core.encryption import encryption_service
+from app.core.secret_env import ValueFromEnvError, resolve_value_from_env
+from app.core.secret_refs import SECRET_NAME_PATTERN
 from app.models.secret import Secret
 from app.schemas.spec.secret import SecretSpec
 from app.services.resources.base import (
@@ -49,6 +52,26 @@ class SecretApplier(ResourceApplier[SecretSpec]):
 
     def config_key(self, item: Any) -> str:
         return item.name
+
+    def declared_from_config(self, declared: dict[str, Any], ctx: ApplyContext) -> dict[str, Any]:
+        """`valueFromEnv` becomes the value, read from this process's
+        environment: on the startup apply only. From here on it is a value
+        like any other (redacted in changes and history, never exported),
+        so an unchanged variable leaves the secret unchanged."""
+        env_name = declared.get("valueFromEnv")
+        if env_name is None:
+            return declared
+        if not ctx.allow_value_from_env:
+            raise ApplierError(
+                f"Secret '{declared.get('name')}': valueFromEnv is only read by the startup "
+                "apply (CONFIG_FILE with AUTO_APPLY_CONFIG)."
+            )
+        rest = {k: v for k, v in declared.items() if k != "valueFromEnv"}
+        try:
+            value = resolve_value_from_env(f"Secret '{declared.get('name')}'", env_name)
+        except ValueFromEnvError as e:
+            raise ApplierError(str(e)) from None
+        return {**rest, "value": value}
 
     async def find(self, ctx: ApplyContext, key: str) -> Secret | None:
         # Shared only: a private secret of the same name is another user's.
@@ -95,6 +118,24 @@ class SecretApplier(ResourceApplier[SecretSpec]):
         ):
             return "write"
         return ownership_decision(row.managed_by, ctx, row.config_name)
+
+    async def check_new_references(
+        self, spec: SecretSpec, ctx: ApplyContext, current: Optional[SecretSpec]
+    ) -> None:
+        # New secrets get the REST name rule, so a `{{ NAME }}` reference can
+        # always name them. On create only: rows config created before the
+        # rule keep working, and can still be updated. Restoring a deleted
+        # one from history recreates that row, under its old name.
+        if (
+            current is None
+            and ctx.restore_resource_id is None
+            and not re.match(SECRET_NAME_PATTERN, spec.name)
+        ):
+            raise ApplierError(
+                f"Secret name '{spec.name}' is not allowed: use letters, digits and _, "
+                "not starting with a digit (e.g. GITHUB_TOKEN)."
+            )
+        await super().check_new_references(spec, ctx, current)
 
     async def check_references(self, spec: SecretSpec, ctx: ApplyContext) -> None:
         # Runs on create (no reference fields to change on update). A package

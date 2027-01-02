@@ -2,9 +2,24 @@
 from collections.abc import AsyncIterator
 from typing import Any, Optional
 
-from .base import BaseLLMProvider, reasoning_text
+from .base import BaseLLMProvider, for_sdk_call, reasoning_text
 from .clients import secret_id, shared_client
-from .openai_provider import openai_client
+from .openai_provider import CHAT_CREATE_PARAMS, openai_client
+
+# The caller kwargs a Mistral request passes on.
+_PASSTHROUGH = ("top_p", "random_seed", "safe_prompt", "response_format")
+
+# Models that refused a temperature (Mistral's error 3051: "temperature is
+# controlled by reasoning_effort for this model"): asked again without one,
+# and from then on sent without one, in this process.
+_NO_TEMPERATURE: set[str] = set()
+
+
+def _refuses_temperature(error: Exception) -> bool:
+    body = getattr(error, "body", None)
+    code = body.get("code") if isinstance(body, dict) else None
+    return getattr(error, "status_code", None) == 400 and (
+        str(code) == "3051" or "controlled by reasoning_effort" in str(error))
 
 
 def _split_content(content: Any) -> tuple[Optional[str], Optional[str]]:
@@ -52,6 +67,21 @@ class MistralProvider(BaseLLMProvider):
             lambda: openai_client(api_key=api_key, base_url=base_url),
         )
 
+    async def _create(self, params: dict[str, Any]):
+        """The chat completions call. A model whose temperature is set by its
+        reasoning effort refuses any temperature but 1.0: the agent's
+        temperature is then left out (the model's own setting applies)."""
+        if params.get("model") in _NO_TEMPERATURE:
+            params.pop("temperature", None)
+        try:
+            return await self.client.chat.completions.create(**for_sdk_call(params, CHAT_CREATE_PARAMS))
+        except Exception as e:
+            if "temperature" not in params or not _refuses_temperature(e):
+                raise
+            _NO_TEMPERATURE.add(params["model"])
+            params.pop("temperature")
+            return await self.client.chat.completions.create(**for_sdk_call(params, CHAT_CREATE_PARAMS))
+
     async def complete(
         self,
         messages: list[dict[str, Any]],
@@ -75,18 +105,21 @@ class MistralProvider(BaseLLMProvider):
             params["tools"] = tools
             params["tool_choice"] = kwargs.get("tool_choice", "auto")
 
-        # Add any additional kwargs (Mistral-specific params)
-        for key in ["top_p", "random_seed", "safe_prompt", "response_format"]:
-            if key in kwargs:
-                params[key] = kwargs[key]
+        # The provider's extra_params, the agent's effort (reasoning_effort),
+        # then the caller's kwargs, each over the one before.
+        self._with_defaults(params, {k: kwargs[k] for k in _PASSTHROUGH if k in kwargs})
 
         self._add_context_headers(params)
-        response = await self.client.chat.completions.create(**params)
+        response = await self._create(params)
 
         message = response.choices[0].message
+        # A reasoning model's answer is a list of chunks, its thinking among
+        # them: only the text is the message's content (a list there failed
+        # to store, so every non-streamed run of such a model errored).
+        text, _thinking = _split_content(message.content)
 
         result = {
-            "content": message.content or "",
+            "content": text or "",
             "tool_calls": None,
             "usage": self.extract_usage(response),
             "finish_reason": response.choices[0].finish_reason,
@@ -121,13 +154,12 @@ class MistralProvider(BaseLLMProvider):
             params["tools"] = tools
             params["tool_choice"] = kwargs.get("tool_choice", "auto")
 
-        # Add any additional kwargs
-        for key in ["top_p", "random_seed", "safe_prompt", "response_format"]:
-            if key in kwargs:
-                params[key] = kwargs[key]
+        # The provider's extra_params, the agent's effort (reasoning_effort),
+        # then the caller's kwargs, each over the one before.
+        self._with_defaults(params, {k: kwargs[k] for k in _PASSTHROUGH if k in kwargs})
 
         self._add_context_headers(params)
-        stream = await self.client.chat.completions.create(**params)
+        stream = await self._create(params)
 
         # Collect tool calls across chunks
         tool_calls_buffer = {}
