@@ -438,3 +438,44 @@ async def test_an_unknown_run_or_inactive_connector_yields_no_token(db, world):
     assert await pr.function_connector_token(
         db, run_id=run.run_id, user_id=str(world.a.id)
     ) is None
+
+
+# A missing or unrefreshable token is not something a retry fixes: a step with
+# retry.maxAttempts > 1 fails on the first connector_auth, with no second
+# execution, no second refresh and no backoff wait.
+
+async def test_a_retried_function_step_fails_once_on_connector_auth(db, world, token_endpoint):
+    world.pipeline.steps = [{**world.pipeline.steps[0], "retry": {"maxAttempts": 3, "backoff": "linear"}}]
+    await db.flush()
+    token_endpoint.state["fail"] = True
+    run = await _run(db, world.pipeline, world.b)
+
+    assert run["status"] == "failed"
+    assert run["steps"][0]["errorCode"] == "connector_auth"
+    assert len(token_endpoint.calls) == 1  # one refresh, not three
+    executions = (await db.execute(
+        select(Execution).where(Execution.function_name == world.fn.name)
+    )).scalars().all()  # fmt: skip
+    assert len(executions) == 1
+
+
+async def test_a_retried_connector_step_fails_once_on_connector_auth(db, world, monkeypatch):
+    from app.services.connector_service import ConnectorAuthError
+
+    calls = []
+
+    async def refuse(**kwargs):
+        calls.append(kwargs["operation_name"])
+        raise ConnectorAuthError("no usable token for this connector")
+
+    monkeypatch.setattr(connector_service, "execute_operation", refuse)
+    world.pipeline.steps = [{
+        "name": "read", "type": "connector", "connector": f"tok/{world.connector.name}",
+        "operation": "list", "retry": {"maxAttempts": 3, "backoff": "linear"},
+    }]  # fmt: skip
+    await db.flush()
+    run = await _run(db, world.pipeline, world.c)
+
+    assert run["status"] == "failed"
+    assert run["steps"][0]["errorCode"] == "connector_auth"
+    assert calls == ["list"]

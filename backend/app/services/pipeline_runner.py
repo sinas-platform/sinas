@@ -86,6 +86,12 @@ def _pending_key(pipeline: Pipeline, user_id: str) -> str:
     return f"{PENDING_PREFIX}{pipeline.id}"
 
 
+# Step errors a retry can't fix: the budget is spent, or the run user has no
+# working token for the connector (not connected, or the refresh failed). Each
+# retry would repeat the same failed lookup and wait for nothing.
+_NOT_RETRIED = frozenset({"budget_exceeded", "connector_auth"})
+
+
 def _backoff_delay(attempt: int, strategy: str) -> float:
     if strategy == "exponential":
         return min(2**attempt * 0.5, 30.0)
@@ -136,7 +142,7 @@ async def _execute_connector_step(
                 user_id=user_id,
             )
         except ConnectorAuthError as e:
-            raise StepError(str(e))
+            raise StepError(str(e), code="connector_auth")
         except ValueError as e:
             raise StepError(str(e))
 
@@ -792,8 +798,8 @@ async def run_pipeline(
                     break
                 except StepError as e:
                     last_err = e
-                    if e.code == "budget_exceeded":
-                        break  # retrying can't help until the budget does
+                    if e.code in _NOT_RETRIED:
+                        break  # retrying can't help until the budget or the connection does
                     if attempt < max_attempts - 1:
                         delay = _backoff_delay(attempt, backoff)
                         logger.warning(

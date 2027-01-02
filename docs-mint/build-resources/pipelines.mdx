@@ -230,6 +230,8 @@ tool latency is acceptable.
 ## Failure semantics
 
 - Per-step `retry: {maxAttempts, backoff}` (agent steps are never auto-retried).
+  A step that fails with `connector_auth` (no working token for the connector)
+  or `budget_exceeded` is not retried: a retry can't fix either.
 - The first step to exhaust retries fails the run; later steps are skipped and
   the cursor is held.
 - The run record stores the input, per-step summaries (with linked execution or
