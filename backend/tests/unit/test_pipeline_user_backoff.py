@@ -221,9 +221,9 @@ def api(monkeypatch):
     return fake
 
 
-async def _run(setup) -> dict:
+async def _run(setup, trigger: str = "SCHEDULE") -> dict:
     return await pr.run_pipeline(
-        str(setup["pipeline_id"]), {}, trigger_type="SCHEDULE", trigger_id="test",
+        str(setup["pipeline_id"]), {}, trigger_type=trigger, trigger_id="test",
         user_id=str(setup["user"].id), user_token="t", run_id=str(uuid.uuid4()),
     )
 
@@ -409,9 +409,9 @@ async def _pipeline(db, setup) -> Pipeline:
 
 
 async def test_invalid_run_input_leaves_the_user_alone(runner_db, setup, api, clock):
-    """A run whose own input fails the inputSchema says nothing about the
-    user's credential or the setup: with a threshold of 1, a bad manual
-    payload must not stop the user's scheduled runs (Greptile)."""
+    """A run whose caller-supplied input fails the inputSchema says nothing
+    about the user's credential or the setup: with a threshold of 1, a bad
+    manual payload must not stop the user's scheduled runs (Greptile)."""
     db = runner_db
     pipeline = await _pipeline(db, setup)
     pipeline.per_user = {**pipeline.per_user, "disableAfterFailures": 1}
@@ -420,7 +420,7 @@ async def test_invalid_run_input_leaves_the_user_alone(runner_db, setup, api, cl
     }
     await db.flush()
     api.outcome = "ok"
-    outcome = await _run(setup)
+    outcome = await _run(setup, trigger="MANUAL")
     assert outcome["status"] == "failed"
     assert "Run input validation failed" in outcome["error"]
     row = (await db.execute(select(PipelineCursor).where(
@@ -434,6 +434,68 @@ async def test_invalid_run_input_leaves_the_user_alone(runner_db, setup, api, cl
         PipelineRun.pipeline_id == setup["pipeline_id"]
     ))).scalar_one()
     assert run.status == "failed" and "input validation" in run.error
+
+
+async def test_a_schedules_bad_input_counts_as_config(runner_db, setup, api, clock):
+    """A schedule's inputData is part of the setup: if it fails the
+    inputSchema, every scheduled run fails the same way, so it counts as a
+    config failure and stops the user at the threshold."""
+    db = runner_db
+    pipeline = await _pipeline(db, setup)
+    pipeline.input_schema = {
+        "type": "object", "properties": {"since": {"type": "string"}}, "required": ["since"],
+    }
+    await db.flush()
+    api.outcome = "ok"
+    for _ in range(THRESHOLD):
+        outcome = await _run(setup)  # scheduled
+        assert "Run input validation failed" in outcome["error"]
+    row = await _cursor(db, setup)
+    assert (row.failure_kind, row.permanent_failures) == (pr.FAILURE_CONFIG, THRESHOLD)
+    assert _state(row) == pr.USER_STATE_DISABLED
+    assert not await _fanned_out(db, setup)
+
+
+async def test_a_shared_schedule_with_bad_input_is_deactivated(runner_db, admin_user, clock):
+    """A shared (not perUser) pipeline whose schedule input fails the
+    inputSchema counts each failure and is deactivated at
+    disableAfterFailures, with the error on the pipeline (Greptile)."""
+    db = runner_db
+    pipeline = Pipeline(
+        user_id=admin_user.id, namespace="t", name=f"shared-{uuid.uuid4().hex[:8]}",
+        disable_after_failures=2,
+        input_schema={
+            "type": "object", "properties": {"since": {"type": "string"}}, "required": ["since"],
+        },
+        steps=[{"name": "noop", "type": "query", "query": "t/none"}],
+    )
+    db.add(pipeline)
+    await db.flush()
+    pipeline_id = pipeline.id
+
+    async def run(trigger):
+        return await pr.run_pipeline(
+            str(pipeline_id), {}, trigger_type=trigger, trigger_id="test",
+            user_id=str(admin_user.id), user_token="t", run_id=str(uuid.uuid4()),
+        )
+
+    async def current() -> Pipeline:
+        row = (await db.execute(select(Pipeline).where(Pipeline.id == pipeline_id))).scalar_one()
+        await db.refresh(row)
+        return row
+
+    # A bad manual payload is the caller's: it leaves the pipeline alone.
+    await run("MANUAL")
+    row = await current()
+    assert (row.consecutive_failures or 0, row.is_active) == (0, True)
+
+    for expected in (1, 2):
+        outcome = await run("SCHEDULE")
+        assert "Run input validation failed" in outcome["error"]
+        row = await current()
+        assert row.consecutive_failures == expected
+        assert "Run input validation failed" in (row.error_message or "")
+    assert row.is_active is False
 
 
 async def _set_threshold(db, setup, n) -> None:

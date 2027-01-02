@@ -110,10 +110,15 @@ AUTH_FAILED_CODE = "connector_auth"
 CONFIG_ERROR_CODE = "config_error"
 UPSTREAM_STATUS_CODE = "upstream_status"
 UPSTREAM_UNREACHABLE_CODE = "upstream_unreachable"
-# The run's own input doesn't match the pipeline's inputSchema. It says
-# nothing about the user's credential or the setup, so it leaves the failure
-# state alone: a bad manual payload must not stop the user's scheduled runs.
+# The run's own input doesn't match the pipeline's inputSchema. When a caller
+# supplied that input (manual, API, webhook, agent tool call) it says nothing
+# about the credential or the setup, so it leaves the failure state alone: a
+# bad manual payload must not stop the user's scheduled runs. Input the setup
+# supplies (a schedule's inputData, a database trigger's change set) is part
+# of the setup: a mismatch there is a config_error and counts, shared or
+# perUser, so a broken schedule still reaches disableAfterFailures.
 INPUT_INVALID_CODE = "input_invalid"
+_SETUP_INPUT_TRIGGERS = frozenset({TriggerType.SCHEDULE.value, TriggerType.CDC.value})
 
 # Agent-turn codes (app/providers/errors.py) that mean the setup is wrong.
 # Every other agent code (rate_limited, provider_unavailable, job_timeout,
@@ -976,7 +981,11 @@ async def run_pipeline(
                 jsonschema.validate(instance=run_input or {}, schema=pipeline.input_schema)
             except jsonschema.ValidationError as e:
                 raise StepError(
-                    f"Run input validation failed: {e.message}", code=INPUT_INVALID_CODE
+                    f"Run input validation failed: {e.message}",
+                    code=(
+                        CONFIG_ERROR_CODE if trigger_type in _SETUP_INPUT_TRIGGERS
+                        else INPUT_INVALID_CODE
+                    ),
                 )
 
         cursor_step_name = None

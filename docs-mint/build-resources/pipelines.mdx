@@ -74,9 +74,13 @@ comes from depends on what fired the run:
 Declare the fields a pipeline expects with `inputSchema` (JSON Schema, checked
 when it declares `properties`; defaults are not filled in). A run whose input
 doesn't match fails before the first step, with the validation
-error on the run record. Such a failure describes that run's input, not the
+error on the run record. When a caller supplied the input (manual, API,
+webhook, agent tool call), the failure describes that run's input, not the
 pipeline or the user's credential, so it leaves the failure counts alone
-(`disableAfterFailures`, backoff). The schema is also the tool's parameter
+(`disableAfterFailures`, backoff). Input the setup supplies (a schedule's
+`inputData`, a database trigger's change set) is part of the setup: a mismatch
+there is a `config_error` and counts, so a broken schedule still reaches
+`disableAfterFailures`. The schema is also the tool's parameter
 schema when the pipeline is exposed as a tool.
 
 ```yaml
